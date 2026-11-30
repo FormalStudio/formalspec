@@ -977,7 +977,11 @@ fn main() -> Result<()> {
         }
         Command::Facts { json, engine_rev } => {
             if *engine_rev {
-                println!("{}", env!("FSPEC_ENGINE_REV"));
+                let lock = Lock::load(&spec_dir.join("fspec.lock"))?;
+                let source = fspec_core::engine::pkg().source.to_string();
+                let rev =
+                    lock.pkg(fspec_core::engine::NAME, &source).and_then(|p| p.rev.as_deref()).unwrap_or("unknown");
+                println!("{rev}");
                 return Ok(());
             }
             let probe = Probe::local(local_hostname(), &paths);

@@ -35,7 +35,11 @@ pub fn run(
     }
     let lock = Lock::load(&spec_dir.join("fspec.lock"))?;
     let platform = host.platform.clone();
-    if !needed(&lock, env!("FSPEC_ENGINE_REV"), fspec_remote::ENGINE, std::env::var_os(EXECUTED).is_some()) {
+    let rev = lock
+        .pkg(fspec_core::engine::NAME, &fspec_core::engine::pkg().source.to_string())
+        .and_then(|p| p.rev.as_deref())
+        .unwrap_or("unknown");
+    if !needed(&lock, rev, fspec_remote::ENGINE, std::env::var_os(EXECUTED).is_some()) {
         return Ok(None);
     }
     let locked = lock
