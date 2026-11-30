@@ -15,7 +15,8 @@ const EXECUTED: &str = "FSPEC_BOOTSTRAPPED";
 pub fn needed(lock: &Lock, rev: &str, schema: u32, bootstrapped: bool) -> bool {
     !bootstrapped
         && lock
-            .pkg(fspec_core::engine::NAME, &fspec_core::engine::pkg().source.to_string())
+            .named(fspec_core::engine::NAME)
+            .next()
             .and_then(|p| p.rev.as_deref())
             .is_some_and(|wanted| wanted != rev || schema < fspec_remote::ENGINE)
 }
@@ -39,18 +40,13 @@ pub fn run(
         .ok()
         .and_then(|text| serde_json::from_str::<State>(&text).ok())
         .map(|state| fspec_store::lock_from_state(&state))
-        .and_then(|installed| {
-            installed
-                .pkg(fspec_core::engine::NAME, &fspec_core::engine::pkg().source.to_string())
-                .and_then(|p| p.rev.clone())
-        })
+        .and_then(|installed| installed.named(fspec_core::engine::NAME).next().and_then(|p| p.rev.clone()))
         .unwrap_or_else(|| "unknown".into());
     if !needed(&lock, &rev, fspec_remote::ENGINE, std::env::var_os(EXECUTED).is_some()) {
         return Ok(None);
     }
-    let locked = lock
-        .pkg(fspec_core::engine::NAME, &fspec_core::engine::pkg().source.to_string())
-        .context("fspec.lock has no engine; run `fspec update fspec`")?;
+    let locked =
+        lock.named(fspec_core::engine::NAME).next().context("fspec.lock has no engine; run `fspec update fspec`")?;
     let rev = locked.rev.as_deref().context("the locked engine has no revision")?;
     eprintln!("fspec: this engine is outdated, running the locked one at {} first", &rev[..12.min(rev.len())]);
     let work = tempfile::tempdir()?;

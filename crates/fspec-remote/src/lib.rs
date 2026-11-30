@@ -110,11 +110,11 @@ pub fn current(alias: &str, probe: &Probe) -> Result<()> {
 /// lock's `build` key. A lock update drops that key, so an older cached engine is never installed
 /// in place of the revision the apply needs.
 pub fn locked_engine<'l>(lock: &'l Lock, platform: &str) -> Option<&'l str> {
-    let source = engine::pkg().source.to_string();
+    let pkg = engine::build_for(platform);
+    let source = pkg.source.to_string();
     let locked = lock.named(engine::NAME).find(|p| p.source == source)?;
     let rev = locked.rev.as_deref()?;
-    let identity =
-        fspec_build::identity(&engine::build_for(platform), engine::REPO, rev, locked.patches.as_deref()).ok()?;
+    let identity = fspec_build::identity(&pkg, engine::REPO, rev, locked.patches.as_deref()).ok()?;
     let artifact = locked.artifacts.get(platform)?;
     if artifact.build.as_deref() != Some(&*fspec_build::key(&identity)) {
         return None;
@@ -227,7 +227,7 @@ impl Remote<'_> {
     /// platform the host declares, and is checked once it can answer.
     fn reach(&self, host: &Host, alias: &str) -> Result<Reach> {
         let lock = Lock::load(&self.spec_dir.join("fspec.lock"))?;
-        let wanted = lock.pkg(engine::NAME, &engine::pkg().source.to_string()).and_then(|p| p.rev.as_deref());
+        let wanted = lock.named(engine::NAME).find_map(|p| p.rev.as_deref());
         let (platform, engine) = match found(self.runner, alias)? {
             Some(Reach::Reachable(found)) => {
                 verify(host, &found)?;
@@ -296,7 +296,7 @@ impl Remote<'_> {
         dest: &Path,
     ) -> Result<()> {
         let pkg = engine::build_for(platform);
-        let rev = lock.pkg(engine::NAME, &engine::pkg().source.to_string()).and_then(|p| p.rev.clone()).with_context(|| {
+        let rev = lock.named(engine::NAME).find_map(|p| p.rev.clone()).with_context(|| {
             let has = match engine {
                 Some(n) => format!("is older than this one (engine {n} < {ENGINE})"),
                 None => "is not installed".into(),

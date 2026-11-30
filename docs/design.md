@@ -2340,6 +2340,9 @@ since macOS has no static target or build container. A direct local plan or appl
 checks its own revision the same way: a stale engine builds or fetches the locked
 one and re-executes the same command once, before evaluation or any backend runs.
 The remote `--local` handoff is skipped because its driver already did that check.
+The artifact lookup uses the host platform's own recipe, so a macOS host never
+executes a Linux binary. The revision check uses the bootstrapped binary's
+recorded revision, not the state left by the previous apply.
 
 ## Remote hosts
 

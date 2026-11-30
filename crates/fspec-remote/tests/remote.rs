@@ -466,6 +466,33 @@ fn a_cached_engine_from_another_revision_is_not_used() {
 }
 
 #[test]
+fn a_mac_lock_selects_the_native_recipe_and_platform() {
+    let mut lock = fspec_core::Lock::default();
+    let pkg = fspec_core::engine::build_for("aarch64-darwin");
+    let identity = fspec_build::identity(&pkg, fspec_core::engine::REPO, "abc", None).unwrap();
+    let mut locked = fspec_core::lock::LockedPkg {
+        name: "fspec".into(),
+        source: pkg.source.to_string(),
+        version: None,
+        rev: Some("abc".into()),
+        patches: None,
+        parts: Default::default(),
+        artifacts: Default::default(),
+    };
+    locked.artifacts.insert(
+        "aarch64-darwin".into(),
+        fspec_core::lock::Artifact {
+            oci: Some("ghcr.io/o/fspec-cache/fspec@sha256:0123".into()),
+            build: Some(fspec_build::key(&identity)),
+            ..Default::default()
+        },
+    );
+    lock.upsert(locked);
+    assert_eq!(fspec_remote::locked_engine(&lock, "aarch64-darwin"), Some("ghcr.io/o/fspec-cache/fspec@sha256:0123"));
+    assert_eq!(fspec_remote::locked_engine(&lock, "x86_64-linux"), None);
+}
+
+#[test]
 fn an_outdated_revision_gets_the_locked_engine_before_the_spec() {
     let dir = tempfile::tempdir().unwrap();
     let source = fspec_core::engine::pkg().source.to_string();
