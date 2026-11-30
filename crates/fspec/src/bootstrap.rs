@@ -73,7 +73,8 @@ pub fn run(
         }
     };
     let exe = work.path().join("engine");
-    std::fs::copy(&archive, &exe).context("copying the locked engine")?;
+    let body = std::fs::read(&archive).context("reading the locked engine")?;
+    std::fs::write(&exe, &body).context("copying the locked engine")?;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755))?;
     std::fs::write(format!("{}.rev", fspec_core::engine::BIN), format!("{rev}\n"))?;
