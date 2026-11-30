@@ -977,7 +977,8 @@ fn main() -> Result<()> {
         }
         Command::Facts { json, engine_rev } => {
             if *engine_rev {
-                let lock = Lock::load(&spec_dir.join("fspec.lock"))?;
+                let state = State::load(&state_dir(&paths, Scope::System).join("state.json"))?;
+                let lock = fspec_store::lock_from_state(&state);
                 let source = fspec_core::engine::pkg().source.to_string();
                 let rev =
                     lock.pkg(fspec_core::engine::NAME, &source).and_then(|p| p.rev.as_deref()).unwrap_or("unknown");

@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 #[cfg(test)]
 use fspec_core::lock::LockedPkg;
 use fspec_core::runner::Runner;
-use fspec_core::{Host, Lock, Paths};
+use fspec_core::{Host, Lock, Paths, State};
 use fspec_remote::locked_engine;
 
 const EXECUTED: &str = "FSPEC_BOOTSTRAPPED";
@@ -35,11 +35,17 @@ pub fn run(
     }
     let lock = Lock::load(&spec_dir.join("fspec.lock"))?;
     let platform = host.platform.clone();
-    let rev = lock
-        .pkg(fspec_core::engine::NAME, &fspec_core::engine::pkg().source.to_string())
-        .and_then(|p| p.rev.as_deref())
-        .unwrap_or("unknown");
-    if !needed(&lock, rev, fspec_remote::ENGINE, std::env::var_os(EXECUTED).is_some()) {
+    let rev = std::fs::read_to_string(paths.system_state_dir().join("state.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<State>(&text).ok())
+        .map(|state| fspec_store::lock_from_state(&state))
+        .and_then(|installed| {
+            installed
+                .pkg(fspec_core::engine::NAME, &fspec_core::engine::pkg().source.to_string())
+                .and_then(|p| p.rev.clone())
+        })
+        .unwrap_or_else(|| "unknown".into());
+    if !needed(&lock, &rev, fspec_remote::ENGINE, std::env::var_os(EXECUTED).is_some()) {
         return Ok(None);
     }
     let locked = lock
