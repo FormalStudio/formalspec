@@ -1,6 +1,7 @@
 mod activity;
 mod app;
 mod backends;
+mod bootstrap;
 mod dev;
 mod info;
 mod run;
@@ -579,6 +580,18 @@ fn main() -> Result<()> {
                 return plan_all(&spec, &paths, &pinned, *dirty);
             }
             let host = named(&spec, host.as_deref())?;
+            if remote_alias(host, &local_hostname(), &paths, *local).is_none()
+                && let Some(code) = bootstrap::run(
+                    &LiveRunner,
+                    &paths,
+                    host,
+                    &pinned.spec_dir,
+                    &std::env::args().skip(1).collect::<Vec<_>>(),
+                    *local,
+                )?
+            {
+                std::process::exit(code);
+            }
             let alias = remote_alias(host, &local_hostname(), &paths, *local);
             let here = alias.is_none();
             if let Some(System::Distro(d)) = &host.system
@@ -789,6 +802,18 @@ fn main() -> Result<()> {
                             false => &spec,
                         };
                         let h = spec.host(&h.name)?;
+                        if remote_alias(h, &this, &paths, false).is_none()
+                            && let Some(code) = bootstrap::run(
+                                &LiveRunner,
+                                &paths,
+                                h,
+                                &pinned.spec_dir,
+                                &std::env::args().skip(1).collect::<Vec<_>>(),
+                                false,
+                            )?
+                        {
+                            std::process::exit(code);
+                        }
                         match remote_alias(h, &this, &paths, false) {
                             Some(_) if skip => {
                                 bail!("--skip-undecryptable-secrets applies this machine only, not {}", h.name)

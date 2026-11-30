@@ -2334,7 +2334,10 @@ the host keeps the fspec it runs: the repo the installer writes has no
 
 macOS hosts are left out of the engine package. A remote apply to a Mac whose
 fspec is older builds the locked engine natively there with the user's cargo,
-since macOS has no static target or build container.
+since macOS has no static target or build container. A direct local plan or apply
+checks its own revision the same way: a stale engine builds or fetches the locked
+one and re-executes the same command once, before evaluation or any backend runs.
+The remote `--local` handoff is skipped because its driver already did that check.
 
 ## Remote hosts
 

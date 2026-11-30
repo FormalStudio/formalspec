@@ -75,7 +75,8 @@ then the host keeps the fspec it runs. A remote host
 with an older fspec gets the locked one installed over ssh before the apply, once CI has built
 it and `fspec update --cache` recorded it. Without that build the locked revision is built on the
 host's builders, or the host itself when it names none. A stale revision upgrades even when its
-schema number already matches.
+schema number already matches. A direct local plan or apply also re-executes the locked engine
+before evaluating the spec, including on macOS.
 
 ## Optional tools
 
