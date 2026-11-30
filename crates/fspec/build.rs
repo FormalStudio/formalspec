@@ -7,8 +7,9 @@ fn main() {
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| s.trim().to_string())
         .or_else(|| {
-            std::fs::read_to_string(".git/HEAD")
-                .or_else(|_| std::fs::read_to_string(".git/FETCH_HEAD"))
+            let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
+            std::fs::read_to_string(root.join(".git/HEAD"))
+                .or_else(|_| std::fs::read_to_string(root.join(".git/FETCH_HEAD")))
                 .ok()
                 .and_then(|s| s.split_whitespace().next().map(str::to_string))
         })
