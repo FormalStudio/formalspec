@@ -80,6 +80,7 @@ pub fn run(
     std::fs::copy(&archive, &exe).context("copying the locked engine")?;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::write(format!("{}.rev", fspec_core::engine::BIN), format!("{rev}\n"))?;
     let status = Command::new(&exe).args(args).env(EXECUTED, "1").status().context("running the locked fspec")?;
     Ok(Some(status.code().unwrap_or(1)))
 }

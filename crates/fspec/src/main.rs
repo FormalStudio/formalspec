@@ -977,6 +977,10 @@ fn main() -> Result<()> {
         }
         Command::Facts { json, engine_rev } => {
             if *engine_rev {
+                if let Ok(rev) = std::fs::read_to_string(format!("{}.rev", fspec_core::engine::BIN)) {
+                    println!("{}", rev.trim());
+                    return Ok(());
+                }
                 let state = State::load(&state_dir(&paths, Scope::System).join("state.json"))?;
                 let lock = fspec_store::lock_from_state(&state);
                 let source = fspec_core::engine::pkg().source.to_string();
