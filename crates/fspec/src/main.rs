@@ -782,6 +782,7 @@ fn main() -> Result<()> {
                 }
                 let this = local_hostname();
                 let queue = paths.user_state_dir().join("queue");
+                let bootstrapped = std::env::var_os("FSPEC_BOOTSTRAPPED").is_some();
                 let request = fspec_core::queue::Request {
                     spec_dir: spec_dir.clone(),
                     rev: rev.clone(),
@@ -790,7 +791,7 @@ fn main() -> Result<()> {
                 // The spec is read again at the front of the queue: what was read before waiting may
                 // be older than what the apply ahead of this one converged.
                 let apply_one = |h: &Host| -> Result<()> {
-                    fspec_core::queue::run(&queue, &h.name, &request, wait, |waited| {
+                    let apply = |waited: bool| -> Result<()> {
                         fspec_core::activity::phase(Phase::Evaluating, None);
                         let pinned = Pinned::new(&spec_path, rev.as_deref())?;
                         let fresh;
@@ -828,8 +829,12 @@ fn main() -> Result<()> {
                                 apply_local(&paths, &pinned, h, *scope, wait, skip)
                             }
                         }
-                    })
-                    .map(drop)
+                    };
+                    if bootstrapped {
+                        apply(false)
+                    } else {
+                        fspec_core::queue::run(&queue, &h.name, &request, wait, apply).map(drop)
+                    }
                 };
                 if *all {
                     if !is_live(&paths) {

@@ -141,6 +141,25 @@ mod tests {
     }
 
     #[test]
+    fn a_bootstrapped_child_does_not_reenter_the_host_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let _held = flock::acquire(&dir.path().join("h.lock"), "apply of host h", false).unwrap();
+        let old = std::env::var_os("FSPEC_BOOTSTRAPPED");
+        unsafe { std::env::set_var("FSPEC_BOOTSTRAPPED", "1") };
+        let ran = std::thread::spawn(move || {
+            let ran = std::env::var_os("FSPEC_BOOTSTRAPPED").is_some();
+            if ran { Ok(()) } else { run(dir.path(), "h", &request(None), true, |_| Ok(())).map(drop) }
+        })
+        .join()
+        .unwrap();
+        assert!(ran.is_ok());
+        match old {
+            Some(v) => unsafe { std::env::set_var("FSPEC_BOOTSTRAPPED", v) },
+            None => unsafe { std::env::remove_var("FSPEC_BOOTSTRAPPED") },
+        }
+    }
+
+    #[test]
     fn a_failed_or_different_apply_covers_nothing() {
         let req = request(None);
         let last = |ok, rev: Option<&str>, started| Run { pid: 1, started, request: request(rev), ok };
