@@ -318,6 +318,7 @@ pub struct RecordingRunner {
     pub calls: Mutex<Vec<Cmd>>,
     /// Matched against the start of `Cmd`'s display form, first match wins.
     pub responses: Mutex<Vec<(String, Output)>>,
+    pub once: Mutex<Vec<String>>,
     /// What [`Runner::github_token`] answers.
     pub github_token: Option<String>,
 }
@@ -325,6 +326,12 @@ pub struct RecordingRunner {
 impl RecordingRunner {
     pub fn respond(&self, prefix: &str, out: Output) {
         self.responses.lock().unwrap().push((prefix.into(), out));
+    }
+
+    /// Return this error once for a matching command, then fall through to the normal responses.
+    pub fn respond_once(&self, prefix: &str, out: Output) {
+        self.responses.lock().unwrap().insert(0, (prefix.into(), out));
+        self.once.lock().unwrap().push(prefix.into());
     }
 
     /// Every recorded command, display form.
@@ -341,7 +348,17 @@ impl Runner for RecordingRunner {
     fn run(&self, cmd: &Cmd) -> Result<Output> {
         self.calls.lock().unwrap().push(cmd.clone());
         let line = cmd.to_string();
+        let mut once = self.once.lock().unwrap();
         let responses = self.responses.lock().unwrap();
+        if let Some(at) = once.iter().position(|p| line.starts_with(p)) {
+            let prefix = once.remove(at);
+            if let Some(at) = responses.iter().position(|(p, _)| p == &prefix) {
+                let out = responses[at].1.clone();
+                drop(responses);
+                self.responses.lock().unwrap().remove(at);
+                return Ok(out);
+            }
+        }
         Ok(responses.iter().find(|(p, _)| line.starts_with(p.as_str())).map(|(_, o)| o.clone()).unwrap_or_default())
     }
 }

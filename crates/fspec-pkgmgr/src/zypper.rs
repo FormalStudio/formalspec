@@ -83,7 +83,7 @@ pub(crate) fn live_snapshot(cx: &Cx) -> Option<String> {
 }
 
 fn add(url: &str, alias: &str) -> Cmd {
-    zypper(["addrepo", "--refresh"]).arg(url).arg(alias)
+    zypper(["addrepo", "--no-refresh"]).arg(url).arg(alias)
 }
 
 fn remove(alias: &str) -> Cmd {
@@ -95,7 +95,6 @@ fn remove(alias: &str) -> Cmd {
 pub(crate) fn move_to(cx: &Cx, journal: &mut Journal, snapshot: &str) -> Result<()> {
     let known = repos(cx);
     let dup = zypper(["dist-upgrade", "--auto-agree-with-licenses"]);
-    journal.record(Undo::Run { cmd: dup.clone() })?;
 
     let var = var_path(cx);
     journal.backup(&var)?;
@@ -123,8 +122,86 @@ pub(crate) fn move_to(cx: &Cx, journal: &mut Journal, snapshot: &str) -> Result<
         cx.runner.check(&zypper(["modifyrepo", "--disable"]).args(rolling.iter().copied()))?;
     }
     cx.runner.check(&zypper(["refresh", "--force"]).args(SNAPSHOT_REPOS.map(|(a, _)| a)))?;
-    cx.runner.check(&dup)?;
+    let out = cx.runner.run(&dup)?;
+    if out.status == 0 {
+        journal.record(Undo::Run { cmd: dup })?;
+        return wait_for_dns(cx);
+    }
+    let text = format!("{}\n{}", out.stdout, out.stderr);
+    // 106 is repo initialization failing before zypper can resolve or commit anything.
+    if out.status != 106 {
+        if out.status == 4 {
+            return keep_obsolete(cx, journal, &dup, &text).and_then(|()| wait_for_dns(cx));
+        }
+        bail!("`{dup}` exited {}: {}\n{}", out.status, out.stderr.trim(), out.stdout.trim())
+    }
+    let failed: Vec<&RepoFile> = known.iter().filter(|r| text.contains(&format!("[{}|", r.alias))).collect();
+    if failed.is_empty() {
+        bail!("`{dup}` exited {}: {}", out.status, text.trim())
+    }
+    for repo in &failed {
+        eprintln!("fspec: repo {} cannot refresh; leaving it out of the snapshot move", repo.alias);
+        cx.runner.check(&zypper(["modifyrepo", "--disable"]).arg(&repo.alias))?;
+    }
+    cx.runner.check(&dup.clone())?;
+    for repo in &failed {
+        journal.record(Undo::Run { cmd: zypper(["modifyrepo", "--enable"]).arg(&repo.alias) })?;
+    }
+    journal.record(Undo::Run { cmd: dup })?;
     wait_for_dns(cx)
+}
+
+/// Accept only zypper's own "keep obsolete" solutions: the new snapshot does not carry an
+/// installed package another one needs, so retaining it satisfies the dependency without breaking
+/// it or removing an application. Lock each such package for this transaction, never permanently.
+fn keep_obsolete(cx: &Cx, journal: &mut Journal, dup: &Cmd, text: &str) -> Result<()> {
+    let names = obsolete_packages(text);
+    if names.is_empty() {
+        bail!("zypper needs a manual solver choice:\n{}", problems(text).join("\n"))
+    }
+    let lock = zypper(["addlock", "--comment", "fspec snapshot transition"]).args(&names);
+    let unlock = zypper(["removelock"]).args(&names);
+    journal.record(Undo::Run { cmd: unlock.clone() })?;
+    cx.runner.check(&lock)?;
+    let out = cx.runner.run(dup)?;
+    let cleanup = cx.runner.run(&unlock);
+    if out.status != 0 {
+        let cleaned = cleanup.is_ok_and(|c| c.status == 0);
+        bail!(
+            "`{dup}` exited {} after retaining removed packages: {}\n{}\nlocks removed: {cleaned}",
+            out.status,
+            out.stderr.trim(),
+            out.stdout.trim()
+        )
+    }
+    let cleanup = cleanup?;
+    if cleanup.status != 0 {
+        bail!("`{unlock}` exited {}: {}\n{}", cleanup.status, cleanup.stderr.trim(), cleanup.stdout.trim())
+    }
+    for name in &names {
+        journal.record(Undo::Run { cmd: zypper(["addlock", "--comment", "fspec snapshot transition"]).arg(name) })?;
+    }
+    journal.record(Undo::Run { cmd: dup.clone() })?;
+    Ok(())
+}
+
+fn obsolete_packages(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines().map(str::trim) {
+        let Some(rest) = line.strip_prefix("Solution ") else { continue };
+        let Some(rest) = rest.split_once(": keep obsolete ").map(|(_, r)| r) else { continue };
+        if let Some(name) = rest.split_whitespace().next()
+            && !name.is_empty()
+            && !out.iter().any(|n| n == name)
+        {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+fn problems(text: &str) -> Vec<&str> {
+    text.lines().filter(|l| l.trim_start().starts_with("Problem:")).take(10).collect()
 }
 
 /// A dist-upgrade that updates NetworkManager, tailscale or systemd-resolved restarts them from
@@ -317,7 +394,11 @@ pub(crate) fn add_repo(cx: &Cx, journal: &mut Journal, r: &Repo) -> Result<Optio
         None => {}
     }
     journal.record(Undo::Run { cmd: remove(&r.name) })?;
-    cx.runner.check(&add(&r.url, &r.name))?;
+    let added = cx.runner.run(&add(&r.url, &r.name))?;
+    if added.status != 0 {
+        let why = added.stderr.lines().chain(added.stdout.lines()).find(|l| !l.trim().is_empty()).unwrap_or("");
+        return Ok(Some(format!("adding it failed: {}", why.trim())));
+    }
     let refresh = cx.runner.run(&zypper(["refresh"]).arg(&r.name))?;
     if refresh.status != 0 {
         cx.runner.check(&zypper(["modifyrepo", "--disable"]).arg(&r.name))?;

@@ -183,9 +183,13 @@ fn run_all(cx: &Cx, cmds: &[Cmd]) -> Result<()> {
             eprintln!("fspec: `{c}` installed, but an rpm scriptlet failed; see /var/log/zypp/history");
             continue;
         }
-        let retry = crate::family::zypper(["install", "--force", "--auto-agree-with-licenses"]).args(&failed);
+        let mut retry = crate::family::zypper(["install", "--force", "--auto-agree-with-licenses"]);
+        if let Some(repo) = c.args.iter().skip_while(|a| *a != "--from").nth(1) {
+            retry = retry.args(["--from", repo]);
+        }
+        let retry = retry.args(&failed);
         if cx.runner.check_ok(&retry, ok)?.status == ZYPPER_SCRIPT_FAILED {
-            eprintln!("fspec: the scriptlets of {} failed again; see /var/log/zypp/history", failed.join(" "));
+            bail!("the scriptlets of {} failed again; see /var/log/zypp/history", failed.join(" "))
         }
     }
     Ok(())

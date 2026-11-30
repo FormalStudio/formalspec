@@ -367,10 +367,14 @@ impl Backend for DistroBackend {
                 .cloned()
                 .collect();
             // The `!name`s ride along, so a reinstall that conflicts with one removes it in the
-            // same transaction (rustup with `!rust-src`).
-            if !added.is_empty() {
-                let gone: Vec<String> =
-                    want.iter().filter(|n| n.starts_with('!') && !added.contains(n)).cloned().collect();
+            // same transaction (rustup with `!rust-src`). One already installed must go even
+            // when every positive package is live.
+            let negative: Vec<String> = want.iter().filter(|n| n.starts_with('!')).cloned().collect();
+            if added.is_empty() && !negative.is_empty() {
+                let live = live_versions(cx, fam, &negative.iter().map(|n| n[1..].to_string()).collect::<Vec<_>>())?;
+                added.extend(negative.into_iter().filter(|n| live.contains_key(&n[1..])));
+            } else {
+                let gone: Vec<String> = negative.into_iter().filter(|n| !added.contains(n)).collect();
                 added.extend(gone);
             }
             if !added.is_empty() {

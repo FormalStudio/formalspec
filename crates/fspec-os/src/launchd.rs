@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use fspec_core::apply::{Backend, Cx, Op, Phase, Records};
 use fspec_core::facts::Init;
 use fspec_core::journal::{Journal, Undo, remove_any};
@@ -171,15 +171,26 @@ fn restart(cx: &Cx, journal: &mut Journal, r: &Resource, why: &str) -> Result<Op
 /// of the same label in that window fails with 5 (EIO). Retry for up to 10 s. A rooted run only
 /// logs commands, so it does not wait.
 fn load(cx: &Cx, bootstrap: &Cmd) -> Result<()> {
-    if cx.paths.root == Path::new("/") {
+    let out = load_retry(cx, bootstrap, cx.paths.root == Path::new("/"), true)?;
+    if out.status != 0 {
+        bail!("`{bootstrap}` exited {}: {}", out.status, out.stderr.trim())
+    }
+    Ok(())
+}
+
+fn load_retry(cx: &Cx, bootstrap: &Cmd, retry: bool, wait: bool) -> Result<fspec_core::runner::Output> {
+    if retry {
         for _ in 0..40 {
-            if cx.runner.run(bootstrap)?.status != 5 {
-                break;
+            let out = cx.runner.run(bootstrap)?;
+            if out.status == 0 || out.status != 5 {
+                return Ok(out);
             }
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            if wait {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
         }
     }
-    cx.runner.check(bootstrap).map(drop)
+    cx.runner.run(bootstrap)
 }
 
 fn staged(staging: &Path, op: &Op) -> std::path::PathBuf {

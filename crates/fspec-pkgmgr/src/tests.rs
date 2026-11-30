@@ -1202,6 +1202,96 @@ fn tumbleweed_points_the_repos_at_the_locked_snapshot_then_upgrades() {
 }
 
 #[test]
+fn a_negative_distro_package_is_removed_even_when_every_positive_one_is_live() {
+    let w = tumbleweed();
+    let want = [distro_res(TW, &["htop", "!power-profiles-daemon"])];
+    w.apply(Scope::System, &want).unwrap();
+    assert!(w.take().iter().any(|l| l.ends_with("licenses htop !power-profiles-daemon")));
+    disable_rolling(&w);
+    w.answer("rpm -q --whatprovides --qf %{VERSION}-%{RELEASE}\\n power-profiles-daemon", 0, "1.0-1");
+    w.apply(Scope::System, &want).unwrap();
+    assert!(w.take().iter().any(|l| l.ends_with("licenses !power-profiles-daemon")));
+}
+
+#[test]
+fn an_unmanaged_repo_failure_is_isolated_and_the_rest_of_the_apply_succeeds() {
+    let w = tumbleweed();
+    fs::write(
+        w.paths.root.join("etc/zypp/repos.d/google-chrome.repo"),
+        "[google-chrome]\nenabled=1\nbaseurl=https://dl.google.com/linux/chrome/rpm/stable/x86_64\n",
+    )
+    .unwrap();
+    w.answer("zypper --non-interactive refresh --force", 0, "");
+    w.runner.respond_once(
+        "zypper --non-interactive dist-upgrade",
+        Output {
+            status: 106,
+            stdout: "Warning: Skipping repository 'google-chrome' because of the above error.\n\
+                     [google-chrome|https://dl.google.com/linux/chrome/rpm/stable/x86_64] Failed to retrieve new repository metadata.\n"
+                .into(),
+            stderr: String::new(),
+        },
+    );
+    fs::write(
+        w.paths.root.join("etc/zypp/repos.d/google-chrome.repo"),
+        "[google-chrome]\nenabled=0\nbaseurl=https://dl.google.com/linux/chrome/rpm/stable/x86_64\n",
+    )
+    .unwrap();
+    let file = Desired {
+        resource: serde_json::from_value(json!({"kind": "file", "path": "/etc/example", "content": "changed\n"}))
+            .unwrap(),
+        owner: None,
+    };
+    let want = [distro_res(TW, &["htop"]), file];
+    let backends: Vec<&dyn Backend> = ALL.iter().copied().chain([&fspec_files::FileBackend as &dyn Backend]).collect();
+    apply_scope(&w.cx(Scope::System), &backends, &want).unwrap();
+    assert_eq!(fs::read_to_string(w.paths.root.join("etc/example")).unwrap(), "changed\n");
+    let lines = w.take();
+    assert_eq!(lines.iter().filter(|l| l.contains("modifyrepo --disable google-chrome")).count(), 1, "{lines:#?}");
+    assert!(lines.iter().any(|l| l.contains("dist-upgrade --auto-agree-with-licenses")), "{lines:#?}");
+    assert!(!lines.iter().any(|l| l.contains("modifyrepo --disable repo-openh264")), "{lines:#?}");
+    assert!(w.state(Scope::System).entries.contains_key(&want[0].resource.key()));
+    assert_eq!(lines.iter().filter(|l| l.starts_with("zypper --non-interactive dist-upgrade")).count(), 2);
+}
+
+#[test]
+fn a_snapshot_keeps_an_installed_dependency_the_new_snapshot_dropped() {
+    let w = tumbleweed();
+    w.runner.respond_once(
+        "zypper --non-interactive dist-upgrade",
+        Output {
+            status: 4,
+            stdout: "Problem: 1: the installed python313-notebook requires python313-jupyterlab\n\
+                     Solution 1: deinstallation of python313-notebook\n\
+                     Solution 2: keep obsolete python313-jupyterlab-4.5.11-1.1.noarch\n\
+                     Solution 3: break python313-notebook by ignoring some dependencies\n"
+                .into(),
+            stderr: String::new(),
+        },
+    );
+    w.apply(Scope::System, &[distro_res(TW, &["htop"])]).unwrap();
+    let lines = w.take();
+    let lock =
+        "zypper --non-interactive addlock --comment 'fspec snapshot transition' python313-jupyterlab-4.5.11-1.1.noarch";
+    let unlock = "zypper --non-interactive removelock python313-jupyterlab-4.5.11-1.1.noarch";
+    assert!(lines.iter().any(|l| l == lock), "{lines:#?}");
+    assert!(lines.iter().any(|l| l == unlock), "{lines:#?}");
+    assert!(!lines.iter().any(|l| l.contains("--force-resolution")), "{lines:#?}");
+    assert!(w.state(Scope::System).entries.contains_key(&distro_res(TW, &[]).resource.key()));
+}
+
+#[test]
+fn a_zypper_solver_conflict_still_rolls_the_apply_back() {
+    let w = tumbleweed();
+    w.answer("zypper --non-interactive dist-upgrade", 4, "Problem: 1: ffmpeg conflicts with libavcodec\n");
+    let err = w.apply(Scope::System, &[distro_res(TW, &["htop"])]).unwrap_err();
+    assert!(format!("{err:#}").contains("rolled back"), "{err:#}");
+    assert!(w.state(Scope::System).entries.is_empty());
+    let calls = w.runner.lines();
+    assert_eq!(calls.iter().filter(|l| l.starts_with("zypper --non-interactive dist-upgrade")).count(), 1);
+}
+
+#[test]
 fn a_failed_upgrade_puts_the_old_snapshot_back_and_upgrades_against_it() {
     let mut w = tumbleweed();
     let want = [distro_res(TW, &[])];
@@ -1210,7 +1300,7 @@ fn a_failed_upgrade_puts_the_old_snapshot_back_and_upgrades_against_it() {
     w.take();
 
     w.lock.zypper.insert("h".into(), LockedZypper { snapshot: "20261020".into() });
-    w.answer("zypper --non-interactive dist-upgrade", 1, "");
+    w.answer("zypper --non-interactive dist-upgrade", 8, "");
     assert!(w.apply(Scope::System, &want).is_err());
     assert_eq!(snapshot_var(&w), "20261018\n");
     let lines = w.take();
@@ -1220,17 +1310,11 @@ fn a_failed_upgrade_puts_the_old_snapshot_back_and_upgrades_against_it() {
 #[test]
 fn a_first_pin_that_fails_reenables_the_rolling_repos() {
     let w = tumbleweed();
-    w.answer("zypper --non-interactive dist-upgrade", 1, "");
+    w.answer("zypper --non-interactive dist-upgrade", 8, "");
     assert!(w.apply(Scope::System, &[distro_res(TW, &[])]).is_err());
     let lines = w.take();
     let n = lines.len();
-    assert_eq!(
-        lines[n - 2..],
-        [
-            "zypper --non-interactive modifyrepo --enable repo-oss".to_string(),
-            "zypper --non-interactive dist-upgrade --auto-agree-with-licenses".to_string(),
-        ]
-    );
+    assert_eq!(lines[n - 1..], ["zypper --non-interactive modifyrepo --enable repo-oss".to_string()]);
     assert!(!w.paths.root.join("etc/zypp/vars.d/fspec_snapshot").exists());
     assert!(!w.paths.root.join("etc/zypp/repos.d/fspec-oss.repo").exists());
 }
@@ -1288,7 +1372,7 @@ fn a_repo_imports_its_pinned_key_before_zypper_adds_it_and_its_packages_install_
     let key = w.paths.root.join("var/cache/fspec/keys/1password.asc");
     assert_eq!(fs::read(&key).unwrap(), b"armored key");
     assert!(at("gpg") < at("rpm --import"));
-    assert!(at("rpm --import") < at(&format!("zypper --non-interactive addrepo --refresh {REPO_URL} 1password")));
+    assert!(at("rpm --import") < at(&format!("zypper --non-interactive addrepo --no-refresh {REPO_URL} 1password")));
     assert!(at("zypper --non-interactive addrepo") < at("zypper --non-interactive dist-upgrade"));
     assert!(
         at("zypper --non-interactive dist-upgrade")
@@ -1325,7 +1409,7 @@ fn a_known_repo_at_another_url_is_replaced_and_a_dropped_one_removed() {
         lines,
         [
             "zypper --non-interactive removerepo 1password".to_string(),
-            format!("zypper --non-interactive addrepo --refresh {REPO_URL} 1password"),
+            format!("zypper --non-interactive addrepo --no-refresh {REPO_URL} 1password"),
         ]
     );
 
@@ -1423,6 +1507,18 @@ fn a_repo_whose_key_cannot_be_fetched_is_deferred_with_its_packages() {
 }
 
 #[test]
+fn a_repo_add_refresh_failure_is_deferred_not_fatal() {
+    let mut w = tumbleweed();
+    disable_rolling(&w);
+    w.fetch.bodies.insert(KEY_URL.into(), b"armored key".to_vec());
+    gpg_says(&w, ONEPASSWORD_FPR);
+    w.answer("zypper --non-interactive addrepo", 4, "");
+    let want = [from_1password("1password-cli"), repo_res(ONEPASSWORD_FPR), distro_res(TW, &[])];
+    w.apply(Scope::System, &want).unwrap();
+    assert!(w.state(Scope::System).entries.keys().all(|k| k.kind == "distro"));
+}
+
+#[test]
 fn a_repo_that_cannot_refresh_is_disabled_and_deferred() {
     let mut w = tumbleweed();
     disable_rolling(&w);
@@ -1503,6 +1599,31 @@ fn a_zypper_install_whose_scriptlet_failed_counts_and_reinstalls_that_package() 
         "{lines:#?}"
     );
     assert!(!lines.iter().any(|l| l.contains("remove")), "{lines:#?}");
+}
+
+#[test]
+fn a_scriptlet_retry_keeps_the_packages_repo_and_reports_a_second_failure() {
+    let w = tumbleweed();
+    disable_rolling(&w);
+    fs::write(
+        w.paths.root.join("etc/zypp/repos.d/1password.repo"),
+        format!("[1password]\nenabled=1\nbaseurl={REPO_URL}\n"),
+    )
+    .unwrap();
+    let warning = "warning: %post(op-2.41.1-1.x86_64) scriptlet failed, exit status 127\n";
+    w.answer(
+        "zypper --non-interactive install --auto-agree-with-licenses --from 1password 1password-cli",
+        107,
+        warning,
+    );
+    w.answer(
+        "zypper --non-interactive install --force --auto-agree-with-licenses --from 1password op-2.41.1-1.x86_64",
+        107,
+        warning,
+    );
+    let err = w.apply(Scope::System, &[from_1password("1password-cli")]).unwrap_err();
+    assert!(format!("{err:#}").contains("scriptlet"), "{err:#}");
+    assert!(!w.state(Scope::System).entries.contains_key(&from_1password("1password-cli").resource.key()));
 }
 
 /// A root `fspec switch --beside` installed, with `script` as its ESP sync.

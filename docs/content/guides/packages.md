@@ -441,7 +441,9 @@ version. A package that installs several names (`dnf([...])`) always installs by
 Tumbleweed hosts are pinned to one of openSUSE's daily snapshots. `fspec update` moves each
 Tumbleweed host to the newest snapshot (or, with `release_age`, the newest old enough) and prints
 `snapshot <host> <old> -> <new>`. openSUSE keeps about a month of snapshots, so update at least
-that often.
+that often. When a new snapshot drops an installed dependency, apply retains it with a temporary
+zypper lock and removes that lock after the transaction. An unrelated repo initialization failure
+disables only the failing repo for the snapshot move; it does not roll back unrelated resources.
 
 Homebrew can only install its current version. The lock records it, a different installed version
 shows as drift, and `apply` runs `brew upgrade`. A rollback does not downgrade Homebrew packages.

@@ -114,7 +114,7 @@ A classic distro. All seven take keywords only.
 
 | Argument | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `packages` | list of strings | `[]` | Base packages, named the way the distro names them. Removing a name removes the package. On Tumbleweed, `"!name"` removes a conflicting package in the same transaction |
+| `packages` | list of strings | `[]` | Base packages, named the way the distro names them. Removing a name removes the package. On Tumbleweed, `"!name"` removes a conflicting package in the same transaction, even when the positive packages are already installed |
 | `init` | string | per distro | `systemd`, `runit`, `openrc`, `dinit` or `s6` |
 | `kernel_args` | list of strings | `[]` | Tumbleweed only: options kept in `/etc/kernel/cmdline`, one option each, no spaces |
 

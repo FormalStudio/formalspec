@@ -162,6 +162,25 @@ fn failed_bootstrap_restores_the_old_plist_and_job() {
 }
 
 #[test]
+fn a_transient_bootstrap_eio_retries_until_the_job_loads() {
+    let w = World::darwin();
+    let plist = w.paths.root.join("Library/LaunchDaemons/fspec.web.plist");
+    let svc = |exec: &str| resource(json!({"kind": "service", "name": "web", "exec": exec}));
+    let backends: &[&dyn Backend] = &[&LaunchdBackend];
+    apply_scope(&w.cx(Scope::System), backends, &[desired(svc("/bin/web"))]).unwrap();
+    w.runner.calls.lock().unwrap().clear();
+    w.runner.respond_once(
+        "launchctl bootstrap",
+        Output { status: 5, stderr: "Input/output error\n".into(), ..Output::default() },
+    );
+    let cx = w.cx(Scope::System);
+    let bootstrap = Cmd::new("launchctl").args(["bootstrap", "system", plist.to_string_lossy().as_ref()]);
+    let out = load_retry(&cx, &bootstrap, true, false).unwrap();
+    assert_eq!(out.status, 0);
+    assert_eq!(w.runner.lines().iter().filter(|l| l.starts_with("launchctl bootstrap")).count(), 2);
+}
+
+#[test]
 fn drift_reports_an_edited_plist() {
     let w = World::darwin();
     let backends: &[&dyn Backend] = &[&LaunchdBackend];

@@ -1268,7 +1268,7 @@ The base packages are not in the lock, so they are never pinned or cached;
 pin a package that matters by declaring it as a `pkg` as well. Dropping the
 whole `fedora(...)` declaration leaves its packages installed. On zypper
 distros a `!name` entry, zypper's own syntax, removes that package in the same
-transaction, for one that conflicts with a wanted one
+transaction, including when every positive package is already installed, for one that conflicts with a wanted one
 (`"tuned-ppd", "!power-profiles-daemon"`); drift reports it when it comes
 back. zypper removes a dropped name with `--clean-deps`, so the packages only it
 pulled in go too, and an apply that drops a name skips the solver dry run, which
@@ -1327,7 +1327,9 @@ sticks to plain sh, since its base system has no grep, sed or awk.
 
 openSUSE Tumbleweed's `tumbleweed(packages = [...])` and `pkg(..., source =
 zypper())` run `zypper --non-interactive install --auto-agree-with-licenses`
-and `zypper --non-interactive remove`; versions come from `rpm -q`. A
+and `zypper --non-interactive remove`; versions come from `rpm -q`. A failed rpm
+scriptlet is retried once against the same repository; a second failure stops the
+apply instead of recording a broken install as converged. A
 Tumbleweed host needs a `[zypper.<host>]` pin in the lock, and `plan` asks for
 `fspec update` without one. Apply points the distro repos at that snapshot:
 it writes the snapshot date to the zypp repo variable
@@ -1343,9 +1345,16 @@ to resolve: an upgrade of NetworkManager, tailscale or systemd-resolved restarts
 them from its scripts, and the next zypper call would otherwise fail every repo.
 Moving the pin rewrites only the variable and runs
 the upgrade again, which also downgrades when the pin moved back. Other repos
-such as openh264 are left alone. The undo puts the old variable and repo files
-back, re-enables the rolling repos and runs the same upgrade against them, so
-a failed apply returns to the snapshot it started from. `plan` reports drift
+such as openh264 are left alone. A repo initialization failure (exit 106) names
+the repo; fspec disables only the repos named in that failure and retries the
+upgrade, so an unrelated vendor outage does not roll back file and service changes.
+The undo puts the old variable and repo files back, re-enables the rolling repos
+and runs the same upgrade against them, but only after an upgrade succeeded: a
+failed initialization or solver never commits packages, so rollback does not run
+the same failing upgrade again. When the solver offers to keep an obsolete installed
+package, fspec temporarily locks exactly those packages and retries, then removes
+the locks whether the retry succeeds or fails. It never chooses dependency breaks
+or arbitrary removals with `--force-resolution`. `plan` reports drift
 when the variable, the snapshot repos or an enabled rolling repo disagree with
 the lock.
 
@@ -1362,7 +1371,7 @@ repo("1password", url = "https://downloads.1password.com/linux/rpm/stable/x86_64
 different fingerprint stops the apply before anything changes. Commit imports
 it with `rpm --import` unless `gpg-pubkey-<last 8 hex digits>` is already
 installed (libzypp trusts keys in the rpm database), then runs `zypper addrepo
---refresh <url> <name>`, replacing a repo of the same alias at another URL.
+--no-refresh <url> <name>`, replacing a repo of the same alias at another URL.
 Removing the resource runs `zypper removerepo` and keeps the key. Repos and the
 snapshot commit in the distro phase, before `pkg` packages, so a package from
 the repo installs in the same apply. The base packages commit in that phase

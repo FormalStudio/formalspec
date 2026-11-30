@@ -281,9 +281,14 @@ host(
 Moving the pin with the next `fspec update` rewrites the variable and runs the upgrade again.
 Moving it back to an older date downgrades. A failed apply restores the old variable and
 repository files and upgrades against them, so the machine returns to the snapshot it started
-from. Other repositories you added stay as they are.
+from. A repo initialization failure disables only the repository named in the error and retries,
+so an unrelated vendor outage does not roll back file and service changes. If the solver offers
+to keep an obsolete installed package another package needs, fspec locks that package only for
+the transaction and removes the lock afterward. It never ignores dependencies or chooses arbitrary
+package removals. Other repositories you added stay as they are.
 
-A `"!name"` entry in `packages` removes that package in the same transaction, for one that
+A `"!name"` entry in `packages` removes that package in the same transaction, even when every
+positive package is already installed, for one that
 conflicts with a package you want (`"tuned-ppd", "!power-profiles-daemon"`). A rollback removes
 only the packages that apply installed, never one that was there before, since zypper would also
 remove everything that depends on it.
@@ -309,7 +314,7 @@ pkg("1password", source = zypper(repo = "1password")),
 `key` and `fingerprint` go together. Before anything changes, apply downloads the key to
 `/var/cache/fspec/keys/<name>.asc` and checks its fingerprint with `gpg`. A different fingerprint
 stops the apply. Then apply imports the key with `rpm --import`, unless rpm already has it, and
-runs `zypper addrepo --refresh <url> <name>`. Removing the `repo` runs `zypper removerepo` and
+runs `zypper addrepo --no-refresh <url> <name>`, then refreshes it. Removing the `repo` runs `zypper removerepo` and
 keeps the key.
 
 Repositories are added before `pkg` packages install, so a package from the repository installs in
