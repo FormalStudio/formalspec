@@ -284,8 +284,9 @@ repository files and upgrades against them, so the machine returns to the snapsh
 from. A repo initialization failure disables only the repository named in the error and retries,
 so an unrelated vendor outage does not roll back file and service changes. If the solver offers
 to keep an obsolete installed package another package needs, fspec locks that package only for
-the transaction and removes the lock afterward. It never ignores dependencies or chooses arbitrary
-package removals. Other repositories you added stay as they are.
+the transaction and removes the lock afterward. If needed, zypper then resolves the complete
+retained version set with `--force-resolution`, after a dry run rejects dependency breaks and
+declared-package removal. Other repositories you added stay as they are.
 
 A `"!name"` entry in `packages` removes that package in the same transaction, even when every
 positive package is already installed, for one that

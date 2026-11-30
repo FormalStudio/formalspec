@@ -344,7 +344,7 @@ impl Backend for DistroBackend {
             if let Some(s) = pinned
                 && (text(&rec, REPO_SNAPSHOT).as_deref() != Some(s) || !zypper::snapshot_drift(cx, s).is_empty())
             {
-                zypper::move_to(cx, journal, s)?;
+                zypper::move_to(cx, journal, s, want)?;
             }
             let mut dropped: Vec<String> =
                 had.iter().filter(|n| !want.contains(n) && !n.starts_with('!')).cloned().collect();

@@ -92,7 +92,7 @@ fn remove(alias: &str) -> Cmd {
 
 /// Point the distro repos at `snapshot` and move every installed package to it. A rollback
 /// puts the old repos back first, then runs the same upgrade against them.
-pub(crate) fn move_to(cx: &Cx, journal: &mut Journal, snapshot: &str) -> Result<()> {
+pub(crate) fn move_to(cx: &Cx, journal: &mut Journal, snapshot: &str, declared: &[String]) -> Result<()> {
     let known = repos(cx);
     let dup = zypper(["dist-upgrade", "--auto-agree-with-licenses"]);
 
@@ -131,7 +131,7 @@ pub(crate) fn move_to(cx: &Cx, journal: &mut Journal, snapshot: &str) -> Result<
     // 106 is repo initialization failing before zypper can resolve or commit anything.
     if out.status != 106 {
         if out.status == 4 {
-            return keep_obsolete(cx, journal, &dup, &text).and_then(|()| wait_for_dns(cx));
+            return keep_obsolete(cx, journal, &dup, &text, declared).and_then(|()| wait_for_dns(cx));
         }
         bail!("`{dup}` exited {}: {}\n{}", out.status, out.stderr.trim(), out.stdout.trim())
     }
@@ -154,7 +154,7 @@ pub(crate) fn move_to(cx: &Cx, journal: &mut Journal, snapshot: &str) -> Result<
 /// Accept only zypper's own "keep obsolete" solutions: the new snapshot does not carry an
 /// installed package another one needs, so retaining it satisfies the dependency without breaking
 /// it or removing an application. Lock each such package for this transaction, never permanently.
-fn keep_obsolete(cx: &Cx, journal: &mut Journal, dup: &Cmd, text: &str) -> Result<()> {
+fn keep_obsolete(cx: &Cx, journal: &mut Journal, dup: &Cmd, text: &str, declared: &[String]) -> Result<()> {
     let mut retained = Vec::new();
     let mut out = fspec_core::runner::Output { status: 4, stdout: text.into(), stderr: String::new() };
     for _ in 0..32 {
@@ -198,18 +198,57 @@ fn keep_obsolete(cx: &Cx, journal: &mut Journal, dup: &Cmd, text: &str) -> Resul
             ));
         }
     }
-    if let Some(e) = failure {
-        bail!(e)
+    if out.status == 0 {
+        for name in &retained {
+            journal
+                .record(Undo::Run { cmd: zypper(["addlock", "--comment", "fspec snapshot transition"]).arg(name) })?;
+        }
+        journal.record(Undo::Run { cmd: dup.clone() })?;
+        return Ok(());
     }
+    resolve_retained(cx, journal, dup, &retained, declared)
+}
+
+/// Some transactions only resolve once the solver can choose all their retained versions
+/// together. Force the choice for those versions, never for a dependency break or removal of
+/// a declared package. Check the proposed transaction without committing it first.
+fn resolve_retained(cx: &Cx, journal: &mut Journal, dup: &Cmd, retained: &[String], declared: &[String]) -> Result<()> {
+    if retained.is_empty() {
+        bail!("zypper needs a manual solver choice")
+    }
+    let forced = dup.clone().arg("--force-resolution");
+    for name in retained {
+        cx.runner.check(&zypper(["addlock", "--comment", "fspec snapshot transition"]).arg(name))?;
+    }
+    let dry = forced.clone().arg("--dry-run");
+    let out = cx.runner.run(&dry)?;
+    let text = format!("{}\n{}", out.stdout, out.stderr);
     if out.status != 0 {
-        bail!(
-            "`{dup}` exited {} after retaining removed packages: {}\n{}",
-            out.status,
-            out.stderr.trim(),
-            out.stdout.trim()
-        )
+        bail!("zypper cannot retain the installed dependencies: {text}")
     }
-    for name in &retained {
+    if let Some(name) = declared.iter().find(|name| {
+        text.lines().any(|line| {
+            let line = line.trim();
+            line.starts_with("deinstallation of ") && line.contains(&format!("{name}-"))
+        })
+    }) {
+        bail!("retaining the installed dependencies would remove declared package {name}")
+    }
+    if text.lines().any(|l| l.trim_start().starts_with("break ") || l.contains("ignoring some of its dependencies")) {
+        bail!("retaining the installed dependencies would break a dependency")
+    }
+    let result = cx.runner.run(&forced)?;
+    for name in retained {
+        let unlock = zypper(["removelock"]).arg(name);
+        let cleanup = cx.runner.run(&unlock)?;
+        if cleanup.status != 0 {
+            bail!("`{unlock}` exited {}: {}\n{}", cleanup.status, cleanup.stderr.trim(), cleanup.stdout.trim())
+        }
+    }
+    if result.status != 0 {
+        bail!("`{forced}` exited {}: {}\n{}", result.status, result.stderr.trim(), result.stdout.trim())
+    }
+    for name in retained {
         journal.record(Undo::Run { cmd: zypper(["addlock", "--comment", "fspec snapshot transition"]).arg(name) })?;
     }
     journal.record(Undo::Run { cmd: dup.clone() })?;

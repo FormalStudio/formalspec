@@ -1353,8 +1353,10 @@ and runs the same upgrade against them, but only after an upgrade succeeded: a
 failed initialization or solver never commits packages, so rollback does not run
 the same failing upgrade again. When the solver offers to keep an obsolete installed
 package, fspec temporarily locks exactly those packages and retries, then removes
-the locks whether the retry succeeds or fails. It never chooses dependency breaks
-or arbitrary removals with `--force-resolution`. `plan` reports drift
+the locks whether the retry succeeds or fails. If those retries still cannot resolve,
+fspec lets zypper choose the complete retained version set with `--force-resolution`,
+first dry-running it and refusing declared-package removal or dependency breaks. It
+never accepts an unsafe solver solution. `plan` reports drift
 when the variable, the snapshot repos or an enabled rolling repo disagree with
 the lock.
 
