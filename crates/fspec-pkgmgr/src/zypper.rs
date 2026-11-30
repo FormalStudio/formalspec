@@ -155,30 +155,61 @@ pub(crate) fn move_to(cx: &Cx, journal: &mut Journal, snapshot: &str) -> Result<
 /// installed package another one needs, so retaining it satisfies the dependency without breaking
 /// it or removing an application. Lock each such package for this transaction, never permanently.
 fn keep_obsolete(cx: &Cx, journal: &mut Journal, dup: &Cmd, text: &str) -> Result<()> {
-    let names = obsolete_packages(text);
-    if names.is_empty() {
-        bail!("zypper needs a manual solver choice:\n{}", problems(text).join("\n"))
+    let mut retained = Vec::new();
+    let mut out = fspec_core::runner::Output { status: 4, stdout: text.into(), stderr: String::new() };
+    for _ in 0..32 {
+        let names = obsolete_packages(&format!("{}\n{}", out.stdout, out.stderr));
+        if names.is_empty() {
+            bail!(
+                "zypper needs a manual solver choice:\n{}",
+                problems(&format!("{}\n{}", out.stdout, out.stderr)).join("\n")
+            )
+        }
+        for name in names {
+            let lock = zypper(["addlock", "--comment", "fspec snapshot transition"]).arg(&name);
+            let unlock = zypper(["removelock"]).arg(&name);
+            journal.record(Undo::Run { cmd: unlock.clone() })?;
+            cx.runner.check(&lock)?;
+            retained.push(name);
+        }
+        out = cx.runner.run(dup)?;
+        if out.status == 0 {
+            break;
+        }
+        if out.status != 4 {
+            bail!(
+                "`{dup}` exited {} after retaining removed packages: {}\n{}",
+                out.status,
+                out.stderr.trim(),
+                out.stdout.trim()
+            )
+        }
     }
-    let lock = zypper(["addlock", "--comment", "fspec snapshot transition"]).args(&names);
-    let unlock = zypper(["removelock"]).args(&names);
-    journal.record(Undo::Run { cmd: unlock.clone() })?;
-    cx.runner.check(&lock)?;
-    let out = cx.runner.run(dup)?;
-    let cleanup = cx.runner.run(&unlock);
+    let mut failure = None;
+    for name in &retained {
+        let unlock = zypper(["removelock"]).arg(name);
+        let cleanup = cx.runner.run(&unlock)?;
+        if cleanup.status != 0 && failure.is_none() {
+            failure = Some(format!(
+                "`{unlock}` exited {}: {}\n{}",
+                cleanup.status,
+                cleanup.stderr.trim(),
+                cleanup.stdout.trim()
+            ));
+        }
+    }
+    if let Some(e) = failure {
+        bail!(e)
+    }
     if out.status != 0 {
-        let cleaned = cleanup.is_ok_and(|c| c.status == 0);
         bail!(
-            "`{dup}` exited {} after retaining removed packages: {}\n{}\nlocks removed: {cleaned}",
+            "`{dup}` exited {} after retaining removed packages: {}\n{}",
             out.status,
             out.stderr.trim(),
             out.stdout.trim()
         )
     }
-    let cleanup = cleanup?;
-    if cleanup.status != 0 {
-        bail!("`{unlock}` exited {}: {}\n{}", cleanup.status, cleanup.stderr.trim(), cleanup.stdout.trim())
-    }
-    for name in &names {
+    for name in &retained {
         journal.record(Undo::Run { cmd: zypper(["addlock", "--comment", "fspec snapshot transition"]).arg(name) })?;
     }
     journal.record(Undo::Run { cmd: dup.clone() })?;

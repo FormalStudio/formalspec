@@ -6,6 +6,13 @@ fn main() {
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| s.trim().to_string())
+        .or_else(|| {
+            std::fs::read_to_string(".git/HEAD")
+                .or_else(|_| std::fs::read_to_string(".git/FETCH_HEAD"))
+                .ok()
+                .and_then(|s| s.split_whitespace().next().map(str::to_string))
+        })
+        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=FSPEC_ENGINE_REV={rev}");
 }

@@ -1269,6 +1269,18 @@ fn a_snapshot_keeps_an_installed_dependency_the_new_snapshot_dropped() {
             stderr: String::new(),
         },
     );
+    w.runner.respond_once(
+        "zypper --non-interactive dist-upgrade",
+        Output {
+            status: 4,
+            stdout: "Problem: 2: the installed python313-jupyterlab requires jupyter-jupyterlab = 4.5.11\n\
+                     Solution 1: remove lock to allow removal of python313-jupyterlab\n\
+                     Solution 2: keep obsolete jupyter-jupyterlab-4.5.11-1.1.noarch\n\
+                     Solution 3: break python313-jupyterlab by ignoring some dependencies\n"
+                .into(),
+            stderr: String::new(),
+        },
+    );
     w.apply(Scope::System, &[distro_res(TW, &["htop"])]).unwrap();
     let lines = w.take();
     let lock =
@@ -1276,6 +1288,11 @@ fn a_snapshot_keeps_an_installed_dependency_the_new_snapshot_dropped() {
     let unlock = "zypper --non-interactive removelock python313-jupyterlab-4.5.11-1.1.noarch";
     assert!(lines.iter().any(|l| l == lock), "{lines:#?}");
     assert!(lines.iter().any(|l| l == unlock), "{lines:#?}");
+    let other_lock =
+        "zypper --non-interactive addlock --comment 'fspec snapshot transition' jupyter-jupyterlab-4.5.11-1.1.noarch";
+    let other_unlock = "zypper --non-interactive removelock jupyter-jupyterlab-4.5.11-1.1.noarch";
+    assert!(lines.iter().any(|l| l == other_lock), "{lines:#?}");
+    assert!(lines.iter().any(|l| l == other_unlock), "{lines:#?}");
     assert!(!lines.iter().any(|l| l.contains("--force-resolution")), "{lines:#?}");
     assert!(w.state(Scope::System).entries.contains_key(&distro_res(TW, &[]).resource.key()));
 }
