@@ -49,6 +49,10 @@ pub fn probe(alias: &str) -> Cmd {
     batch(alias).arg(format!("{FSPEC} facts --json"))
 }
 
+pub fn engine_rev(alias: &str) -> Cmd {
+    batch(alias).arg(format!("{FSPEC} facts --engine-rev"))
+}
+
 pub fn git_commit(spec_dir: &Path) -> Cmd {
     Cmd::new("git").arg("-C").arg(spec_dir.display().to_string()).args(["rev-parse", "HEAD"])
 }

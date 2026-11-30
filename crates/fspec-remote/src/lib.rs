@@ -17,7 +17,7 @@ pub use cmd::{Target, target};
 /// What this fspec can read, compared against the remote's before shipping it a spec. Bump it
 /// with every builtin, builtin argument, resource field or lock key a spec can use, since an
 /// older fspec fails on them, or worse, ignores an unknown lock key.
-pub const ENGINE: u32 = 17;
+pub const ENGINE: u32 = 18;
 
 /// What `fspec facts --json` prints: the machine as it is, to compare against its declaration.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -217,18 +217,27 @@ impl Remote<'_> {
     /// what this one does. A remote with no fspec at all gets the locked one first, for the
     /// platform the host declares, and is checked once it can answer.
     fn reach(&self, host: &Host, alias: &str) -> Result<Reach> {
+        let lock = Lock::load(&self.spec_dir.join("fspec.lock"))?;
+        let wanted = lock.pkg(engine::NAME, &engine::pkg().source.to_string()).and_then(|p| p.rev.as_deref());
         let (platform, engine) = match found(self.runner, alias)? {
             Some(Reach::Reachable(found)) => {
                 verify(host, &found)?;
-                if found.engine >= ENGINE {
+                if found.engine >= ENGINE && wanted.is_none() {
                     return Ok(Reach::Reachable(found));
+                }
+                if found.engine >= ENGINE
+                    && let Some(wanted) = wanted
+                {
+                    let out = self.runner.run(&cmd::engine_rev(alias))?;
+                    if out.status == 0 && out.stdout.trim() == wanted {
+                        return Ok(Reach::Reachable(found));
+                    }
                 }
                 (found.platform, Some(found.engine))
             }
             Some(unreachable) => return Ok(unreachable),
             None => (Facts::declared(&host.name, &host.platform, host.system.as_ref())?.platform(), None),
         };
-        let lock = Lock::load(&self.spec_dir.join("fspec.lock"))?;
         let tmp = tempfile::tempdir()?;
         let dest = tmp.path().join("pkg");
         match locked_engine(&lock, &platform) {
@@ -253,6 +262,12 @@ impl Remote<'_> {
         if let Reach::Reachable(found) = &reach {
             verify(host, found)?;
             current(alias, found)?;
+            if let Some(wanted) = wanted {
+                let out = self.runner.run(&cmd::engine_rev(alias))?;
+                if out.status != 0 || out.stdout.trim() != wanted {
+                    bail!("{alias} still runs fspec at {}, the lock wants {wanted}", out.stdout.trim());
+                }
+            }
         }
         Ok(reach)
     }

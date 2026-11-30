@@ -327,6 +327,7 @@ struct Bootstrap {
     body: Vec<u8>,
     installed: std::sync::atomic::AtomicBool,
     missing: bool,
+    outdated_rev: bool,
 }
 
 impl fspec_core::runner::Runner for Bootstrap {
@@ -335,11 +336,16 @@ impl fspec_core::runner::Runner for Bootstrap {
         use std::sync::atomic::Ordering;
         let line = cmd.to_string();
         self.calls.lock().unwrap().push(line.clone());
+        if line.contains("facts --engine-rev") {
+            let rev =
+                if self.installed.load(Ordering::SeqCst) { "abc" } else { "40fe69aec11cab1feffc032025df6a3932e8e8cf" };
+            return Ok(ok(&format!("{rev}\n")));
+        }
         if line.contains("fspec facts --json") {
             if self.missing && !self.installed.load(Ordering::SeqCst) {
                 return Ok(Output { status: 127, stdout: String::new(), stderr: "fspec: not found".into() });
             }
-            let engine = if self.installed.load(Ordering::SeqCst) { ENGINE } else { 3 };
+            let engine = if self.installed.load(Ordering::SeqCst) || self.outdated_rev { ENGINE } else { 3 };
             return Ok(ok(
                 &json!({"hostname": "g815", "platform": "x86_64-linux", "distro": "bazzite", "engine": engine})
                     .to_string(),
@@ -423,6 +429,39 @@ fn an_older_remote_gets_the_locked_engine_before_the_spec() {
         calls[at("sudo install")].ends_with("/usr/local/bin/fspec && rm -f \"$HOME/.cache/fspec/engine.new\"'"),
         "{calls:#?}"
     );
+}
+
+#[test]
+fn an_outdated_revision_gets_the_locked_engine_before_the_spec() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = fspec_core::engine::pkg().source.to_string();
+    let oci = "ghcr.io/o/fspec-cache/fspec@sha256:0123";
+    fs::write(
+        dir.path().join("fspec.lock"),
+        format!(
+            "[[pkg]]\nname = \"fspec\"\nsource = \"{source}\"\nrev = \"abc\"\n\n[pkg.x86_64-linux]\noci = \"{oci}\"\n"
+        ),
+    )
+    .unwrap();
+    let runner = Bootstrap { body: engine_tar(), outdated_rev: true, ..Default::default() };
+    let h = host("g815", "x86_64-linux", "bazzite");
+    let r = Remote {
+        runner: &runner,
+        spec_dir: dir.path().into(),
+        spec_file: "spec.star".into(),
+        dirty: false,
+        loads_cache: None,
+        commit: None,
+        wait: true,
+        checkout: None,
+    };
+    r.plan(&h, "g815").unwrap();
+    let calls = runner.calls.lock().unwrap();
+    let at = |needle: &str| {
+        calls.iter().position(|c| c.contains(needle)).unwrap_or_else(|| panic!("no {needle}: {calls:#?}"))
+    };
+    assert!(at("facts --engine-rev") < at("oras pull"), "{calls:#?}");
+    assert!(at("sudo install") < at("tar"), "{calls:#?}");
 }
 
 #[test]

@@ -225,13 +225,19 @@ qmp_status() { sed -n 's/.*"status": *"\([a-z-]*\)".*/\1/p' | tail -n 1; }
 # asker has gone, and the next connection reads it, so a guest-sync goes first.
 qga() {
   command -v socat >/dev/null || die "socat is not installed on $(hostname)"
-  local id=$RANDOM$RANDOM line=
-  coproc QGA { socat - "UNIX-CONNECT:$dir/qga.sock" 2>/dev/null; }
-  printf '{"execute":"guest-sync","arguments":{"id":%s}}\n' "$id" >&"${QGA[1]}"
-  while read -r -t 10 line <&"${QGA[0]}"; do [ "$line" = "{\"return\": $id}" ] && break; done
-  [ "$line" = "{\"return\": $id}" ] && printf '%s\n' "$1" >&"${QGA[1]}" && read -r -t 10 line <&"${QGA[0]}" || line=
-  kill "$QGA_PID" 2>/dev/null || true
-  wait "$QGA_PID" 2>/dev/null || true
+  local id=$RANDOM$RANDOM line= qga_in=$dir/qga.in
+  rm -f "$qga_in"
+  mkfifo "$qga_in"
+  socat - "UNIX-CONNECT:$dir/qga.sock" 2>/dev/null <>"$qga_in" &
+  local qga_pid=$!
+  exec 3<>"$qga_in"
+  printf '{"execute":"guest-sync","arguments":{"id":%s}}\n' "$id" >&3
+  while read -r -t 10 line <&3; do [ "$line" = "{\"return\": $id}" ] && break; done
+  [ "$line" = "{\"return\": $id}" ] && printf '%s\n' "$1" >&3 && read -r -t 10 line <&3 || line=
+  exec 3>&-
+  kill "$qga_pid" 2>/dev/null || true
+  wait "$qga_pid" 2>/dev/null || true
+  rm -f "$qga_in"
   printf '%s\n' "$line"
 }
 "#;

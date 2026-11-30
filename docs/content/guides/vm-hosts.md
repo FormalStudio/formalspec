@@ -84,6 +84,8 @@ fspec vm stop fstestvm0      # the run and everything it wrote are gone
 
 `save` asks the guest agent to wait for `systemctl is-system-running`, sync and drop its page
 cache, then writes RAM and device state through zstd (about 170 MB for an idle 3 GiB guest).
+The agent handshake uses a named pipe and background `socat`, so the host scripts also parse with
+macOS's Bash 3.2 rather than requiring `coproc`.
 `resume` restores it onto a new qcow2 overlay of the disk and a copy of the UEFI variables in
 `$TMPDIR` (tmpfs on most hosts), so every run starts on the same clean machine, and sets the
 guest's clock, which is the save's otherwise. A cold `start` drops the save, since the disk moves

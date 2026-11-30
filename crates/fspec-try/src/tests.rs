@@ -317,7 +317,7 @@ mod vm {
     fn save_and_resume_parse() -> bool {
         [save("fstestvm0").unwrap(), resume("fstestvm0", &decl()).unwrap()]
             .iter()
-            .all(|s| std::process::Command::new("bash").args(["-n", "-c", s]).status().unwrap().success())
+            .all(|s| std::process::Command::new("/bin/bash").args(["-n", "-c", s]).status().unwrap().success())
     }
 
     #[test]
@@ -434,7 +434,7 @@ mod vm {
             send_keys("fstestvm0", &text_keys("Hi!\n").unwrap()).unwrap(),
         ];
         for s in scripts {
-            let out = std::process::Command::new("bash").args(["-n", "-c", &s]).output().unwrap();
+            let out = std::process::Command::new("/bin/bash").args(["-n", "-c", &s]).output().unwrap();
             assert!(out.status.success(), "{}\n{s}", String::from_utf8_lossy(&out.stderr));
         }
     }

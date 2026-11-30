@@ -73,8 +73,9 @@ Once `fspec update` has locked it, a Linux host keeps fspec current itself: ever
 carries an `fspec` package pinned in `fspec.lock`, and `/usr/local/bin/fspec` links to it. Until
 then the host keeps the fspec it runs. A remote host
 with an older fspec gets the locked one installed over ssh before the apply, once CI has built
-it and `fspec update --cache` recorded it. Without that build it refuses with `fspec on <host>
-is older than this one`.
+it and `fspec update --cache` recorded it. Without that build the locked revision is built on the
+host's builders, or the host itself when it names none. A stale revision upgrades even when its
+schema number already matches.
 
 ## Optional tools
 

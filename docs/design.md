@@ -2359,8 +2359,11 @@ through the `Runner`:
    prints the remote fspec's engine number, raised with every builtin, field
    or lock key a spec can use; one lower than this fspec's fails the same way
    (`fspec on g815 is older than this one (engine 0 < 1)`), since it may
-   reject the spec or ignore lock keys it does not know, unless the lock pins
-   [the engine](#the-engine). A remote with no fspec at all, such as a new
+   reject the spec or ignore lock keys it does not know. The locked engine's
+   revision is compared separately with `fspec facts --engine-rev`: a stale
+   engine with a current schema number still upgrades before the spec runs,
+   so a solver or apply fix in the lock is the one used for this apply. A
+   remote with no fspec at all, such as a new
    [VM host](#vm-hosts), is handled the same way for the platform its host
    declares, and checked against its declaration once the installed fspec
    answers. With a CI build for the remote's platform the

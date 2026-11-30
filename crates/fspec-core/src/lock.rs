@@ -314,7 +314,11 @@ snapshot = "20261020"
             parts: Default::default(),
             artifacts: BTreeMap::new(),
         };
+        static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
+        let old = std::env::var_os("XDG_CACHE_HOME");
+        unsafe { std::env::set_var("XDG_CACHE_HOME", dir.path()) };
         let path = dir.path().join("fspec.lock");
         let mut base = Lock::default();
         base.upsert(entry("a", "1"));
@@ -336,5 +340,9 @@ snapshot = "20261020"
             disk.pkg.iter().map(|p| format!("{}={}", p.name, p.version.as_deref().unwrap())).collect();
         assert_eq!(versions, ["a=2", "b=2"]);
         assert_eq!(disk.zypper["e1504g"].snapshot, "20261028");
+        match old {
+            Some(v) => unsafe { std::env::set_var("XDG_CACHE_HOME", v) },
+            None => unsafe { std::env::remove_var("XDG_CACHE_HOME") },
+        }
     }
 }

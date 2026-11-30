@@ -274,6 +274,9 @@ enum Command {
     Facts {
         #[arg(long)]
         json: bool,
+        /// The engine source revision, for a remote applying a newer lock before its own update.
+        #[arg(long, hide = true)]
+        engine_rev: bool,
     },
     /// List app data under ~/.config, ~/.local/share, ~/.local/state and ~/.cache that no
     /// package claims and no managed file covers.
@@ -947,7 +950,11 @@ fn main() -> Result<()> {
             println!("{out}");
             Ok(())
         }
-        Command::Facts { json } => {
+        Command::Facts { json, engine_rev } => {
+            if *engine_rev {
+                println!("{}", env!("FSPEC_ENGINE_REV"));
+                return Ok(());
+            }
             let probe = Probe::local(local_hostname(), &paths);
             if *json {
                 println!("{}", serde_json::to_string(&probe)?);
