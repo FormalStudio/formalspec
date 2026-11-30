@@ -7,6 +7,12 @@ use fspec_core::runner::{Output, RecordingRunner};
 use fspec_remote::{ENGINE, Planned, Remote, apply_all, order};
 use serde_json::json;
 
+fn engine_build_key(platform: &str) -> String {
+    let identity =
+        fspec_build::identity(&fspec_core::engine::build_for(platform), fspec_core::engine::REPO, "abc", None).unwrap();
+    fspec_build::key(&identity)
+}
+
 fn host(name: &str, platform: &str, distro: &str) -> Host {
     let system = if platform.ends_with("darwin") {
         json!(null)
@@ -400,7 +406,8 @@ fn an_older_remote_gets_the_locked_engine_before_the_spec() {
     fs::write(
         dir.path().join("fspec.lock"),
         format!(
-            "[[pkg]]\nname = \"fspec\"\nsource = \"{source}\"\nrev = \"abc\"\n\n[pkg.x86_64-linux]\noci = \"{oci}\"\n"
+            "[[pkg]]\nname = \"fspec\"\nsource = \"{source}\"\nrev = \"abc\"\n\n[pkg.x86_64-linux]\noci = \"{oci}\"\nbuild = \"{}\"\n",
+            engine_build_key("x86_64-linux")
         ),
     )
     .unwrap();
@@ -432,6 +439,36 @@ fn an_older_remote_gets_the_locked_engine_before_the_spec() {
 }
 
 #[test]
+fn a_cached_engine_from_another_revision_is_not_used() {
+    let mut lock = fspec_core::Lock::default();
+    let source = fspec_core::engine::pkg().source.to_string();
+    let rev = "abc";
+    let identity =
+        fspec_build::identity(&fspec_core::engine::build_for("x86_64-linux"), fspec_core::engine::REPO, rev, None)
+            .unwrap();
+    let mut locked = fspec_core::lock::LockedPkg {
+        name: "fspec".into(),
+        source,
+        version: None,
+        rev: Some(rev.into()),
+        patches: None,
+        parts: Default::default(),
+        artifacts: Default::default(),
+    };
+    let mut artifact = fspec_core::lock::Artifact {
+        oci: Some("ghcr.io/o/fspec-cache/fspec@sha256:0123".into()),
+        ..Default::default()
+    };
+    locked.artifacts.insert("x86_64-linux".into(), artifact.clone());
+    lock.upsert(locked.clone());
+    assert_eq!(fspec_remote::locked_engine(&lock, "x86_64-linux"), None);
+    artifact.build = Some(fspec_build::key(&identity));
+    locked.artifacts.insert("x86_64-linux".into(), artifact);
+    lock.upsert(locked);
+    assert_eq!(fspec_remote::locked_engine(&lock, "x86_64-linux"), Some("ghcr.io/o/fspec-cache/fspec@sha256:0123"));
+}
+
+#[test]
 fn an_outdated_revision_gets_the_locked_engine_before_the_spec() {
     let dir = tempfile::tempdir().unwrap();
     let source = fspec_core::engine::pkg().source.to_string();
@@ -439,7 +476,8 @@ fn an_outdated_revision_gets_the_locked_engine_before_the_spec() {
     fs::write(
         dir.path().join("fspec.lock"),
         format!(
-            "[[pkg]]\nname = \"fspec\"\nsource = \"{source}\"\nrev = \"abc\"\n\n[pkg.x86_64-linux]\noci = \"{oci}\"\n"
+            "[[pkg]]\nname = \"fspec\"\nsource = \"{source}\"\nrev = \"abc\"\n\n[pkg.x86_64-linux]\noci = \"{oci}\"\nbuild = \"{}\"\n",
+            engine_build_key("x86_64-linux")
         ),
     )
     .unwrap();
@@ -472,7 +510,8 @@ fn a_remote_with_no_fspec_gets_the_locked_engine_for_its_declared_platform() {
     fs::write(
         dir.path().join("fspec.lock"),
         format!(
-            "[[pkg]]\nname = \"fspec\"\nsource = \"{source}\"\nrev = \"abc\"\n\n[pkg.x86_64-linux]\noci = \"{oci}\"\n"
+            "[[pkg]]\nname = \"fspec\"\nsource = \"{source}\"\nrev = \"abc\"\n\n[pkg.x86_64-linux]\noci = \"{oci}\"\nbuild = \"{}\"\n",
+            engine_build_key("x86_64-linux")
         ),
     )
     .unwrap();

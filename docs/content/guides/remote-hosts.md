@@ -192,8 +192,8 @@ what a host is, and a wrong `ssh` destination cannot turn into a wrong apply.
 field or lock key. An fspec on the host with a lower number may reject the spec or ignore lock
 entries it does not know. fspec also compares the engine's source revision with the lock, so an
 outdated engine upgrades even when its schema number matches. The locked fspec is installed before
-the spec runs: the CI build when the lock records one for the host's platform, otherwise a build
-from the locked commit, run by the host's builders or, when it names none, by the host's own fspec.
+the spec runs: the CI build when its build key matches the locked revision and recipe, otherwise
+a build from the locked commit, run by the host's builders or, when it names none, by the host's own fspec.
 fspec never copies itself to the host, since the binary on your machine may not run there.
 
 ### 2. Check the tree

@@ -106,11 +106,20 @@ pub fn current(alias: &str, probe: &Probe) -> Result<()> {
     Ok(())
 }
 
-/// The CI build of the locked engine for `platform`, which an older remote gets before it is
-/// handed the spec. Its own applies keep it current from then on.
+/// The CI build of the locked engine for `platform`, when its recipe and revision match the
+/// lock's `build` key. A lock update drops that key, so an older cached engine is never installed
+/// in place of the revision the apply needs.
 pub fn locked_engine<'l>(lock: &'l Lock, platform: &str) -> Option<&'l str> {
     let source = engine::pkg().source.to_string();
-    lock.named(engine::NAME).find(|p| p.source == source)?.artifacts.get(platform)?.oci.as_deref()
+    let locked = lock.named(engine::NAME).find(|p| p.source == source)?;
+    let rev = locked.rev.as_deref()?;
+    let identity =
+        fspec_build::identity(&engine::build_for(platform), engine::REPO, rev, locked.patches.as_deref()).ok()?;
+    let artifact = locked.artifacts.get(platform)?;
+    if artifact.build.as_deref() != Some(&*fspec_build::key(&identity)) {
+        return None;
+    }
+    artifact.oci.as_deref()
 }
 
 pub enum Reach {

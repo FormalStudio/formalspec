@@ -7,6 +7,7 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+fspec-build.workspace = true
 fspec-core.workspace = true
 fspec-store.workspace = true
 serde.workspace = true

@@ -2366,8 +2366,9 @@ through the `Runner`:
    remote with no fspec at all, such as a new
    [VM host](#vm-hosts), is handled the same way for the platform its host
    declares, and checked against its declaration once the installed fspec
-   answers. With a CI build for the remote's platform the
-   driving fspec pulls it; without one (CI has not caught up with a lock bump)
+   answers. With a CI build for the remote's platform whose build key matches
+   the locked revision and recipe the driving fspec pulls it; a stale cache
+   entry is never used. Without one (CI has not caught up with a lock bump)
    it ships a job file for the locked rev to the host's builders in order (the
    host itself when it names none, as a host with builders should not compile)
    and has their own fspec run `sudo fspec build --job` in `~/.cache/fspec/engine-build`
