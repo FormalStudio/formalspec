@@ -69,7 +69,9 @@ pub fn run(
                 out: &out,
                 cache: &cache,
             };
-            fspec_build::builders::build_anywhere(runner, &host.builders, &job)?
+            let archive = fspec_build::builders::build_anywhere(runner, &host.builders, &job)?;
+            fspec_store::unpack_built(&archive, &out, fspec_core::engine::NAME)?;
+            out.join("bin").join(fspec_core::engine::NAME)
         }
     };
     let exe = work.path().join("engine");
