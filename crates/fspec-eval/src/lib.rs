@@ -23,6 +23,7 @@ use serde::{Serialize, Serializer};
 use serde_json::{Map, Value as Json};
 use starlark::environment::{FrozenModule, Globals, GlobalsBuilder, LibraryExtension, Module};
 use starlark::eval::{Evaluator, FileLoader};
+use starlark::starlark_complex_value;
 use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::syntax::{AstModule, Dialect};
@@ -30,7 +31,10 @@ use starlark::values::dict::DictRef;
 use starlark::values::list::ListRef;
 use starlark::values::structs::AllocStruct;
 use starlark::values::tuple::{TupleRef, UnpackTuple};
-use starlark::values::{Heap, ProvidesStaticType, StarlarkValue, Value, starlark_value};
+use starlark::values::{
+    Coerce, Freeze, Heap, NoSerialize, ProvidesStaticType, StarlarkValue, Trace, Value, ValueLifetimeless, ValueLike,
+    starlark_value,
+};
 
 /// The result of evaluating a spec: every host it declares, modules expanded.
 #[derive(Debug)]
@@ -318,6 +322,63 @@ impl Serialize for Resource_ {
     }
 }
 
+/// What `user(...)` returns: the account as JSON, and its `modules`, which stay Starlark values
+/// (functions among them) until `host(...)` expands them with the host's facts.
+#[derive(Debug, Clone, ProvidesStaticType, Allocative, Trace, Freeze, Coerce, NoSerialize)]
+#[repr(C)]
+struct UserDeclGen<V: ValueLifetimeless> {
+    /// The validated JSON form, as text so the value coerces between heaps.
+    json: String,
+    modules: V,
+}
+
+starlark_complex_value!(UserDecl);
+
+impl<V: ValueLifetimeless> fmt::Display for UserDeclGen<V> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "user({})", self.json)
+    }
+}
+
+impl<V: ValueLifetimeless> UserDeclGen<V> {
+    fn data(&self) -> Json {
+        serde_json::from_str(&self.json).unwrap_or_default()
+    }
+}
+
+#[starlark_value(type = "user")]
+impl<'v, V: ValueLike<'v>> StarlarkValue<'v> for UserDeclGen<V>
+where
+    Self: ProvidesStaticType<'v>,
+{
+    fn get_attr(&self, attribute: &str, heap: Heap<'v>) -> Option<Value<'v>> {
+        self.data().get(attribute).map(|v| heap.alloc(v.clone()))
+    }
+
+    fn has_attr(&self, attribute: &str, _heap: Heap<'v>) -> bool {
+        self.data().get(attribute).is_some()
+    }
+}
+
+fn user_<'v>(args: UnpackTuple<Value<'v>>, kwargs: Value<'v>, heap: Heap<'v>) -> anyhow::Result<UserDecl<'v>> {
+    let mut modules = Value::new_none();
+    let mut plain = Vec::new();
+    if let Some(kw) = DictRef::from_value(kwargs) {
+        for (k, v) in kw.iter() {
+            match k.unpack_str() {
+                Some("modules") => modules = v,
+                Some("resources") => {
+                    bail!("user(): unknown field `resources`; a user's resources come from its modules")
+                }
+                _ => plain.push((k, v)),
+            }
+        }
+    }
+    let rest = heap.alloc(starlark::values::dict::AllocDict(plain));
+    let r = make::<Resource>("user", &["name"], args, rest)?;
+    Ok(UserDecl { json: r.data.to_string(), modules })
+}
+
 /// Map positional and keyword arguments onto field names, as JSON.
 fn fields<'v>(what: &str, names: &[&str], args: &[Value<'v>], kwargs: Value<'v>) -> anyhow::Result<Map<String, Json>> {
     if args.len() > names.len() {
@@ -492,13 +553,14 @@ fn host_<'v>(
     eval: &mut Evaluator<'v, '_, '_>,
 ) -> anyhow::Result<Resource_> {
     let mut modules = Value::new_none();
+    let mut users = Value::new_none();
     let mut plain = Vec::new();
     if let Some(kw) = DictRef::from_value(kwargs) {
         for (k, v) in kw.iter() {
-            if k.unpack_str() == Some("modules") {
-                modules = v;
-            } else {
-                plain.push((k, v));
+            match k.unpack_str() {
+                Some("modules") => modules = v,
+                Some("users") => users = v,
+                _ => plain.push((k, v)),
             }
         }
     }
@@ -517,9 +579,6 @@ fn host_<'v>(
         None => None,
     };
     let facts = Facts::declared(&name, &platform, system.as_ref())?;
-    if let Some(users) = map.get_mut("users") {
-        untag(&what, "users", "user", users)?;
-    }
     if let Some(builders) = map.get_mut("builders") {
         untag(&what, "builders", "builder", builders)?;
     }
@@ -533,9 +592,28 @@ fn host_<'v>(
         }
     }
 
-    let facts_value = facts_struct(heap, &facts);
+    let facts_value = facts_struct(heap, &facts, None);
     let mut resources = Vec::new();
     expand(&what, modules, facts_value, eval, &mut resources)?;
+    let mut declared_users = Vec::new();
+    if !users.is_none() {
+        let items = ListRef::from_value(users).with_context(|| format!("{what}(users = ...) must be a list"))?;
+        for v in items.iter() {
+            let u = UserDecl::from_value(v).with_context(|| format!("{what}(users = ...) takes user(...) values"))?;
+            let mut data = u.data();
+            let uname = data.get("name").and_then(Json::as_str).unwrap_or_default().to_string();
+            let owned = user_resources(&what, &uname, u.modules, &facts, eval)?;
+            let obj = data.as_object_mut().context("user(...) is an object")?;
+            obj.remove("kind");
+            if !owned.is_empty() {
+                obj.insert("resources".into(), Json::Array(owned));
+            }
+            declared_users.push(data);
+        }
+    }
+    if !declared_users.is_empty() {
+        map.insert("users".into(), Json::Array(declared_users));
+    }
     // macOS hosts take fspec from their own package manager for now.
     let declares_engine = resources.iter().any(|r| {
         r.get("kind").and_then(Json::as_str) == Some("pkg")
@@ -571,14 +649,69 @@ fn platform_struct<'v>(heap: Heap<'v>, name: &str, os: &str, arch: &str) -> Valu
     ]))
 }
 
-fn facts_struct<'v>(heap: Heap<'v>, f: &Facts) -> Value<'v> {
+/// What a module function is called with. `user` is `None` for the host's own modules, and
+/// `struct(name, home)` while a user's modules expand.
+fn facts_struct<'v>(heap: Heap<'v>, f: &Facts, user: Option<&str>) -> Value<'v> {
     let platform = platform_struct(heap, &f.platform(), &f.os.to_string(), &f.arch);
+    let user = match user {
+        None => Value::new_none(),
+        Some(name) => {
+            let home = match f.os {
+                Os::Darwin => format!("/Users/{name}"),
+                Os::Linux if name == "root" => "/root".into(),
+                Os::Linux => format!("/home/{name}"),
+            };
+            heap.alloc(AllocStruct([("name", heap.alloc(name)), ("home", heap.alloc(home))]))
+        }
+    };
     heap.alloc(AllocStruct([
         ("name", heap.alloc(f.name.as_str())),
         ("platform", platform),
         ("distro", heap.alloc(f.distro.as_str())),
         ("init", heap.alloc(f.init.to_string())),
+        ("user", user),
     ]))
+}
+
+/// Expand one user's `modules` with `host.user` set, and refuse what would not live in that
+/// user's account: a system file, service, timer, secret or setting belongs in the host's
+/// modules. Packages are machine-wide and allowed, with their system-scope parts refused the same.
+fn user_resources<'v>(
+    what: &str,
+    user: &str,
+    modules: Value<'v>,
+    facts: &Facts,
+    eval: &mut Evaluator<'v, '_, '_>,
+) -> anyhow::Result<Vec<Json>> {
+    let who = format!("{what}: user({user})");
+    let mut out = Vec::new();
+    let facts_value = facts_struct(eval.heap(), facts, Some(user));
+    expand(&who, modules, facts_value, eval, &mut out)?;
+    for json in &out {
+        let kind = json.get("kind").and_then(Json::as_str).unwrap_or_default();
+        if matches!(kind, "sync" | "user" | "repo") {
+            bail!("{who}: {kind}(...) is host-wide; return it from the host's modules");
+        }
+        let r: Resource = serde_json::from_value(json.clone())?;
+        let parts: Vec<Resource> = match &r {
+            Resource::Pkg(p) => p
+                .files
+                .iter()
+                .cloned()
+                .map(Resource::File)
+                .chain(p.services.iter().cloned().map(Resource::Service))
+                .chain(p.timers.iter().cloned().map(Resource::Timer))
+                .collect(),
+            other => vec![other.clone()],
+        };
+        if let Some(system) = parts.iter().find(|r| r.scope() == fspec_core::Scope::System) {
+            bail!(
+                "{who}: {} is system-wide, so it cannot belong to one user; return it from the host's modules",
+                system.key()
+            );
+        }
+    }
+    Ok(out)
 }
 
 /// Flatten a `modules` value: resources, lists of them, `None`, and functions called with the host.
@@ -590,6 +723,15 @@ fn expand<'v>(
     out: &mut Vec<Json>,
 ) -> anyhow::Result<()> {
     if v.is_none() {
+        return Ok(());
+    }
+    if let Some(u) = UserDecl::from_value(v) {
+        if !u.modules.is_none() {
+            bail!("{what}: a user(...) with modules goes in host(users = ...)");
+        }
+        let mut data = u.data();
+        data.as_object_mut().map(|o| o.insert("kind".into(), "user".into()));
+        out.push(data);
         return Ok(());
     }
     if let Some(r) = Resource_::from_value(v) {
@@ -743,8 +885,9 @@ fn builtins(builder: &mut GlobalsBuilder) {
     fn user<'v>(
         #[starlark(args)] args: UnpackTuple<Value<'v>>,
         #[starlark(kwargs)] kwargs: Value<'v>,
-    ) -> anyhow::Result<Resource_> {
-        make::<Resource>("user", &["name"], args, kwargs)
+        heap: Heap<'v>,
+    ) -> anyhow::Result<UserDecl<'v>> {
+        user_(args, kwargs, heap)
     }
 
     fn builder<'v>(

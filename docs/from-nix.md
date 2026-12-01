@@ -74,6 +74,8 @@ the store-wide build graph and hand-written hashes.
 | `nvim-treesitter.withAllGrammars` | nvim-treesitter's own `install()`, which compiles parsers with `tree-sitter-cli` |
 | `launchd.daemons`, `launchd.user.agents` with `StartCalendarInterval` | `timer(...)` |
 | a login item (`open -g -j -a App.app` at load) | `service(..., user = True)` with the default `restart = "no"` |
+| `home-manager.users.<u> = { imports = [...]; }` | `user("<u>", modules = [...])`: the same module functions, with `host.user` set and `~` that user's home; packages stay machine-wide |
+| nix-darwin `users.users.<u>` with `createHome` | `user("<u>", ...)` on a macOS host: a missing account is created with `sysadminctl`, its home with it |
 | `users.users.<u>.autoSubUidGidRange` | automatic: every Linux `user(...)` without a range gets a free 65536-wide one in `/etc/subuid` and `/etc/subgid` |
 | `users.users.<u>.openssh.authorizedKeys` | a `file(...)` in `/etc/ssh/authorized_keys.d/<u>` named by `AuthorizedKeysFile`; fspec writes real files, so nix-darwin's `AuthorizedKeysCommand /bin/cat` is not needed |
 | `security.sudo.extraConfig` | `file("/etc/sudoers.d/...", perms = "0440")` |

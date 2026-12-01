@@ -63,6 +63,7 @@ A function in `modules` receives a struct with:
 | `platform.is_linux`, `platform.is_darwin` | `True` or `False` |
 | `distro` | `"fedora"`, `"bazzite"`, `"arch"`, `"debian"`, `"ubuntu"`, `"void"`, `"aerynos"`, `"opensuse-tumbleweed"`, `"macos"` |
 | `init` | `"systemd"`, `"launchd"`, `"runit"`, `"openrc"`, `"dinit"`, `"s6"` |
+| `user` | `None` in the host's own modules; in a user's modules, `name` and `home` (`"/Users/ana"`) |
 
 `modules` takes `pkg`, `file`, `service`, `timer`, `user`, `secret`, `defaults`, `setting`, `repo`
 and `sync`. A `sync` in `modules` joins the host's `sync` list. `image(...)` and the distro
@@ -312,7 +313,7 @@ A scheduled job: a systemd timer, a cron entry or a launchd calendar interval.
 ## user
 
 ```starlark
-user(name, uid = None, shell = None, groups = [], admin = None, full_name = None)
+user(name, uid = None, shell = None, groups = [], admin = None, full_name = None, modules = [])
 ```
 
 | Argument | Type | Default | Meaning |
@@ -323,6 +324,15 @@ user(name, uid = None, shell = None, groups = [], admin = None, full_name = None
 | `groups` | list of strings | `[]` | Supplementary groups. Linux only. fspec adds missing groups and never removes one |
 | `admin` | bool | none | macOS only: whether the account is in the `admin` group. Unset leaves membership alone |
 | `full_name` | string | none | The display name given when fspec creates the account (`useradd -c` on Linux) |
+| `modules` | resource, list, function or `None` | `[]` | What this account has: expanded like the host's `modules`, with `host.user` set. Only in `host(users = ...)` |
+
+A user's modules may return home files and secrets (`~/...`), `user = True` services and timers,
+user `defaults`, and packages. The first four belong to that account: `~` is its home and fspec
+applies them as it (see [Several people on one Mac](../guides/users-and-macos.md#several-people-on-one-mac)).
+Packages are machine-wide and installed once, however many users declare them. Anything else
+system-wide (a file outside `~`, a system service, `setting`, `repo`, `sync`, another `user`) is an
+evaluation error naming the user. `fspec eval` lists what each user's modules returned under that
+user's `resources`.
 
 On Linux a missing account is created with `useradd`, and an existing one gets the declared UID and shell with `usermod`. An account with no subordinate uid or gid range in `/etc/subuid` or `/etc/subgid` gets a free 65536-wide one. On macOS a missing account is created with `sysadminctl -addUser` and a random password nobody keeps; an existing one gets its login shell, its UID checked, and its `admin` membership when `admin` is set.
 

@@ -207,6 +207,8 @@ first. [Remote hosts](guides/remote-hosts.md) covers builders and `plan --all`.
 | `nvim-treesitter.withAllGrammars` | nvim-treesitter's own `install()`, which compiles parsers with `tree-sitter-cli` |
 | `launchd.daemons`, `launchd.user.agents` with `StartCalendarInterval` | `timer(...)` |
 | A login item (`open -g -j -a App.app` at load) | `service(..., user = True)` with the default `restart = "no"` |
+| `home-manager.users.<u> = { imports = [...]; }` | `user("<u>", modules = [...])`: the same module functions, with `host.user` set and `~` that user's home. Packages stay machine-wide |
+| nix-darwin `users.users.<u>` with `createHome` | `user("<u>", ...)` on a macOS host. A missing account is created with `sysadminctl`, its home with it |
 | `users.users.<u>.openssh.authorizedKeys` | A `file(...)` in `/etc/ssh/authorized_keys.d/<u>`, named by `AuthorizedKeysFile`. fspec writes real files, so nix-darwin's `AuthorizedKeysCommand /bin/cat` is not needed |
 | `security.sudo.extraConfig` | `file("/etc/sudoers.d/...", perms = "0440")` |
 | `fonts.packages` with vendored files | `file("/Library/Fonts/<font>", src = ...)` on macOS |

@@ -11,7 +11,7 @@ pub fn jobs(hosts: &[Host]) -> Vec<(String, String)> {
     let all: BTreeSet<_> = hosts
         .iter()
         .flat_map(|h| {
-            h.resources.iter().filter_map(move |r| match r {
+            h.declared().filter_map(move |r| match r {
                 Resource::Pkg(p) if matches!(p.source, Source::Git { .. }) => {
                     Some((p.name.clone(), h.platform.clone()))
                 }

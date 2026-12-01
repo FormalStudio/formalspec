@@ -669,7 +669,7 @@ fn main() -> Result<()> {
                 .hosts
                 .iter()
                 .filter(|h| host.as_ref().is_none_or(|want| h.name == *want))
-                .flat_map(|h| h.resources.iter().map(move |r| (h, r)))
+                .flat_map(|h| h.declared().map(move |r| (h, r)))
                 .filter_map(|(h, r)| match r {
                     Resource::Pkg(p) if p.name == *pkg => Some((h, p)),
                     _ => None,

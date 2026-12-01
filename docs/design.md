@@ -51,8 +51,17 @@ def cli(host):
 hosts = [host("macbook", platform = "aarch64-darwin", modules = [cli])]
 ```
 
-The host struct carries `name`, `distro`, `init` and `platform` (`name`, `os`,
-`arch`, `is_darwin`, `is_linux`). `apply` probes the machine only to check that
+The host struct carries `name`, `distro`, `init`, `platform` (`name`, `os`,
+`arch`, `is_darwin`, `is_linux`) and `user`, which is `None` for the host's own
+modules. A `user(...)` in `host(users = ...)` can carry `modules` of its own:
+they expand with `host.user` set to `struct(name, home)`, so a one-argument
+module serves both, and what they return is kept on that user
+(`users[].resources` in `fspec eval`), not in the host's `resources`. A user's
+resources are home files and secrets, `user = True` services and timers, user
+`defaults`, and packages; a package is machine-wide, so the host applies it once
+in the system scope however many users declare it, and anything else
+system-wide is an evaluation error naming the user. The host's own user-scope
+resources still go to whoever applies. `apply` probes the machine only to check that
 it matches the declaration, and fails with a clear error when it does not.
 
 `load("//modules/cli.star", "cli")` resolves from the directory holding

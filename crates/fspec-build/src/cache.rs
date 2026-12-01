@@ -86,7 +86,7 @@ mod tests;
 
 /// The first host's `git(...)` package `name`; its source is the lock's key.
 fn git_pkg<'a>(hosts: &'a [Host], name: &str) -> Option<&'a Pkg> {
-    hosts.iter().flat_map(|h| &h.resources).find_map(|r| match r {
+    hosts.iter().flat_map(Host::declared).find_map(|r| match r {
         Resource::Pkg(p) if p.name == name && matches!(p.source, Source::Git { .. }) => Some(p),
         _ => None,
     })

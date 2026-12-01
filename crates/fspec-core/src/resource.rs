@@ -226,8 +226,9 @@ pub struct Desired {
 }
 
 impl Host {
-    /// Every resource the host declares, flattened: the system layer, users, and each package's
-    /// files, services and timers as resources of their own.
+    /// Every resource the host applies whoever runs fspec, flattened: the system layer, users,
+    /// each package's files, services and timers as resources of their own, and the system-scope
+    /// resources (packages) of every user's modules. A package two users both declare is one.
     pub fn desired(&self) -> Vec<Desired> {
         let mut all = Vec::new();
         let mut push = |resource, owner: Option<&str>| all.push(Desired { resource, owner: owner.map(Into::into) });
@@ -242,23 +243,63 @@ impl Host {
             push(Resource::Locale(l), None);
         }
         for u in &self.users {
-            push(Resource::User(u.clone()), None);
+            push(Resource::User(User { resources: vec![], ..u.clone() }), None);
         }
-        for r in &self.resources {
-            let Resource::Pkg(p) = r else {
-                push(r.clone(), None);
-                continue;
-            };
-            let (files, services, timers) = (p.files.clone(), p.services.clone(), p.timers.clone());
-            let bare = Pkg { files: vec![], services: vec![], timers: vec![], ..p.clone() };
-            push(Resource::Pkg(bare), None);
-            let owner = Some(p.name.as_str());
-            files.into_iter().for_each(|f| push(Resource::File(f), owner));
-            services.into_iter().for_each(|s| push(Resource::Service(s), owner));
-            timers.into_iter().for_each(|t| push(Resource::Timer(t), owner));
+        let mut all: Vec<Desired> = all.into_iter().chain(flatten(&self.resources)).collect();
+        for d in self.users.iter().flat_map(|u| flatten(&u.resources)) {
+            if d.resource.scope() == Scope::System && !all.contains(&d) {
+                all.push(d);
+            }
         }
         all
     }
+
+    /// [`Host::desired`] as `account` applies it: plus the user-scope resources of that account's
+    /// own modules when it is a declared user.
+    pub fn desired_for(&self, account: &str) -> Vec<Desired> {
+        let mut all = self.desired();
+        if let Some(u) = self.user(account) {
+            all.extend(flatten(&u.resources).into_iter().filter(|d| d.resource.scope() == Scope::User));
+        }
+        all
+    }
+
+    pub fn user(&self, name: &str) -> Option<&User> {
+        self.users.iter().find(|u| u.name == name)
+    }
+
+    /// The declared users whose modules declare something, in spec order.
+    pub fn users_with_modules(&self) -> impl Iterator<Item = &User> {
+        self.users.iter().filter(|u| !u.resources.is_empty())
+    }
+
+    /// Every resource the spec declares for this host, the users' modules included, unflattened.
+    pub fn declared(&self) -> impl Iterator<Item = &Resource> {
+        self.resources.iter().chain(self.users.iter().flat_map(|u| &u.resources))
+    }
+}
+
+/// Resources as `plan` sees them: each package's files, services and timers on their own, owned by
+/// the package.
+fn flatten(resources: &[Resource]) -> Vec<Desired> {
+    let mut all = Vec::new();
+    for r in resources {
+        let Resource::Pkg(p) = r else {
+            all.push(Desired { resource: r.clone(), owner: None });
+            continue;
+        };
+        let (files, services, timers) = (p.files.clone(), p.services.clone(), p.timers.clone());
+        let bare = Pkg { files: vec![], services: vec![], timers: vec![], ..p.clone() };
+        all.push(Desired { resource: Resource::Pkg(bare), owner: None });
+        let owner = Some(p.name.clone());
+        let owned = files
+            .into_iter()
+            .map(Resource::File)
+            .chain(services.into_iter().map(Resource::Service))
+            .chain(timers.into_iter().map(Resource::Timer));
+        all.extend(owned.map(|resource| Desired { resource, owner: owner.clone() }));
+    }
+    all
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -833,6 +874,10 @@ pub struct User {
     /// The account's display name, given when fspec creates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_name: Option<String>,
+    /// What the user's `modules` declared: its home files, agents and preferences, applied in its
+    /// own account, and packages, which are machine-wide.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<Resource>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

@@ -77,6 +77,26 @@ it runs on.
 A plain `if` replaces Nix's `mkIf`, and a function argument replaces an option. There is no module
 system to learn: no option types, no priorities, no merging.
 
+## Give a user modules
+
+On a machine several people share, each `user(...)` can carry its own `modules`. They expand the
+same way, with `host.user` set to that account (`host.user.name`, `host.user.home`); in the host's
+own modules `host.user` is `None`. An existing one-argument `def cli(host)` works in both places:
+
+```starlark
+def dev(host):
+    return [pkg("ripgrep"), file("~/.gitconfig", src = "files/gitconfig-" + host.user.name)]
+
+hosts = [host(
+    "studio",
+    platform = "aarch64-darwin",
+    users = [user("ana", modules = [dev]), user("ben", modules = [dev])],
+)]
+```
+
+`~` in a user's modules is that user's home, and fspec applies those resources as that user.
+[Users and macOS](../guides/users-and-macos.md#several-people-on-one-mac) covers how.
+
 ## Build hosts from a function
 
 Hosts that differ in a few details are one function:

@@ -44,7 +44,7 @@ pub fn update(hosts: &[Host], old: &Lock, only: &[String], cx: &Cx) -> Result<Up
             .map(parse_age)
             .transpose()
             .map_err(|e| anyhow::anyhow!("host {}: {e}", host.name))?;
-        for r in &host.resources {
+        for r in host.declared() {
             let Resource::Pkg(p) = r else { continue };
             let d = decls
                 .entry((p.name.clone(), p.source.to_string()))

@@ -557,3 +557,110 @@ hosts = [host(name = "h", platform = "x86_64-linux", system = tumbleweed(), modu
         assert!(format!("{err:#}").contains(why), "{bad}: {err:#}");
     }
 }
+
+const SHARED_MAC: &str = r#"
+def dev(host):
+    return [pkg("ripgrep"), file("~/.config/dev/who", content = host.user.name + " " + host.user.home)]
+
+def notes(host):
+    return [service("notes", exec = "/usr/bin/true", user = True)]
+
+def base(host):
+    return [file("~/.base", content = "host" if host.user == None else "user")]
+
+hosts = [host(
+    "mac",
+    platform = "aarch64-darwin",
+    users = [user("ana", admin = True, modules = [dev, notes]), user("bob", modules = [dev]), user("kyan")],
+    modules = [base],
+)]
+"#;
+
+#[test]
+fn a_users_modules_expand_with_that_user_and_belong_to_it() {
+    let spec = eval_str(SHARED_MAC, &[]).unwrap();
+    let mac = spec.host("mac").unwrap();
+    let keys =
+        |u: &str| -> Vec<String> { mac.user(u).unwrap().resources.iter().map(|r| r.key().to_string()).collect() };
+    assert_eq!(keys("ana"), ["pkg:ripgrep", "file:~/.config/dev/who", "service:notes"]);
+    assert_eq!(keys("bob"), ["pkg:ripgrep", "file:~/.config/dev/who"]);
+    assert!(keys("kyan").is_empty());
+    let who = mac.user("bob").unwrap().resources.iter().find_map(|r| match r {
+        Resource::File(f) => f.content.clone(),
+        _ => None,
+    });
+    assert_eq!(who, Some(serde_json::json!("bob /Users/bob")));
+    let base = mac.resources.iter().find_map(|r| match r {
+        Resource::File(f) => f.content.clone(),
+        _ => None,
+    });
+    assert_eq!(base, Some(serde_json::json!("host")));
+
+    // The machine-wide package is applied once, whoever applies; home files only in their own pass.
+    let all: Vec<String> = mac.desired().iter().map(|d| d.resource.key().to_string()).collect();
+    assert_eq!(all.iter().filter(|k| *k == "pkg:ripgrep").count(), 1, "{all:?}");
+    assert!(!all.iter().any(|k| k.contains("dev/who") || k == "service:notes"), "{all:?}");
+    assert!(all.contains(&"user:ana".to_string()));
+    let ana: Vec<String> = mac.desired_for("ana").iter().map(|d| d.resource.key().to_string()).collect();
+    assert!(ana.contains(&"file:~/.config/dev/who".into()) && ana.contains(&"service:notes".into()), "{ana:?}");
+    assert!(ana.contains(&"file:~/.base".into()));
+    let kyan: Vec<String> = mac.desired_for("kyan").iter().map(|d| d.resource.key().to_string()).collect();
+    assert_eq!(kyan, all);
+    // The user record itself carries no resources, so editing a module never changes the account.
+    let user = mac.desired().into_iter().find(|d| d.resource.key().to_string() == "user:ana").unwrap();
+    assert!(matches!(user.resource, Resource::User(u) if u.resources.is_empty() && u.admin == Some(true)));
+}
+
+#[test]
+fn a_user_module_cannot_return_something_system_wide() {
+    let err = eval_str(
+        r#"
+def bad(host):
+    return [file("/etc/motd", content = "hi")]
+hosts = [host("mac", platform = "aarch64-darwin", users = [user("ana", modules = [bad])])]
+"#,
+        &[],
+    )
+    .unwrap_err();
+    let err = format!("{err:#}");
+    assert!(err.contains("user(ana)") && err.contains("file:/etc/motd is system-wide"), "{err}");
+
+    let err = eval_str(
+        r#"
+def bad(host):
+    return [pkg("x", files = [file("/etc/x", content = "")])]
+hosts = [host("mac", platform = "aarch64-darwin", users = [user("ana", modules = [bad])])]
+"#,
+        &[],
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("file:/etc/x is system-wide"), "{err:#}");
+
+    let err = eval_str(
+        r#"
+def m(host):
+    return [user("ana", modules = [])]
+hosts = [host("mac", platform = "aarch64-darwin", modules = [m])]
+"#,
+        &[],
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("goes in host(users = ...)"), "{err:#}");
+}
+
+#[test]
+fn a_user_is_read_like_any_resource() {
+    let spec = eval_str(
+        r#"
+u = user("ana", uid = 503)
+def m(host):
+    return [file("~/.uid", content = str(u.uid) + u.name)]
+hosts = [host("mac", platform = "aarch64-darwin", users = [u], modules = [m])]
+"#,
+        &[],
+    )
+    .unwrap();
+    let mac = spec.host("mac").unwrap();
+    assert!(matches!(&mac.resources[0], Resource::File(f) if f.content == Some(serde_json::json!("503ana"))));
+    assert_eq!(mac.users[0].uid, Some(503));
+}
