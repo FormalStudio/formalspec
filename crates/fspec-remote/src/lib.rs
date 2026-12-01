@@ -199,7 +199,7 @@ pub fn probe(runner: &dyn Runner, alias: &str) -> Result<Reach> {
     })
 }
 
-/// [`probe`], with `None` for a remote that has no fspec at all.
+/// [`probe`], with `None` for a remote that has no fspec it can run.
 fn found(runner: &dyn Runner, alias: &str) -> Result<Option<Reach>> {
     let out = runner.run(&cmd::probe(alias))?;
     match out.status {
@@ -208,7 +208,9 @@ fn found(runner: &dyn Runner, alias: &str) -> Result<Option<Reach>> {
                 .with_context(|| format!("`fspec facts --json` on {alias} printed: {}", out.stdout.trim()))?,
         ))),
         255 => Ok(Some(Reach::Unreachable(out.stderr.trim().to_string()))),
-        127 => Ok(None),
+        // Not found, not executable, or killed by SIGILL, SIGABRT, SIGBUS or SIGSEGV: a damaged
+        // binary is replaced like a missing one, since nothing on the remote can repair it.
+        127 | 126 | 132 | 134 | 135 | 139 => Ok(None),
         _ => bail!("`fspec facts --json` on {alias} failed: {}", failure(&out)),
     }
 }
@@ -262,8 +264,10 @@ impl Remote<'_> {
             .into_iter()
             .find(|p| p.is_file())
             .with_context(|| format!("the locked fspec build holds no {} executable", engine::NAME))?;
-        self.runner.check(&cmd::upload_engine(alias, &exe))?;
-        let out = self.runner.run(&cmd::install_engine(alias))?;
+        // The temporary directory's random name, which is letters and digits after its dot.
+        let token: String = tmp.path().file_name().map(|n| n.to_string_lossy().replace('.', "")).unwrap_or_default();
+        self.runner.check(&cmd::upload_engine(alias, &exe, &token))?;
+        let out = self.runner.run(&cmd::install_engine(alias, &token))?;
         if out.status != 0 {
             bail!("installing fspec on {alias} exited {}", out.status);
         }

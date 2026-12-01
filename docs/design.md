@@ -2394,7 +2394,7 @@ through the `Runner`:
    the commit compiled into the remote's binary: a stale
    engine with a current schema number still upgrades before the spec runs,
    so a solver or apply fix in the lock is the one used for this apply. A
-   remote with no fspec at all, such as a new
+   remote with no fspec at all, or one whose binary crashes on start, such as a new
    [VM host](#vm-hosts), is handled the same way for the platform its host
    declares, and checked against its declaration once the installed fspec
    answers. With a CI build for the remote's platform whose build key matches

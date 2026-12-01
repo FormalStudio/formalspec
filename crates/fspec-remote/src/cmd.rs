@@ -177,11 +177,16 @@ pub fn apply(
     Cmd::new("ssh").args(["-t", alias]).arg(fspec(dest, spec_file, &args)).interactive()
 }
 
-/// Where [`upload_engine`] leaves the engine for [`install_engine`] to move into place.
-const ENGINE_UPLOAD: &str = "\"$HOME/.cache/fspec/engine.new\"";
+/// Where [`upload_engine`] leaves the engine for [`install_engine`] to move into place. `token`
+/// is the driver's own: two drivers upgrading one host at once would otherwise write the same
+/// file, and the one installed is then both uploads interleaved.
+fn engine_upload(token: &str) -> String {
+    format!("\"$HOME/.cache/fspec/engine.new.{token}\"")
+}
 
-pub fn upload_engine(alias: &str, file: &Path) -> Cmd {
-    batch(alias).arg(format!("mkdir -p \"$HOME/.cache/fspec\" && cat > {ENGINE_UPLOAD}")).stdin_file(file)
+pub fn upload_engine(alias: &str, file: &Path, token: &str) -> Cmd {
+    let upload = engine_upload(token);
+    batch(alias).arg(format!("mkdir -p \"$HOME/.cache/fspec\" && cat > {upload}")).stdin_file(file)
 }
 
 /// Where an older remote builds the locked engine when CI has not: its own fspec runs the job.
@@ -217,13 +222,14 @@ pub fn clean_engine_job(alias: &str) -> Cmd {
 }
 
 /// Interactive, since sudo may ask for a password.
-pub fn install_engine(alias: &str) -> Cmd {
+pub fn install_engine(alias: &str, token: &str) -> Cmd {
+    let upload = engine_upload(token);
     let bin = fspec_core::engine::BIN;
     let dir = Path::new(bin).parent().expect("the engine path has a directory").display();
     // BSD install, on a Mac, has no -D.
     Cmd::new("ssh")
         .args(["-t", alias])
-        .arg(format!("sudo mkdir -p {dir} && sudo install -m 0755 {ENGINE_UPLOAD} {bin} && rm -f {ENGINE_UPLOAD}"))
+        .arg(format!("sudo mkdir -p {dir} && sudo install -m 0755 {upload} {bin}; done=$?; rm -f {upload}; exit $done"))
         .interactive()
 }
 
