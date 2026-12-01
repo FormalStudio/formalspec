@@ -127,7 +127,11 @@ hosts = [host(
 A function in a user's modules may return home files and secrets, `user = True` services and
 timers, user `defaults` and packages. Anything else system-wide, such as a file in `/etc`, a system
 service or a `setting`, is an evaluation error that names the user; it belongs in the host's own
-`modules`. The host's own modules keep their meaning: their `~` resources go to whoever applies.
+`modules`. The host's own `~` resources, agents and user `defaults` belong to the first user in
+`users` (the Mac's owner, `admin` above) and to nobody else, so an existing single-user spec's
+dotfiles do not spread into the new accounts. An account that is not in `users` gets nothing in
+the user scope, and fspec says so. `fspec eval` names that first user as the host's `home_user`.
+On a host where no user has `modules`, the host's `~` resources go to whoever applies, as always.
 `fspec eval` lists what each user's modules returned under that user's `resources`.
 
 ### Apply for everyone
@@ -136,9 +140,10 @@ An admin who can `sudo` runs one `fspec apply`:
 
 1. The system scope, as root: accounts are created (see [On macOS](#on-macos)), and every package,
    the users' included, is installed.
-2. The admin's own user scope: the host's `~` resources, and the admin's own `modules` when the
-   admin is a declared user.
-3. Every other user with `modules`, one after the other: fspec runs again as that user
+2. The admin's own user scope: the host's `~` resources when the admin is the first user, and the
+   admin's own `modules` when it has any.
+3. Every other user with a user scope (the first user, and each user with `modules`), one after
+   the other: fspec runs again as that user
    (`launchctl asuser <uid> sudo -u <name> -H fspec apply --local --scope user`), so files are
    theirs, `defaults` reach their preferences and agents load into their session. Each user's
    state stays in their own `~/.local/state/fspec`, so nobody's apply removes another's files.
@@ -161,8 +166,8 @@ A user who is not logged in has no session to load an agent into. Its plist is w
 loads it at their next login, and `plan` does not count that as drift.
 
 `fspec plan` asks the same way and prints each user's changes under `user <name>`. Each person can
-also apply their own part without the admin: `fspec apply --scope user` run as `ana` applies the
-host's `~` resources and Ana's modules, and needs no `sudo`. `fspec apply --host studio` from
+also apply their own part without the admin: `fspec apply --scope user` run as `ana` applies Ana's
+modules, and needs no `sudo`. `fspec apply --host studio` from
 another machine does all of this over ssh, as the account ssh logs in as.
 
 Two people running `fspec apply` at once take turns on the system scope, whose lock is
@@ -175,7 +180,8 @@ run as root. `brew_user = "brew"` makes one account own it for everyone: every b
 the host's modules or from a user's, installs as that account in the system scope
 (`sudo -u brew -H brew install ...`), once for the whole machine. Nobody else needs to own
 `/opt/homebrew`, and everyone runs what it installed. Without `brew_user`, brew packages install
-as whoever applies, which on a shared Mac only works for the account that owns Homebrew.
+in the user scope: a host-level one once, as the first user, and one from a user's modules as that
+user, which only works for the account that owns Homebrew.
 
 fspec does not install Homebrew. Set the account up once:
 

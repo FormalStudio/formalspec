@@ -94,7 +94,8 @@ hosts = [host(
 )]
 ```
 
-`~` in a user's modules is that user's home, and fspec applies those resources as that user.
+`~` in a user's modules is that user's home, and fspec applies those resources as that user. The
+host's own `~` resources then belong to the first user only.
 [Users and macOS](../guides/users-and-macos.md#several-people-on-one-mac) covers how.
 
 ## Build hosts from a function

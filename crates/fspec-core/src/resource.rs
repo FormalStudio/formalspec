@@ -54,6 +54,10 @@ pub struct Host {
     /// scope, so the people using the machine need not own it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brew_user: Option<String>,
+    /// Set when a user has `modules`: the first user, whose account alone gets the host's own
+    /// user-scope resources. Unset, they go to whoever applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_user: Option<String>,
 }
 
 /// `sync(...)`: app data that moves between the user's hosts with `fspec sync`.
@@ -258,10 +262,13 @@ impl Host {
         all
     }
 
-    /// [`Host::desired`] as `account` applies it: plus the user-scope resources of that account's
-    /// own modules when it is a declared user.
+    /// [`Host::desired`] as `account` applies it: the host's own user-scope resources only when
+    /// they are that account's (see `home_user`), plus the user-scope resources of its own modules.
     pub fn desired_for(&self, account: &str) -> Vec<Desired> {
         let mut all = self.desired();
+        if self.home_user.as_deref().is_some_and(|owner| owner != account) {
+            all.retain(|d| d.resource.scope() == Scope::System);
+        }
         if let Some(u) = self.user(account) {
             all.extend(flatten(&u.resources).into_iter().filter(|d| d.resource.scope() == Scope::User));
         }
@@ -272,9 +279,10 @@ impl Host {
         self.users.iter().find(|u| u.name == name)
     }
 
-    /// The declared users given modules, in spec order.
-    pub fn users_with_modules(&self) -> impl Iterator<Item = &User> {
-        self.users.iter().filter(|u| u.modules)
+    /// The declared users with a user scope of their own: those given modules, and `home_user`, in
+    /// spec order.
+    pub fn user_scopes(&self) -> impl Iterator<Item = &User> {
+        self.users.iter().filter(|u| u.modules || self.home_user.as_deref() == Some(u.name.as_str()))
     }
 
     /// Every resource the spec declares for this host, the users' modules included, unflattened.

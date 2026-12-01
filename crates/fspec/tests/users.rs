@@ -10,7 +10,7 @@ def notes(host):
     return [service("notes", exec = "/usr/bin/true", user = True)]
 
 def base(host):
-    return [file("~/.base", content = "everyone")]
+    return [file("~/.base", content = "ana")]
 
 hosts = [host(
     "mac",
@@ -38,7 +38,7 @@ fn plan(root: &Path, who: &str) -> Vec<String> {
 }
 
 #[test]
-fn each_account_plans_the_host_level_resources_and_only_its_own_modules() {
+fn the_first_user_plans_the_host_level_home_and_each_account_its_own_modules() {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir_all(root.path().join("spec")).unwrap();
     fs::write(root.path().join("spec/spec.star"), SPEC).unwrap();
@@ -49,8 +49,11 @@ fn each_account_plans_the_host_level_resources_and_only_its_own_modules() {
     }
     let ben = plan(root.path(), "ben");
     assert!(ben.contains(&"file:~/.config/dev/who".to_string()) && !ben.contains(&"service:notes".to_string()));
+    assert!(!ben.contains(&"file:~/.base".to_string()), "{ben:?}");
     assert_eq!(ben.iter().filter(|k| *k == "pkg:ripgrep").count(), 1);
-    let kyan = plan(root.path(), "kyan");
-    assert!(kyan.contains(&"file:~/.base".to_string()) && kyan.contains(&"pkg:ripgrep".to_string()));
-    assert!(!kyan.iter().any(|k| k.contains("dev/who") || k == "service:notes"), "{kyan:?}");
+    for who in ["kyan", "eve"] {
+        let got = plan(root.path(), who);
+        assert!(got.contains(&"pkg:ripgrep".to_string()), "{got:?}");
+        assert!(!got.iter().any(|k| k.contains('~') || k == "service:notes"), "{who}: {got:?}");
+    }
 }

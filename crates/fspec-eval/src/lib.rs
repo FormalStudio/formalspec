@@ -625,6 +625,9 @@ fn host_<'v>(
             }
         }
     }
+    if declared_users.iter().any(|u| u.get("modules").is_some()) {
+        map.insert("home_user".into(), declared_users[0]["name"].clone());
+    }
     if !declared_users.is_empty() {
         map.insert("users".into(), Json::Array(declared_users));
     }

@@ -604,11 +604,52 @@ fn a_users_modules_expand_with_that_user_and_belong_to_it() {
     let ana: Vec<String> = mac.desired_for("ana").iter().map(|d| d.resource.key().to_string()).collect();
     assert!(ana.contains(&"file:~/.config/dev/who".into()) && ana.contains(&"service:notes".into()), "{ana:?}");
     assert!(ana.contains(&"file:~/.base".into()));
-    let kyan: Vec<String> = mac.desired_for("kyan").iter().map(|d| d.resource.key().to_string()).collect();
-    assert_eq!(kyan, all);
+    // The host's own home resources are the first user's alone once anyone has modules.
+    assert_eq!(mac.home_user.as_deref(), Some("ana"));
+    let bob: Vec<String> = mac.desired_for("bob").iter().map(|d| d.resource.key().to_string()).collect();
+    assert!(bob.contains(&"file:~/.config/dev/who".into()) && !bob.contains(&"file:~/.base".into()), "{bob:?}");
+    let system: Vec<String> = mac
+        .desired()
+        .iter()
+        .filter(|d| d.resource.scope() == fspec_core::Scope::System)
+        .map(|d| d.resource.key().to_string())
+        .collect();
+    for other in ["kyan", "eve"] {
+        let got: Vec<String> = mac.desired_for(other).iter().map(|d| d.resource.key().to_string()).collect();
+        assert_eq!(got, system, "{other} has no modules and is not the first user");
+    }
+    let scopes: Vec<&str> = mac.user_scopes().map(|u| u.name.as_str()).collect();
+    assert_eq!(scopes, ["ana", "bob"]);
     // The user record itself carries no resources, so editing a module never changes the account.
     let user = mac.desired().into_iter().find(|d| d.resource.key().to_string() == "user:ana").unwrap();
     assert!(matches!(user.resource, Resource::User(u) if u.resources.is_empty() && u.admin == Some(true)));
+}
+
+#[test]
+fn without_user_modules_whoever_applies_gets_the_hosts_home_and_with_them_the_first_user() {
+    let single = eval_str(
+        r#"hosts = [host("mac", platform = "aarch64-darwin", users = [user("kyan")],
+    modules = [lambda host: [pkg("git", source = brew()), file("~/.a", content = "a")]])]"#,
+        &[],
+    )
+    .unwrap();
+    let mac = single.host("mac").unwrap();
+    assert_eq!(mac.home_user, None);
+    assert_eq!(mac.desired_for("anyone"), mac.desired());
+    let shared = eval_str(
+        r#"hosts = [host("mac", platform = "aarch64-darwin",
+    users = [user("kyan"), user("ana", modules = [lambda host: [file("~/.b", content = "b")]])],
+    modules = [lambda host: [pkg("git", source = brew()), file("~/.a", content = "a")]])]"#,
+        &[],
+    )
+    .unwrap();
+    let mac = shared.host("mac").unwrap();
+    let keys = |who: &str| mac.desired_for(who).iter().map(|d| d.resource.key().to_string()).collect::<Vec<_>>();
+    // Without brew_user a host brew package is the owner's, installed once in their user scope.
+    assert!(keys("kyan").contains(&"pkg:git".into()) && keys("kyan").contains(&"file:~/.a".into()));
+    assert!(!keys("ana").contains(&"pkg:git".into()) && !keys("ana").contains(&"file:~/.a".into()));
+    assert!(keys("ana").contains(&"file:~/.b".into()));
+    assert_eq!(mac.user_scopes().map(|u| u.name.as_str()).collect::<Vec<_>>(), ["kyan", "ana"]);
 }
 
 #[test]

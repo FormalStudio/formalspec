@@ -1,6 +1,6 @@
 //! The other declared users of a shared host. A full `apply` or `plan` converges the system scope
-//! and the running account's own user scope, then runs fspec again as each other user given
-//! modules: in that user's launchd context, over a copy of the spec every
+//! and the running account's own user scope, then runs fspec again as each other user with a
+//! user scope (given modules, or the host's first user): in that user's launchd context, over a copy of the spec every
 //! account can read, with that user's home and its own state in `~/.local/state/fspec`.
 
 use std::path::{Path, PathBuf};
@@ -18,11 +18,11 @@ pub struct Pass {
     pub uid: u32,
 }
 
-/// The users other than `me` given modules, with their uid. `None` for a user
+/// The users other than `me` with a user scope of their own, with their uid. `None` for a user
 /// whose account does not exist yet.
 pub fn others(runner: &dyn Runner, host: &Host, me: &str) -> Result<Vec<(String, Option<u32>)>> {
     let mut found = Vec::new();
-    for u in host.users_with_modules().filter(|u| u.name != me) {
+    for u in host.user_scopes().filter(|u| u.name != me) {
         let out = runner.run(&Cmd::new("id").args(["-u", &u.name]))?;
         let uid = match out.status {
             0 => Some(out.stdout.trim().parse().with_context(|| format!("`id -u {}` printed {}", u.name, out.stdout))?),
@@ -171,9 +171,9 @@ mod tests {
     }
 
     #[test]
-    fn the_others_are_the_users_with_modules_except_the_caller() {
+    fn the_others_are_the_users_with_a_user_scope_except_the_caller() {
         let host: Host = serde_json::from_value(serde_json::json!({
-            "name": "mac", "platform": "aarch64-darwin",
+            "name": "mac", "platform": "aarch64-darwin", "home_user": "carl",
             "users": [
                 {"name": "kyan", "modules": true, "resources": [{"kind": "file", "path": "~/.a", "content": "a"}]},
                 {"name": "ana", "modules": true, "resources": [{"kind": "file", "path": "~/.a", "content": "a"}]},
@@ -185,7 +185,9 @@ mod tests {
         let runner = RecordingRunner::default();
         runner.respond("id -u ana", Output { stdout: "503\n".into(), ..Output::default() });
         runner.respond("id -u ben", Output { status: 1, ..Output::default() });
-        assert_eq!(others(&runner, &host, "kyan").unwrap(), [("ana".into(), Some(503)), ("ben".into(), None)]);
+        runner.respond("id -u carl", Output { stdout: "505\n".into(), ..Output::default() });
+        let found = others(&runner, &host, "kyan").unwrap();
+        assert_eq!(found, [("ana".into(), Some(503)), ("ben".into(), None), ("carl".into(), Some(505))]);
         assert!(supported(&host).unwrap());
     }
 

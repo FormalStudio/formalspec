@@ -335,6 +335,11 @@ system-wide (a file outside `~`, a system service, `setting`, `repo`, `sync`, an
 evaluation error naming the user. `fspec eval` marks such a user `"modules": true` and lists what
 its modules returned under its `resources`.
 
+Once any user has `modules`, the host's own user-scope resources belong to the first user in
+`users` only, which `fspec eval` names as the host's `home_user`. Other users get only their own
+modules, and an account outside `users` gets nothing user-scoped. With no user modules, they go to
+whoever applies.
+
 On Linux a missing account is created with `useradd`, and an existing one gets the declared UID and shell with `usermod`. An account with no subordinate uid or gid range in `/etc/subuid` or `/etc/subgid` gets a free 65536-wide one. On macOS a missing account is created with `sysadminctl -addUser` and a random password nobody keeps; an existing one gets its login shell, its UID checked, and its `admin` membership when `admin` is set.
 
 ## defaults

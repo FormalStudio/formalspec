@@ -60,8 +60,12 @@ module serves both, and what they return is kept on that user
 resources are home files and secrets, `user = True` services and timers, user
 `defaults`, and packages; a package is machine-wide, so the host applies it once
 in the system scope however many users declare it, and anything else
-system-wide is an evaluation error naming the user. The host's own user-scope
-resources still go to whoever applies. `apply` probes the machine only to check that
+system-wide is an evaluation error naming the user. Once any user has
+`modules`, the host's own user-scope resources (its `~` files, agents, user
+`defaults`, a `brew()` package without `brew_user`) belong to the first user in
+`users` alone, named as `home_user` in `fspec eval`; every other account gets
+only its own modules, and an account that is not a declared user gets nothing
+user-scoped. With no user modules they go to whoever applies, as before. `apply` probes the machine only to check that
 it matches the declaration, and fails with a clear error when it does not.
 
 `load("//modules/cli.star", "cli")` resolves from the directory holding
@@ -2623,11 +2627,13 @@ whichever account runs it, so two people applying one machine never converge
 its system scope at once; each account's user scope locks and keeps its state
 in its own `~/.local/state/fspec`, so users never prune each other.
 
-The user scope of an account is the host's own user-scope resources plus what
-that account's `user(..., modules = [...])` declared when it is a declared
-user. A full `apply` or `plan` (no `--scope`) on macOS then runs a pass for
-every other declared user given `modules`, even ones that declare nothing yet
-(so a user whose last resource went is pruned): fspec again, as
+The user scope of an account is what that account's `user(..., modules =
+[...])` declared, plus the host's own user-scope resources when the account is
+`home_user` (the first user, once any user has modules) or when no user has
+modules at all. A full `apply` or `plan` (no `--scope`) on macOS then runs a
+pass for every other declared user with a user scope, `home_user` and each
+user given `modules`, even ones that declare nothing yet (so a user whose last
+resource went is pruned): fspec again, as
 `sudo launchctl asuser <uid> sudo -u <name> -H fspec apply --local --scope
 user` (or `plan --json`), over a copy of the spec in `/tmp` that every account
 can read, with the cached `gh:` loads and `--checkout` pointing `mode = "link"`

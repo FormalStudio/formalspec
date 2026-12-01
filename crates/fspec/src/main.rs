@@ -1761,7 +1761,9 @@ fn plan_local(paths: &Paths, pinned: &Pinned, host: &Host, scope: Option<ScopeAr
     }
     let env = Env::new(paths, host, &pinned.spec_dir, pinned.checkout.as_deref())?;
     let scopes: Vec<Scope> = scope.map(|s| vec![s.into()]).unwrap_or(SCOPES.to_vec());
-    let desired = engine::unless_unlocked(host.desired_for(&account(paths)?), &env.lock);
+    let me = account(paths)?;
+    stranger(host, &me, &scopes);
+    let desired = engine::unless_unlocked(host.desired_for(&me), &env.lock);
     let mut plans = Vec::new();
     for scope in scopes {
         // The system scope reads root-only files (sudoers drop-ins, the ESP), as apply writes them.
@@ -1815,8 +1817,8 @@ fn others(paths: &Paths, pinned: &Pinned, host: &Host) -> Result<Option<Others>>
     }
     let me = account(paths)?;
     if !users::supported(host)? {
-        for u in host.users_with_modules().filter(|u| u.name != me) {
-            println!("user {}: its modules apply when {} runs `fspec apply --scope user`", u.name, u.name);
+        for u in host.user_scopes().filter(|u| u.name != me) {
+            println!("user {}: its user scope applies when {} runs `fspec apply --scope user`", u.name, u.name);
         }
         return Ok(None);
     }
@@ -1860,6 +1862,13 @@ fn apply_others(paths: &Paths, pinned: &Pinned, host: &Host, wait: bool, skip_se
         }
     }
     users::finish(&failed)
+}
+
+/// Says so when the account is not one of a shared host's users, whose user scope is then empty.
+fn stranger(host: &Host, me: &str, scopes: &[Scope]) {
+    if scopes.contains(&Scope::User) && host.home_user.is_some() && host.user(me).is_none() {
+        eprintln!("fspec: {me} is not a user of host {}, so it gets nothing in the user scope", host.name);
+    }
 }
 
 /// The account fspec runs as, whose user-scope resources it converges: `id -un`, or under
@@ -1952,6 +1961,7 @@ fn apply_local(
     let env = Env::new(paths, host, &pinned.spec_dir, pinned.checkout.as_deref())?;
     let scopes: Vec<Scope> = scope.map(|s| vec![s.into()]).unwrap_or(SCOPES.to_vec());
     let me = account(paths)?;
+    stranger(host, &me, &scopes);
     let mut skipped = Vec::new();
     for scope in scopes {
         if scope == Scope::System && is_live(paths) && !is_root(env.runner.as_ref())? {
