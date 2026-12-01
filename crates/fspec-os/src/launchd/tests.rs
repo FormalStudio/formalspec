@@ -135,7 +135,31 @@ fn user_agents_use_the_gui_domain() {
     apply_scope(&w.cx(Scope::User), &[&LaunchdBackend], &[desired(agent())]).unwrap();
     let plist = w.paths.home.join("Library/LaunchAgents/fspec.syncthing.plist");
     assert!(plist.exists());
-    assert_eq!(w.runner.lines(), ["id -u".to_string(), format!("launchctl bootstrap gui/501 {}", plist.display())]);
+    assert_eq!(
+        w.runner.lines(),
+        [
+            "id -u".to_string(),
+            "launchctl print gui/501".into(),
+            format!("launchctl bootstrap gui/501 {}", plist.display())
+        ]
+    );
+}
+
+#[test]
+fn an_agent_of_an_account_nobody_is_logged_in_to_waits_for_its_login() {
+    let w = World::darwin();
+    let backends: &[&dyn Backend] = &[&LaunchdBackend];
+    w.runner.respond("id -u", Output { stdout: "503\n".into(), ..Output::default() });
+    w.runner.respond("launchctl print gui/503", Output { status: 113, ..Output::default() });
+    let want = [desired(agent())];
+    apply_scope(&w.cx(Scope::User), backends, &want).unwrap();
+    let plist = w.paths.home.join("Library/LaunchAgents/fspec.syncthing.plist");
+    assert!(plist.exists());
+    assert_eq!(w.runner.lines(), ["id -u", "launchctl print gui/503"]);
+
+    // Not loaded is not drift: the next login loads it.
+    let state = State::load(&w.paths.user_state_dir().join("state.json")).unwrap();
+    assert!(plan_scope(&w.cx(Scope::User), backends, &want, &state).unwrap().changes.is_empty());
 }
 
 #[test]

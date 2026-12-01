@@ -25,6 +25,10 @@ pub struct Change {
     pub action: Action,
     /// One-line description of the resource, e.g. its source or mode.
     pub detail: String,
+    /// The declared user whose own pass makes this change; `None` for the system scope and the
+    /// account running fspec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -84,10 +88,10 @@ pub fn plan(host: &str, desired: &[Desired], system: &State, user: &State) -> Re
                 Action::Update { fields }
             }
         };
-        changes.push(Change { key, scope, action, detail });
+        changes.push(Change { key, scope, action, detail, user: None });
     }
     for (key, (scope, entry)) in applied {
-        changes.push(Change { key, scope, action: Action::Remove, detail: detail(&entry.resource) });
+        changes.push(Change { key, scope, action: Action::Remove, detail: detail(&entry.resource), user: None });
     }
     changes.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(Plan { host: host.into(), changes, unsupported: vec![] })
@@ -132,7 +136,13 @@ impl Plan {
 impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         writeln!(f, "host {}", self.host)?;
+        let mut user = None;
         for c in &self.changes {
+            if c.user != user {
+                user = c.user.clone();
+                writeln!(f, "  user {}", user.as_deref().unwrap_or_default())?;
+            }
+            let indent = if user.is_some() { "    " } else { "  " };
             let (sigil, extra) = match &c.action {
                 Action::Add => ('+', String::new()),
                 Action::Remove => ('-', String::new()),
@@ -141,7 +151,7 @@ impl fmt::Display for Plan {
                 Action::HandOver => ('>', " handed over to another resource, left on disk".into()),
             };
             let detail = if c.detail.is_empty() { String::new() } else { format!("  {}", c.detail) };
-            writeln!(f, "  {sigil} {}{detail}{extra}", c.key)?;
+            writeln!(f, "{indent}{sigil} {}{detail}{extra}", c.key)?;
         }
         for u in &self.unsupported {
             writeln!(f, "  ? {u}")?;
@@ -233,6 +243,18 @@ mod tests {
             ]
         );
         assert_eq!(p.counts(), (1, 1, 1));
+    }
+
+    #[test]
+    fn another_users_changes_print_under_that_user() {
+        let mut p = plan("h", &want(&[file("~/.a", FileMode::Managed)]), &State::default(), &State::default()).unwrap();
+        let mut theirs = p.changes[0].clone();
+        theirs.user = Some("ana".into());
+        p.changes.push(theirs);
+        assert_eq!(
+            p.to_string(),
+            "host h\n  + file:~/.a  managed\n  user ana\n    + file:~/.a  managed\n  2 to add, 0 to change, 0 to remove"
+        );
     }
 
     #[test]

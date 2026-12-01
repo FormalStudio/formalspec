@@ -8,6 +8,7 @@ mod run;
 mod search;
 mod secret;
 mod try_vm;
+mod users;
 mod vm;
 
 use std::path::{Path, PathBuf};
@@ -1752,6 +1753,7 @@ fn plan_local(paths: &Paths, pinned: &Pinned, host: &Host, scope: Option<ScopeAr
     }
     let env = Env::new(paths, host, &pinned.spec_dir, pinned.checkout.as_deref())?;
     let scopes: Vec<Scope> = scope.map(|s| vec![s.into()]).unwrap_or(SCOPES.to_vec());
+    let desired = engine::unless_unlocked(host.desired_for(&account(paths)?), &env.lock);
     let mut plans = Vec::new();
     for scope in scopes {
         // The system scope reads root-only files (sudoers drop-ins, the ESP), as apply writes them.
@@ -1761,14 +1763,104 @@ fn plan_local(paths: &Paths, pinned: &Pinned, host: &Host, scope: Option<ScopeAr
             continue;
         }
         let state = State::load(&state_dir(paths, scope).join("state.json"))?;
-        plans.push(plan_scope(
-            &env.cx(scope, &state),
-            &backends::all(),
-            &engine::unless_unlocked(host.desired(), &env.lock),
-            &state,
-        )?);
+        plans.push(plan_scope(&env.cx(scope, &state), &backends::all(), &desired, &state)?);
+    }
+    if scope.is_none() {
+        plans.push(plan_others(paths, pinned, host)?);
     }
     Ok(merge(plans))
+}
+
+/// The plans of the other users with modules, each made by fspec run as that user.
+fn plan_others(paths: &Paths, pinned: &Pinned, host: &Host) -> Result<Plan> {
+    let mut all = Plan { host: host.name.clone(), changes: vec![], unsupported: vec![] };
+    let Some(others) = others(paths, pinned, host)? else { return Ok(all) };
+    let args = ["plan", "--json", "--local", "--scope", "user", "--host", host.name.as_str()];
+    for (name, uid) in &others.users {
+        let Some(uid) = uid else {
+            eprintln!("fspec: user {name} has no account yet; the system scope creates it, and its own plan follows");
+            continue;
+        };
+        let pass = users::Pass { name: name.clone(), uid: *uid };
+        let out = LiveRunner.check(&users::command(others.root, &pass, &others.how, &args))?;
+        let plan: Plan = serde_json::from_str(&out.stdout).with_context(|| format!("reading user {name}'s plan"))?;
+        all.changes
+            .extend(plan.changes.into_iter().map(|c| fspec_core::plan::Change { user: Some(name.clone()), ..c }));
+        all.unsupported.extend(plan.unsupported.into_iter().map(|u| format!("user {name}: {u}")));
+    }
+    Ok(all)
+}
+
+/// The other users with modules a full apply or plan runs a pass for, and how to run it.
+struct Others {
+    users: Vec<(String, Option<u32>)>,
+    root: bool,
+    how: users::Invocation,
+    /// The spec copy `how` reads, removed when the passes are done.
+    _shared: tempfile::TempDir,
+}
+
+/// `None` when there is no other user to run, or the platform leaves each user to apply their own.
+fn others(paths: &Paths, pinned: &Pinned, host: &Host) -> Result<Option<Others>> {
+    if !is_live(paths) {
+        return Ok(None);
+    }
+    let me = account(paths)?;
+    if !users::supported(host)? {
+        for u in host.users_with_modules().filter(|u| u.name != me) {
+            println!("user {}: its modules apply when {} runs `fspec apply --scope user`", u.name, u.name);
+        }
+        return Ok(None);
+    }
+    let users = users::others(&LiveRunner, host, &me)?;
+    if users.is_empty() {
+        return Ok(None);
+    }
+    let cache = fspec_core::lock::loads_cache();
+    let (shared, spec) = users::shared_copy(&pinned.spec_dir, &file_name(&pinned.spec_path)?, cache.as_deref())?;
+    let how = users::Invocation {
+        exe: std::env::current_exe()?,
+        spec,
+        checkout: pinned.checkout.clone().unwrap_or_else(|| pinned.spec_dir.clone()),
+        commit: pinned.commit.clone(),
+    };
+    Ok(Some(Others { users, root: is_root(&LiveRunner)?, how, _shared: shared }))
+}
+
+/// Applies the other users with modules, each as itself, after the caller's own scopes.
+fn apply_others(paths: &Paths, pinned: &Pinned, host: &Host, wait: bool, skip_secrets: bool) -> Result<()> {
+    let Some(others) = others(paths, pinned, host)? else { return Ok(()) };
+    let mut args = vec!["apply", "--local", "--scope", "user", "--host", host.name.as_str()];
+    if !wait {
+        args.push("--no-wait");
+    }
+    if skip_secrets {
+        args.push("--skip-undecryptable-secrets");
+    }
+    let mut failed = Vec::new();
+    for (name, uid) in &others.users {
+        println!("user {name}");
+        let Some(uid) = uid else {
+            eprintln!("fspec: user {name} has no account, though the system scope declares it");
+            failed.push(name.clone());
+            continue;
+        };
+        let pass = users::Pass { name: name.clone(), uid: *uid };
+        let out = LiveRunner.run(&users::command(others.root, &pass, &others.how, &args).interactive())?;
+        if out.status != 0 {
+            failed.push(name.clone());
+        }
+    }
+    users::finish(&failed)
+}
+
+/// The account fspec runs as, whose user-scope resources it converges: `id -un`, or under
+/// `--root` the name of the home it was given.
+fn account(paths: &Paths) -> Result<String> {
+    if !is_live(paths) {
+        return Ok(paths.home.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    }
+    Ok(LiveRunner.check(&Cmd::new("id").arg("-un"))?.stdout.trim().to_string())
 }
 
 fn plan_all(spec: &fspec_eval::Spec, paths: &Paths, pinned: &Pinned, dirty: bool) -> Result<()> {
@@ -1851,6 +1943,7 @@ fn apply_local(
     }
     let env = Env::new(paths, host, &pinned.spec_dir, pinned.checkout.as_deref())?;
     let scopes: Vec<Scope> = scope.map(|s| vec![s.into()]).unwrap_or(SCOPES.to_vec());
+    let me = account(paths)?;
     let mut skipped = Vec::new();
     for scope in scopes {
         if scope == Scope::System && is_live(paths) && !is_root(env.runner.as_ref())? {
@@ -1867,7 +1960,7 @@ fn apply_local(
         let dir = state_dir(paths, scope);
         let held = lock_scope(&dir, wait)?;
         let state = State::load(&dir.join("state.json"))?;
-        let mut desired = engine::unless_unlocked(host.desired(), &env.lock);
+        let mut desired = engine::unless_unlocked(host.desired_for(&me), &env.lock);
         if skip_secrets {
             let left_out;
             (desired, left_out) =
@@ -1889,6 +1982,9 @@ fn apply_local(
             skipped.len(),
             skipped.join(", ")
         );
+    }
+    if scope.is_none() {
+        apply_others(paths, pinned, host, wait, skip_secrets)?;
     }
     Ok(())
 }
@@ -1977,7 +2073,7 @@ fn adopt(env: &Env, host: &Host, path: &str) -> Result<()> {
     use fspec_files::adopt::{Outcome, adopt};
     let wanted = std::path::absolute(path)?;
     let (file, scope) = host
-        .desired()
+        .desired_for(&account(env.paths)?)
         .into_iter()
         .find_map(|d| match d.resource {
             Resource::File(f) => {
@@ -2076,7 +2172,7 @@ fn merge(plans: Vec<Plan>) -> Plan {
         all.changes.extend(p.changes);
         all.unsupported.extend(p.unsupported);
     }
-    all.changes.sort_by(|a, b| a.key.cmp(&b.key));
+    all.changes.sort_by(|a, b| (&a.user, &a.key).cmp(&(&b.user, &b.key)));
     all
 }
 

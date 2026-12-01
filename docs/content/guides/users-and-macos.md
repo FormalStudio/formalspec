@@ -83,6 +83,84 @@ users = [user("alex", shell = "/opt/homebrew/bin/fish", admin = True, full_name 
 `plan` reports `account alex is missing`, `uid is 502`, `shell is /bin/zsh`, `not an admin` or
 `is an admin` as drift. fspec never deletes a macOS account or its home.
 
+## Several people on one Mac
+
+One spec can describe a Mac that several people share, each with their own macOS account, home
+files, launchd agents and preferences. Give each `user(...)` its own `modules`. They expand like
+the host's modules, with `host.user` set to that person (`host.user.name`, `host.user.home`), and
+what they return belongs to that account: `~` is their home, a `user = True` service or timer is
+an agent in their `~/Library/LaunchAgents` loaded into their session, and a user `defaults` key is
+their preference. Packages are machine-wide: a package two people declare is installed once.
+
+```starlark
+def base(host):
+    return [setting("pmset", "sleep", 0), file("~/.zshrc", src = "files/zshrc")]
+
+def dev(host):
+    return [pkg("ripgrep"), file("~/.gitconfig", src = "files/gitconfig-" + host.user.name)]
+
+def design(host):
+    return [
+        service("sync-assets", exec = "/usr/local/bin/sync-assets", user = True),
+        defaults("com.apple.dock", "autohide", True),
+    ]
+
+hosts = [host(
+    "studio",
+    platform = "aarch64-darwin",
+    users = [
+        user("admin", admin = True),
+        user("ana", uid = 503, full_name = "Ana Ruiz", modules = [dev, design]),
+        user("ben", uid = 504, full_name = "Ben Okafor", modules = [dev]),
+    ],
+    modules = [base],
+)]
+```
+
+A function in a user's modules may return home files and secrets, `user = True` services and
+timers, user `defaults` and packages. Anything else system-wide, such as a file in `/etc`, a system
+service or a `setting`, is an evaluation error that names the user; it belongs in the host's own
+`modules`. The host's own modules keep their meaning: their `~` resources go to whoever applies.
+`fspec eval` lists what each user's modules returned under that user's `resources`.
+
+### Apply for everyone
+
+An admin who can `sudo` runs one `fspec apply`:
+
+1. The system scope, as root: accounts are created (see [On macOS](#on-macos)), and every package,
+   the users' included, is installed.
+2. The admin's own user scope: the host's `~` resources, and the admin's own `modules` when the
+   admin is a declared user.
+3. Every other user with `modules`, one after the other: fspec runs again as that user
+   (`launchctl asuser <uid> sudo -u <name> -H fspec apply --local --scope user`), so files are
+   theirs, `defaults` reach their preferences and agents load into their session. Each user's
+   state stays in their own `~/.local/state/fspec`, so nobody's apply removes another's files.
+
+```console
+$ fspec apply
+host studio
+  + user:ana
+  + pkg:ripgrep  aqua:ripgrep
+  ...
+user ana
+host studio
+  service:sync-assets: written to ~/Library/LaunchAgents/fspec.sync-assets.plist; gui/503 has no login session, so it loads at the next login
+  + file:~/.gitconfig  managed
+  + service:sync-assets  /usr/local/bin/sync-assets
+  ...
+```
+
+A user who is not logged in has no session to load an agent into. Its plist is written, launchd
+loads it at their next login, and `plan` does not count that as drift.
+
+`fspec plan` asks the same way and prints each user's changes under `user <name>`. Each person can
+also apply their own part without the admin: `fspec apply --scope user` run as `ana` applies the
+host's `~` resources and Ana's modules, and needs no `sudo`. `fspec apply --host studio` from
+another machine does all of this over ssh, as the account ssh logs in as.
+
+Two people running `fspec apply` at once take turns on the system scope, whose lock is
+`/var/lib/fspec/apply.lock` for every account.
+
 ## Set defaults
 
 `defaults(domain, key, value)` sets one key of a macOS preferences domain, like

@@ -59,7 +59,9 @@ of its own: two updates of different packages at once both land, each moving onl
 fspec plan [--host <h> | --all] [--json] [--dirty | --rev <rev>]
 ```
 
-Shows what `apply` would change. Never changes anything.
+Shows what `apply` would change. Never changes anything. On a macOS host whose other users have
+`modules`, it also asks fspec, run as each of them, for their own changes, and prints them under
+`user <name>`.
 
 | Flag | Meaning |
 | --- | --- |
@@ -79,6 +81,10 @@ fspec apply [--host <h> | --all] [--dirty | --rev <rev>] [--no-wait] [--scope sy
 
 Converges a host. A remote host is reached over ssh.
 
+Two accounts applying the same machine at once take turns on the system scope: its lock is
+`/var/lib/fspec/apply.lock` whoever runs it. Each account's user scope has its own lock and state
+in its own `~/.local/state/fspec`.
+
 Applies of one host queue: a second `fspec apply` waits for the running one, printing its pid and
 how long it has run, then reads the spec and applies. Of several applies waiting at once, only
 the first one runs; the others find it read the spec after they queued and stop with nothing
@@ -91,7 +97,7 @@ left to do.
 | `--dirty` | Allow uncommitted changes when applying remote hosts |
 | `--rev <rev>` | Apply the spec as this commit has it (`HEAD`, a branch, a hash), so nobody's uncommitted edits reach the host. Resolved when the apply reaches the front of the queue. `mode = "link"` files still point into the working tree |
 | `--no-wait` | Fail at once when another apply of the host is running instead of queueing |
-| `--scope <s>` | Apply only the `system` or the `user` scope. Without it, the system scope runs through `sudo`, then the user scope |
+| `--scope <s>` | Apply only the `system` or the `user` scope. Without it, the system scope runs through `sudo`, then the user scope, then on macOS the user scope of every other user with `modules`, run as that user. `--scope user` applies the host's user-scope resources and, for a declared user, its own modules |
 | `--skip-undecryptable-secrets` | Leave out each new secret no identity on this machine decrypts, with a warning, instead of failing, and name them at the end. A secret an earlier apply installed is never left out. This machine only. The installer's first apply uses it |
 
 ### fspec rollback

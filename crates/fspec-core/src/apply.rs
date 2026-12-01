@@ -330,7 +330,7 @@ pub fn plan_scope(cx: &Cx, backends: &[&dyn Backend], desired: &[Desired], state
                 continue;
             }
             let detail = String::new();
-            p.changes.push(Change { key, scope: cx.scope, action: Action::Drift { notes }, detail });
+            p.changes.push(Change { key, scope: cx.scope, action: Action::Drift { notes }, detail, user: None });
         }
     }
     let claimed = claimed(cx, backends, &desired);

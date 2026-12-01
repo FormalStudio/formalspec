@@ -76,6 +76,10 @@ impl Backend for LaunchdBackend {
             let target = format!("{domain}/{}", label(r));
             let bootstrap = Cmd::new("launchctl").args(["bootstrap", &domain, &path_arg]);
             let bootout = Cmd::new("launchctl").args(["bootout", &target]);
+            // An account nobody is logged in to has no gui domain to load an agent into. launchd
+            // reads ~/Library/LaunchAgents at its next login, so the plist is enough.
+            let session = r.scope() == Scope::System
+                || cx.runner.run(&Cmd::new("launchctl").args(["print", &domain]))?.status == 0;
 
             if op.is_removal() {
                 // Replayed backwards: the plist comes back, then the job is loaded again.
@@ -89,7 +93,7 @@ impl Backend for LaunchdBackend {
             let rendered = fs::read_to_string(staged(staging, op))?;
             // A job changed only because its program moved keeps its plist. bootout returns before
             // the process exits, so a bootstrap right after it fails with EIO; kickstart -k waits.
-            if op.current.is_some() && read_or_empty(&path).as_deref() == Some(rendered.as_str()) {
+            if op.current.is_some() && read_or_empty(&path).as_deref() == Some(rendered.as_str()) && session {
                 let kickstart = Cmd::new("launchctl").args(["kickstart", "-k", &target]);
                 journal.record(Undo::Run { cmd: kickstart.clone() })?;
                 cx.runner.check(&kickstart)?;
@@ -98,19 +102,27 @@ impl Backend for LaunchdBackend {
                 records.insert(op.key.clone(), rec);
                 continue;
             }
-            if op.current.is_some() {
+            if op.current.is_some() && session {
                 journal.record(Undo::Run { cmd: bootstrap.clone() })?;
             }
             journal.backup(&path)?;
             write_file(&path, &rendered)?;
+            let mut rec = Map::new();
+            rec.insert("plist".into(), json!(spec_path));
+            if !session {
+                println!(
+                    "{}: written to {spec_path}; {domain} has no login session, so it loads at the next login",
+                    op.key
+                );
+                records.insert(op.key.clone(), rec);
+                continue;
+            }
             if op.current.is_some() {
                 // A job that is not loaded (never started, or booted out by hand) fails here.
                 cx.runner.run(&bootout)?;
             }
             journal.record(Undo::Run { cmd: bootout })?;
             load(cx, &bootstrap)?;
-            let mut rec = Map::new();
-            rec.insert("plist".into(), json!(spec_path));
             records.insert(op.key.clone(), rec);
         }
         Ok(records)

@@ -2609,7 +2609,28 @@ package). The engine writes the new state and
 `generations/<n>.json` only after every commit succeeded. Each scope (system,
 user) is its own transaction with its own journal. A non-root `fspec apply`
 runs the system scope through `sudo fspec apply --scope system`, then the user
-scope as the user. Every external command goes through a `Runner` and every
+scope as the user. The system scope's lock is `/var/lib/fspec/apply.lock`,
+whichever account runs it, so two people applying one machine never converge
+its system scope at once; each account's user scope locks and keeps its state
+in its own `~/.local/state/fspec`, so users never prune each other.
+
+The user scope of an account is the host's own user-scope resources plus what
+that account's `user(..., modules = [...])` declared when it is a declared
+user. A full `apply` or `plan` (no `--scope`) on macOS then runs a pass for
+every other declared user whose modules declare something: fspec again, as
+`sudo launchctl asuser <uid> sudo -u <name> -H fspec apply --local --scope
+user` (or `plan --json`), over a copy of the spec in `/tmp` that every account
+can read, with the cached `gh:` loads and `--checkout` pointing `mode = "link"`
+files at the real working tree. `launchctl asuser` puts the run in the user's
+bootstrap namespace and `sudo -H` gives it the user's identity and home, so its
+files are the user's own, its `defaults` reach the user's preferences and its
+agents load into `gui/<uid>`. An account with no login session has no
+`gui/<uid>`: the agent's plist is written and launchd loads it at the next
+login, which is not drift. `plan` prints each user's changes under `user
+<name>`. On Linux the pass is not run, since a user manager reached through
+sudo has no session bus; `apply` names each such user, who applies their own
+with `fspec apply --scope user`. A remote apply or plan gets the passes from
+the remote's own `apply --local`. Every external command goes through a `Runner` and every
 HTTP read through `Fetch`, so tests record them instead of touching the
 machine or the network. With `--root` set to anything but `/`, the CLI logs
 commands to `<root>/var/log/fspec-commands.log` instead of running them, and

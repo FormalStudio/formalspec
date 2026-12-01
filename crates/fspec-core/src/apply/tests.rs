@@ -427,6 +427,19 @@ fn a_second_apply_of_a_scope_is_refused_with_no_wait_while_the_first_holds_it() 
 }
 
 #[test]
+fn two_accounts_share_one_system_scope_lock_and_keep_their_own_user_ones() {
+    let root = tempfile::tempdir().unwrap();
+    let ana = Paths::new(root.path().into(), root.path().join("Users/ana"));
+    let ben = Paths::new(root.path().into(), root.path().join("Users/ben"));
+    assert_eq!(state_dir(&ana, Scope::System), state_dir(&ben, Scope::System));
+    let held = lock_scope(&state_dir(&ana, Scope::System), true).unwrap();
+    let err = lock_scope(&state_dir(&ben, Scope::System), false).unwrap_err().to_string();
+    assert!(err.contains("var/lib/fspec"), "{err}");
+    let _theirs = lock_scope(&state_dir(&ben, Scope::User), false).unwrap();
+    drop(held);
+}
+
+#[test]
 fn an_apply_that_waited_takes_the_generation_after_the_one_before_it() {
     let w = World::new();
     let backends: &[&dyn Backend] = &[&FakeFiles];
