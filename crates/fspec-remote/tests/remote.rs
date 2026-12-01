@@ -191,6 +191,19 @@ fn a_spec_with_apps_ships_the_fspec_app_commits_its_history_holds() {
 }
 
 #[test]
+fn a_dirty_apply_to_a_host_with_user_passes_ships_the_fspec_app_commits_without_apps_star() {
+    let (dir, runner) = fixture(" M spec.star\n");
+    runner.respond(PROBE, ok(&probe_json("aarch64-darwin", "macos")));
+    let git = format!("git -C {} rev-list", dir.path().display());
+    runner.respond(&git, ok("aaa111\n"));
+    let mut h = host("g815", "aarch64-darwin", "");
+    h.users = vec![serde_json::from_value(json!({"name": "ana", "modules": true})).unwrap()];
+    remote(dir.path(), &runner, true).apply(&h, "g815", None).unwrap();
+    let lines = runner.lines();
+    assert!(lines.contains(&format!("{git} '--grep=^feat(apps): ' abc123")), "{lines:?}");
+}
+
+#[test]
 fn a_snapshot_resolves_the_rev_then_unpacks_its_archive_once() {
     let (dir, runner) = (tempfile::tempdir().unwrap(), RecordingRunner::default());
     let git = format!("git -C {}", dir.path().display());

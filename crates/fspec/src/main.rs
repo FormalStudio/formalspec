@@ -404,6 +404,9 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Print an `apps.json` for the fan-out, run as its account; see `users::read_marker`.
+    #[command(hide = true)]
+    ReadMarker { path: PathBuf },
     /// Print what the applies, updates and rollbacks running now are doing, and keep following
     /// them and any that start (see docs/activity.md).
     Activity {
@@ -1041,6 +1044,7 @@ fn main() -> Result<()> {
         Command::Info { id, json } => info::run(&paths, id, *json),
         Command::App { cmd } => app::run(&paths, &spec_path, cmd),
         Command::Capture { dry_run } => app::capture(&paths, &spec_path, *dry_run),
+        Command::ReadMarker { path } => users::read_marker(path).map(|text| print!("{text}")),
         Command::Activity { json, once } => activity::print(&fspec_core::activity::dir(), *json, *once),
         Command::Vm { cmd } => vm::run(&fspec_eval::evaluate(&spec_path)?, cmd),
         Command::Try { target, host, keep, cpus, memory, disk, headless, print, list, delete } => {
@@ -1886,8 +1890,8 @@ fn apply_others(paths: &Paths, pinned: &Pinned, host: &Host, wait: bool, skip_se
         };
         let pass = users::Pass { name: name.clone(), uid: *uid };
         // The pass prunes that user's scope, so a checkout without their last app change would undo it.
-        if let Some(applied) = users::marker(&LiveRunner, &pass)?
-            && let Err(e) = check_marker(pinned, &applied, &format!("user {name}"))
+        if let Some(applied) = users::marker(&LiveRunner, &others.exe, &pass)?
+            && let Err(e) = check_marker(pinned, &applied, &format!("user {name}"), true)
         {
             eprintln!("fspec: {e:#}");
             failed.push(name.clone());
@@ -2052,14 +2056,18 @@ fn check_apps(paths: &Paths, pinned: &Pinned) -> Result<()> {
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .and_then(|v| v.get("commit")?.as_str().map(str::to_string));
     match applied {
-        Some(applied) => check_marker(pinned, &applied, "this machine"),
+        Some(applied) => check_marker(pinned, &applied, "this machine", false),
         None => Ok(()),
     }
 }
 
 /// Refuses when `applied`, the last `fspec app` commit of `whose` user scope, is not in the spec.
 /// A spec shipped over ssh has no history and carries the list of its `fspec app` commits instead.
-fn check_marker(pinned: &Pinned, applied: &str, whose: &str) -> Result<()> {
+/// `strict`, for another user's pass, also refuses when there is neither to check against.
+fn check_marker(pinned: &Pinned, applied: &str, whose: &str, strict: bool) -> Result<()> {
+    if !(7..=64).contains(&applied.len()) || !applied.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("{whose}'s apps.json names {applied:?}, which is not a commit id");
+    }
     let refuse = || {
         anyhow::anyhow!(
             "{whose} was last changed by `fspec app` at {}, which this spec does not have; pull first",
@@ -2077,6 +2085,7 @@ fn check_marker(pinned: &Pinned, applied: &str, whose: &str) -> Result<()> {
         Some(c) => c.clone(),
         None => match LiveRunner.run(&fspec_remote::cmd::git_commit(repo)) {
             Ok(o) if o.status == 0 => o.stdout.trim().to_string(),
+            _ if strict => bail!("{whose} has an `fspec app` change this spec has no history to check; pull first"),
             _ => return Ok(()),
         },
     };
@@ -2366,4 +2375,27 @@ fn check_declared(host: &Host) -> Result<()> {
         bail!("host {} is declared as {} but this machine runs {distro}", host.name, facts.distro);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_users_marker_fails_closed_without_history_and_a_malformed_one_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let pinned = Pinned {
+            spec_path: dir.path().join("spec.star"),
+            spec_dir: dir.path().to_path_buf(),
+            commit: None,
+            checkout: None,
+        };
+        let err = format!("{:#}", check_marker(&pinned, "abc1234", "user ana", true).unwrap_err());
+        assert!(err.contains("no history to check"), "{err}");
+        check_marker(&pinned, "abc1234", "this machine", false).unwrap();
+        std::fs::write(dir.path().join(fspec_remote::APP_COMMITS), "abc1234\n").unwrap();
+        check_marker(&pinned, "abc1234", "user ana", true).unwrap();
+        let err = format!("{:#}", check_marker(&pinned, "aaaaaaaaaaaé", "user ana", true).unwrap_err());
+        assert!(err.contains("not a commit id"), "{err}");
+    }
 }

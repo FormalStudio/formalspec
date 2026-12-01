@@ -19,9 +19,9 @@ pub use cmd::{Target, target};
 /// older fspec fails on them, or worse, ignores an unknown lock key.
 pub const ENGINE: u32 = 19;
 
-/// Shipped beside a spec that has `apps.star`: the `fspec app` commits in its history, one per
-/// line, which the remote has no git history to find. Its passes for other users check their
-/// `apps.json` against it.
+/// Shipped beside a spec applied to a host with user passes, or one with `apps.star`: the `fspec
+/// app` commits in its history, one per line, which the remote has no git history to find. Its
+/// passes for other users check their `apps.json` against it, and refuse without it.
 pub const APP_COMMITS: &str = ".fspec-app-commits";
 
 /// What `fspec facts --json` prints: the machine as it is, to compare against its declaration.
@@ -348,11 +348,11 @@ impl Remote<'_> {
     /// (it may have no GitHub token for a private repo). Returns the remote directory as a shell
     /// word.
     pub fn ship(&self, alias: &str) -> Result<String> {
-        Ok(self.shipped(alias)?.0)
+        Ok(self.shipped(alias, false)?.0)
     }
 
     /// [`Remote::ship`], and the commit what it shipped is when that is one commit (not dirty).
-    fn shipped(&self, alias: &str) -> Result<(String, Option<String>)> {
+    fn shipped(&self, alias: &str, passes: bool) -> Result<(String, Option<String>)> {
         let (commit, tree_dirty, files) = match &self.commit {
             Some(commit) => (commit.clone(), false, vec![".".to_string()]),
             None => self.tracked()?,
@@ -363,7 +363,7 @@ impl Remote<'_> {
         let archive = tmp.path().join("spec.tar");
         self.runner.check(&cmd::tar_create(&self.spec_dir, &archive, &files))?;
         self.runner.check(&cmd::ship(alias, &commit, &dest, &archive, tree_dirty))?;
-        if self.spec_dir.join("apps.star").exists() {
+        if passes || self.spec_dir.join("apps.star").exists() {
             let repo = self.checkout.as_deref().unwrap_or(&self.spec_dir);
             let list = self.runner.check(&cmd::git_app_commits(repo, &commit))?.stdout;
             std::fs::write(tmp.path().join(APP_COMMITS), list)?;
@@ -418,7 +418,7 @@ impl Remote<'_> {
             Reach::Unreachable(why) => bail!("host {} is unreachable over ssh ({alias}): {why}", host.name),
             Reach::Reachable(found) => self.has_apps(host, &found)?,
         }
-        let (dest, commit) = self.shipped(alias)?;
+        let (dest, commit) = self.shipped(alias, host.user_scopes().next().is_some())?;
         let apply = cmd::apply(alias, &dest, &self.spec_file, &host.name, scope, commit.as_deref(), self.wait);
         let out = self.runner.run(&self.tokened(apply, &dest))?;
         if out.status != 0 {

@@ -262,7 +262,8 @@ fspec capture [--dry-run]
 Run on a Mac by someone who installed with Homebrew before the spec managed it: it reads `brew
 info --json=v2 --installed` (formulae with `installed_on_request`, which leaves out what came in
 only as a dependency, and every cask), and adds each one that no package on the host installs (matched by
-Homebrew name, for any user) and whose name is free in the caller's list and its packages, as `brew:<name>` or `cask:<name>`, to the caller's list (the same list `fspec app`
+Homebrew name, for any user) and whose name is free in the caller's list and its packages (with `brew_user`, among every
+system-scope package on the host too; a clash is skipped and named), as `brew:<name>` or `cask:<name>`, to the caller's list (the same list `fspec app`
 uses). The edit is made, resolved into `fspec.lock`, committed (`feat(apps): capture 12 apps on
 studio/ana`) and pushed exactly as an install is, but nothing is applied: the packages are
 already on the machine, and the next apply finds them there. `--dry-run` prints what it would

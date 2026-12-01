@@ -2645,12 +2645,14 @@ user` (or `plan --json`), over a copy of the spec staged for that account alone
 and with no `.age` file but those of the secrets its own pass on this host
 decrypts, with the cached `gh:` loads) and handed back and removed after the
 pass. Before an apply pass, the caller reads the account's `apps.json` as that
-account (from the home directory services report, only a regular file, at most
-4 KiB) and refuses that pass when the spec lacks its last `fspec app` commit, as
-for its own scope. A spec shipped over ssh has no git history, so when it has
-`apps.star` the sender ships `.fspec-app-commits` beside it, the `fspec app`
-commits in its history (`git rev-list --grep`), and the remote checks against
-that list. `launchctl asuser` puts the run in the user's
+account (`fspec read-marker`, from the home directory services report, one
+open with `O_NOFOLLOW | O_NONBLOCK`, then only a regular file of at most 4 KiB)
+and refuses that pass when the value is not a commit id or the spec lacks it,
+as for its own scope. A spec shipped over ssh has no git history, so to a host
+with user passes, or one with `apps.star`, the sender ships
+`.fspec-app-commits` beside it, the `fspec app` commits in its history (`git
+rev-list --grep`), and the remote checks against that list. With neither that
+list nor history, another user's pass is refused; the others still run. `launchctl asuser` puts the run in the user's
 bootstrap namespace and `sudo -H` gives it the user's identity and home, so its
 files are the user's own, its `defaults` reach the user's preferences and its
 agents load into `gui/<uid>`. An account with no login session has no

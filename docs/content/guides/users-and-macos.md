@@ -253,7 +253,8 @@ Someone who installed apps with Homebrew before the spec existed runs `fspec cap
 every formula they asked Homebrew for (`installed_on_request` in `brew info --json=v2
 --installed`, which counts one asked for by name even when something else depends on it) and every
 cask to their list, leaving out what any package on the host already installs (matched by Homebrew name, for anyone)
-and any name already taken in their own list, then commits and pushes. Nothing on the Mac
+and any name already taken in their own list (with `brew_user`, any system-wide package name on the
+host, since their brew packages join the system scope; fspec names each one it skips), then commits and pushes. Nothing on the Mac
 changes. `fspec capture --dry-run` shows the list first.
 
 ## Set defaults

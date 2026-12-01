@@ -73,19 +73,37 @@ fn as_root(root: bool, args: &[&str]) -> Cmd {
 }
 
 /// The commit `fspec app` last recorded in `pass`'s own `apps.json`, under the home directory
-/// services says the account has. Read as that account, and only from a regular file and only its
-/// first 4 KiB, so a fifo or a huge file it put there cannot hold up the apply.
-pub fn marker(runner: &dyn Runner, pass: &Pass) -> Result<Option<String>> {
+/// services says the account has, read by `exe` run as that account (see [`read_marker`]).
+pub fn marker(runner: &dyn Runner, exe: &Path, pass: &Pass) -> Result<Option<String>> {
     let out =
         runner.check(&Cmd::new("dscl").args([".", "-read", &format!("/Users/{}", pass.name), "NFSHomeDirectory"]))?;
     let home = out.stdout.split_once(':').map(|(_, h)| h.trim()).context("dscl printed no home directory")?;
     let path = format!("{home}/.local/state/fspec/apps.json");
-    let read = r#"test -f "$1" && ! test -L "$1" && head -c 4096 "$1""#;
-    let out = runner.run(&Cmd::new("sudo").args(["-u", &pass.name, "/bin/sh", "-c", read, "sh", &path]))?;
+    let read = Cmd::new("sudo").args(["-u", &pass.name]).arg(exe.display().to_string());
+    let out = runner.run(&read.args(["read-marker", &path]))?;
     Ok((out.status == 0)
         .then(|| serde_json::from_str::<serde_json::Value>(&out.stdout).ok())
         .flatten()
         .and_then(|v| v.get("commit")?.as_str().map(str::to_string)))
+}
+
+/// `path`'s text when it is a regular file of at most 4 KiB, through one open that neither follows a
+/// symlink nor waits on a fifo, so whatever the account puts there cannot hold up the apply.
+pub fn read_marker(path: &Path) -> Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let meta = f.metadata()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        bail!("{} is not a regular file of at most 4 KiB", path.display());
+    }
+    let mut text = String::new();
+    f.by_ref().take(4096).read_to_string(&mut text)?;
+    Ok(text)
 }
 
 /// A copy of the spec only one pass's account can read, in a 0700 directory under `/tmp` that
@@ -127,10 +145,15 @@ fn own_secrets(host: &Host, name: &str) -> BTreeSet<PathBuf> {
     host.desired_for(name)
         .into_iter()
         .filter_map(|d| match d.resource {
-            Resource::Secret(s) if Resource::Secret(s.clone()).scope() == Scope::User => Some(PathBuf::from(s.src)),
+            Resource::Secret(s) if Resource::Secret(s.clone()).scope() == Scope::User => Some(normal(&s.src)),
             _ => None,
         })
         .collect()
+}
+
+/// A repo-relative path without `.` parts, as [`copy_tree`] spells the paths it walks.
+fn normal(path: &str) -> PathBuf {
+    Path::new(path).components().filter(|c| *c != std::path::Component::CurDir).collect()
 }
 
 /// Copy `spec_dir` into `dest`, leaving out `.git` and every `.age` file but `keep` (paths
@@ -254,15 +277,32 @@ mod tests {
         let runner = RecordingRunner::default();
         runner.respond("dscl", Output { stdout: "NFSHomeDirectory: /Volumes/Home/ana\n".into(), ..Output::default() });
         runner.respond("sudo -u ana", Output { stdout: r#"{"commit":"abc"}"#.into(), ..Output::default() });
-        assert_eq!(marker(&runner, &pass).unwrap().as_deref(), Some("abc"));
+        let exe = Path::new("/usr/local/bin/fspec");
+        assert_eq!(marker(&runner, exe, &pass).unwrap().as_deref(), Some("abc"));
         assert_eq!(
             runner.lines()[1],
-            r#"sudo -u ana /bin/sh -c 'test -f "$1" && ! test -L "$1" && head -c 4096 "$1"' sh /Volumes/Home/ana/.local/state/fspec/apps.json"#
+            "sudo -u ana /usr/local/bin/fspec read-marker /Volumes/Home/ana/.local/state/fspec/apps.json"
         );
         let none = RecordingRunner::default();
         none.respond("dscl", Output { stdout: "NFSHomeDirectory: /Users/ana\n".into(), ..Output::default() });
         none.respond("sudo", Output { status: 1, ..Output::default() });
-        assert_eq!(marker(&none, &pass).unwrap(), None);
+        assert_eq!(marker(&none, exe, &pass).unwrap(), None);
+    }
+
+    #[test]
+    fn a_marker_is_read_only_from_a_small_regular_file_without_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        std::fs::write(at("ok"), r#"{"commit":"abc"}"#).unwrap();
+        assert_eq!(read_marker(&at("ok")).unwrap(), r#"{"commit":"abc"}"#);
+        std::fs::write(at("big"), "x".repeat(5000)).unwrap();
+        std::os::unix::fs::symlink(at("ok"), at("link")).unwrap();
+        let fifo = std::ffi::CString::new(at("fifo").display().to_string()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        for bad in ["big", "link", "fifo"] {
+            assert!(read_marker(&at(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -285,7 +325,7 @@ mod tests {
             "resources": [secret("~/.kyan", "secrets/kyan.age"), secret("/etc/x", "secrets/sys.age")],
             "users": [
                 {"name": "kyan"},
-                {"name": "ana", "modules": true, "resources": [secret("~/.ana", "secrets/ana.age")]},
+                {"name": "ana", "modules": true, "resources": [secret("~/.ana", "./secrets/ana.age")]},
             ],
         }))
         .unwrap();

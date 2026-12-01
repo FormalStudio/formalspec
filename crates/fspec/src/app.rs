@@ -1012,16 +1012,36 @@ pub fn brew_installed(runner: &dyn Runner, today: &str) -> Result<Vec<Entry>> {
 }
 
 /// The `installed` entries no package on the host installs (`anywhere`, matched by what it
-/// installs) and whose name is free in the list they go to (its packages `there` and `listed`).
-pub fn missing(installed: Vec<Entry>, anywhere: &[&Pkg], there: &[&Pkg], listed: &[Entry]) -> Vec<Entry> {
-    let mut out: Vec<Entry> = Vec::new();
+/// installs) and whose name is free among the packages `there` it would join and `listed`; and,
+/// apart, the ones left out only because another package already has their name.
+pub fn missing(installed: Vec<Entry>, anywhere: &[&Pkg], there: &[&Pkg], listed: &[Entry]) -> (Vec<Entry>, Vec<Entry>) {
+    let (mut out, mut clashes): (Vec<Entry>, Vec<Entry>) = (Vec::new(), Vec::new());
     for e in installed {
-        let spec = anywhere.iter().any(|p| same(p, &e.source, &e.reference)) || there.iter().any(|p| p.name == e.name);
-        if !spec && !listed.iter().chain(&out).any(|a| a.name == e.name) {
-            out.push(e);
+        if anywhere.iter().any(|p| same(p, &e.source, &e.reference)) || listed.iter().any(|a| a.id() == e.id()) {
+            continue;
+        }
+        match there.iter().any(|p| p.name == e.name) || listed.iter().chain(&out).any(|a| a.name == e.name) {
+            true => clashes.push(e),
+            false => out.push(e),
         }
     }
-    out
+    (out, clashes)
+}
+
+/// The packages a capture into `key` must not share a name with: those of the list, and with
+/// `brew_user` every system-scope package on the host, since its brew packages join that scope.
+fn taken<'a>(h: &'a Host, key: &str) -> Vec<&'a Pkg> {
+    let mut all: Vec<&Pkg> = pkgs(h, key).collect();
+    if h.brew_user.is_some() {
+        all.extend(host_pkgs(h).into_iter().filter(|p| Resource::Pkg((*p).clone()).scope() == Scope::System));
+    }
+    all
+}
+
+fn skipped(clashes: &[Entry], host: &str) {
+    for e in clashes {
+        eprintln!("fspec: skipped {}: another package on {host} is already named {}", e.id(), e.name);
+    }
 }
 
 /// `fspec capture`: what Homebrew installed by hand on this Mac, added to the caller's list in
@@ -1042,8 +1062,9 @@ pub fn capture(paths: &Paths, spec_path: &Path, dry_run: bool) -> Result<()> {
             Ok(text) => parse(&text)?,
             Err(_) => Apps::new(),
         };
-        let there: Vec<&Pkg> = pkgs(h, &key).collect();
-        let new = missing(installed, &host_pkgs(h), &there, apps.get(&key).map(Vec::as_slice).unwrap_or_default());
+        let listed = apps.get(&key).map(Vec::as_slice).unwrap_or_default();
+        let (new, clashes) = missing(installed, &host_pkgs(h), &taken(h, &key), listed);
+        skipped(&clashes, &host);
         for e in &new {
             println!("{}  {}", e.id(), e.name);
         }
@@ -1067,9 +1088,9 @@ pub fn capture(paths: &Paths, spec_path: &Path, dry_run: bool) -> Result<()> {
         let spec_file = dir.join(spec_name);
         let before = fspec_eval::evaluate(&spec_file)?;
         let h = before.host(&host)?;
-        let (anywhere, there): (Vec<&Pkg>, Vec<&Pkg>) = (host_pkgs(h), pkgs(h, &key).collect());
         let list = apps.entry(key.clone()).or_default();
-        let new = missing(installed.clone(), &anywhere, &there, list);
+        let (new, clashes) = missing(installed.clone(), &host_pkgs(h), &taken(h, &key), list);
+        skipped(&clashes, &host);
         if new.is_empty() {
             println!("nothing to capture: the spec already has everything Homebrew installed on request");
             return Ok(());
@@ -1443,10 +1464,10 @@ mod tests {
         assert_eq!(subject("feat(apps): install figma on mac/ana"), Some((Edit::Install, "figma", "mac/ana")));
         // Capture from ben's account leaves out ana's figma, which the shared prefix also holds.
         let ben: Vec<&Pkg> = pkgs(mac, "mac/ben").collect();
-        let captured = missing(vec![e("cask:figma"), e("cask:slack")], &host_pkgs(mac), &ben, &[]);
+        let captured = missing(vec![e("cask:figma"), e("cask:slack")], &host_pkgs(mac), &ben, &[]).0;
         assert_eq!(captured.iter().map(Entry::id).collect::<Vec<_>>(), ["cask:slack"]);
         // Ana's `sunshine` is a tapped formula; Ben's own hand-installed `sunshine` from core is not it.
-        let captured = missing(vec![e("brew:sunshine")], &host_pkgs(mac), &ben, &[]);
+        let captured = missing(vec![e("brew:sunshine")], &host_pkgs(mac), &ben, &[]).0;
         assert_eq!(captured.iter().map(Entry::id).collect::<Vec<_>>(), ["brew:sunshine"]);
     }
 
@@ -1479,7 +1500,7 @@ mod tests {
         };
         let (git, fspec) = (brew("git"), brew("fspec"));
         let listed = [e("cask:slack")];
-        let new = missing(installed, &[&git, &fspec], &[&git, &fspec], &listed);
+        let new = missing(installed, &[&git, &fspec], &[&git, &fspec], &listed).0;
         assert_eq!(
             new.iter().map(Entry::id).collect::<Vec<_>>(),
             ["brew:ripgrep", "brew:lizardbyte/homebrew/sunshine", "cask:figma"]
@@ -1495,6 +1516,27 @@ mod tests {
         assert!(runner.lines()[0].ends_with("studio 'id -un'"), "{:?}", runner.lines());
         same_login(&runner, "studio", "studio/kyan").unwrap();
         same_login(&RecordingRunner::default(), "studio", "studio").unwrap();
+    }
+
+    #[test]
+    fn with_a_brew_user_capture_skips_a_name_another_user_has_in_the_system_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("spec.star"),
+            r#"hosts = [host("mac", platform = "aarch64-darwin", brew_user = "brew", users = [
+    user("brew", admin = True),
+    user("ana", modules = [lambda host: [pkg("sunshine", source = brew("sunshine", tap = "lizardbyte/homebrew"))]]),
+    user("ben", modules = []),
+])]
+"#,
+        )
+        .unwrap();
+        let spec = fspec_eval::evaluate(&dir.path().join("spec.star")).unwrap();
+        let mac = spec.host("mac").unwrap();
+        let (new, clashes) =
+            missing(vec![e("brew:sunshine"), e("cask:slack")], &host_pkgs(mac), &taken(mac, "mac/ben"), &[]);
+        assert_eq!(new.iter().map(Entry::id).collect::<Vec<_>>(), ["cask:slack"]);
+        assert_eq!(clashes.iter().map(Entry::id).collect::<Vec<_>>(), ["brew:sunshine"]);
     }
 
     #[test]
