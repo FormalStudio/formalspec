@@ -297,11 +297,13 @@ fn brew_installs_formula_and_cask_in_user_scope() {
     assert_eq!(
         w.take(),
         [
+            "brew list --cask --versions aerospace",
             "brew install --cask aerospace",
             "brew list --cask --versions aerospace",
+            "brew list --versions fd",
             "brew install fd",
             "brew list --versions fd",
-            "brew install ripgrep",
+            // Already installed: taken as it is.
             "brew list --versions ripgrep",
         ]
     );
@@ -324,9 +326,9 @@ fn with_a_brew_user_homebrew_runs_as_that_account_in_the_system_scope() {
     assert_eq!(
         w.take(),
         [
+            "sudo -u brew -H brew list --cask --versions figma",
             "sudo -u brew -H brew install --cask figma",
             "sudo -u brew -H brew list --cask --versions figma",
-            "sudo -u brew -H brew install ripgrep",
             "sudo -u brew -H brew list --versions ripgrep",
         ]
     );
@@ -379,9 +381,11 @@ fn a_tapped_brew_package_taps_then_installs_by_its_full_name() {
     assert_eq!(
         w.take(),
         [
+            "brew list --cask --versions omniwm",
             "brew tap barutsrb/tap",
             "brew install --cask barutsrb/tap/omniwm",
             "brew list --cask --versions omniwm",
+            "brew list --versions sketchybar",
             "brew tap felixkratz/formulae",
             "brew install felixkratz/formulae/sketchybar",
             "brew list --versions sketchybar",
@@ -454,7 +458,16 @@ fn brew_failure_keeps_the_earlier_install() {
     w.answer("brew install b", 1, "");
     let err = w.apply(Scope::User, &[brew("a", false, "pinned"), brew("b", false, "pinned")]).unwrap_err();
     assert!(format!("{err:#}").contains("rolled back"), "{err:#}");
-    assert_eq!(w.take(), ["brew install a", "brew list --versions a", "brew install b"]);
+    assert_eq!(
+        w.take(),
+        [
+            "brew list --versions a",
+            "brew install a",
+            "brew list --versions a",
+            "brew list --versions b",
+            "brew install b"
+        ]
+    );
 }
 
 const DMG_URL: &str = "https://example.com/Rex-0.1.0-1925.dmg";

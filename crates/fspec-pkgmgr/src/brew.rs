@@ -89,6 +89,11 @@ fn same_version(installed: &str, locked: &str) -> bool {
 /// No undo: a failed apply keeps what it installed (see `pkgs::install`).
 fn install(cx: &Cx, w: &Want) -> Result<Option<String>> {
     let (f, user) = (&w.formula, w.user.as_deref());
+    // `brew install` upgrades an installed formula that is behind. One that is already there
+    // (installed by hand, or by another scope before `brew_user`) is taken as it is.
+    if let Some(v) = version(cx, user, f)? {
+        return Ok(Some(v));
+    }
     let install = match &f.tap {
         // The tap stays when the package goes: other packages may come from it.
         Some(tap) => {
