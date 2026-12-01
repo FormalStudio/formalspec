@@ -1,28 +1,30 @@
-//! Install the engine the lock names before this machine's own plan or apply runs.
+//! Run the engine the lock names before this machine's own plan or apply.
 
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result};
-#[cfg(test)]
-use fspec_core::lock::LockedPkg;
-use fspec_core::runner::Runner;
-use fspec_core::{Host, Lock, Paths, State};
+use fspec_core::engine::{BIN, NAME};
+use fspec_core::runner::{Cmd, Runner};
+use fspec_core::{Host, Lock, Paths};
 use fspec_remote::locked_engine;
 
-const EXECUTED: &str = "FSPEC_BOOTSTRAPPED";
+/// The commit this fspec was built from, or `unknown` outside a git checkout.
+pub const REV: &str = env!("FSPEC_ENGINE_REV");
 
-pub fn needed(lock: &Lock, rev: &str, schema: u32, bootstrapped: bool) -> bool {
-    !bootstrapped
-        && lock
-            .named(fspec_core::engine::NAME)
-            .next()
-            .and_then(|p| p.rev.as_deref())
-            .is_some_and(|wanted| wanted != rev || schema < fspec_remote::ENGINE)
+/// Set for the engine this one hands over to, so an engine that cannot tell its own revision
+/// runs the command instead of handing over again.
+const HANDED_OVER: &str = "FSPEC_BOOTSTRAPPED";
+
+pub fn needed(lock: &Lock, rev: &str, handed_over: bool) -> bool {
+    !handed_over && lock.named(NAME).find_map(|p| p.rev.as_deref()).is_some_and(|wanted| wanted != rev)
 }
 
-/// Re-exec the locked engine before evaluating or applying the spec on this host. A remote
-/// `--local` handoff already got this preflight from the driver; a sudo handoff keeps it too.
+/// Hand `args` to the locked engine when this one is another revision, and return its exit code.
+/// A remote `--local` handoff already got this from the driver. The installed engine runs when it
+/// is the locked one. Otherwise the locked one is pulled or built: a macOS host, which has no
+/// engine package, gets it installed, and a Linux host runs it from a temporary directory and
+/// leaves the install to the apply.
 pub fn run(
     runner: &dyn Runner,
     paths: &Paths,
@@ -35,58 +37,76 @@ pub fn run(
         return Ok(None);
     }
     let lock = Lock::load(&spec_dir.join("fspec.lock"))?;
-    let platform = host.platform.clone();
-    let rev = std::fs::read_to_string(paths.system_state_dir().join("state.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<State>(&text).ok())
-        .map(|state| fspec_store::lock_from_state(&state))
-        .and_then(|installed| installed.named(fspec_core::engine::NAME).next().and_then(|p| p.rev.clone()))
-        .unwrap_or_else(|| "unknown".into());
-    if !needed(&lock, &rev, fspec_remote::ENGINE, std::env::var_os(EXECUTED).is_some()) {
+    if !needed(&lock, REV, std::env::var_os(HANDED_OVER).is_some()) {
         return Ok(None);
     }
-    let locked =
-        lock.named(fspec_core::engine::NAME).next().context("fspec.lock has no engine; run `fspec update fspec`")?;
-    let rev = locked.rev.as_deref().context("the locked engine has no revision")?;
-    eprintln!("fspec: this engine is outdated, running the locked one at {} first", &rev[..12.min(rev.len())]);
+    let rev = lock.named(NAME).find_map(|p| p.rev.as_deref()).context("the locked engine has no revision")?;
+    if installed(runner, rev)? {
+        return hand_over(Path::new(BIN), args).map(Some);
+    }
+    eprintln!("fspec: this engine is at {}, running the locked one at {} first", short(REV), short(rev));
+    let platform = &host.platform;
     let work = tempfile::tempdir()?;
     let out = work.path().join("out");
-    let archive = match locked_engine(&lock, &platform) {
-        Some(reference) => {
-            let scratch = work.path().join("oci");
-            fspec_store::pull_built(runner, reference, &scratch, &out, fspec_core::engine::NAME)?;
-            out.join("bin").join(fspec_core::engine::NAME)
-        }
+    match locked_engine(&lock, platform) {
+        Some(reference) => fspec_store::pull_built(runner, reference, &work.path().join("oci"), &out, NAME)?,
         None => {
             let cache = fspec_build::cache_root()?;
-            let pkg = fspec_core::engine::build_for(&platform);
+            let pkg = fspec_core::engine::build_for(platform);
             let job = fspec_build::Job {
                 pkg: &pkg,
                 url: fspec_core::engine::REPO,
                 rev,
-                platform: &platform,
+                platform,
                 spec_dir,
                 out: &out,
                 cache: &cache,
             };
             let archive = fspec_build::builders::build_anywhere(runner, &host.builders, &job)?;
-            fspec_store::unpack_built(&archive, &out, fspec_core::engine::NAME)?;
-            out.join("bin").join(fspec_core::engine::NAME)
+            fspec_store::unpack_built(&archive, &out, NAME)?;
         }
-    };
-    let exe = work.path().join("engine");
-    let body = std::fs::read(&archive).context("reading the locked engine")?;
-    std::fs::write(&exe, &body).context("copying the locked engine")?;
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755))?;
-    std::fs::write(format!("{}.rev", fspec_core::engine::BIN), format!("{rev}\n"))?;
-    let status = Command::new(&exe).args(args).env(EXECUTED, "1").status().context("running the locked fspec")?;
-    Ok(Some(status.code().unwrap_or(1)))
+    }
+    let built = out.join("bin").join(NAME);
+    if !platform.ends_with("-darwin") {
+        return hand_over(&built, args).map(Some);
+    }
+    let dir = Path::new(BIN).parent().expect("the engine path has a directory").display().to_string();
+    runner.check(&Cmd::new("sudo").args(["mkdir", "-p", &dir]).interactive())?;
+    // BSD install has no -D.
+    runner.check(
+        &Cmd::new("sudo").args(["install", "-m", "0755"]).arg(built.display().to_string()).arg(BIN).interactive(),
+    )?;
+    hand_over(Path::new(BIN), args).map(Some)
+}
+
+/// Whether the installed engine is another binary than this one and reports `rev`.
+fn installed(runner: &dyn Runner, rev: &str) -> Result<bool> {
+    let this = std::env::current_exe().and_then(std::fs::canonicalize).ok();
+    let Ok(bin) = std::fs::canonicalize(BIN) else { return Ok(false) };
+    if this.as_deref() == Some(bin.as_path()) {
+        return Ok(false);
+    }
+    let out = runner.run(&Cmd::new(BIN).args(["facts", "--engine-rev"]))?;
+    Ok(out.status == 0 && out.stdout.trim() == rev)
+}
+
+fn hand_over(exe: &Path, args: &[String]) -> Result<i32> {
+    let status = Command::new(exe)
+        .args(args)
+        .env(HANDED_OVER, "1")
+        .status()
+        .with_context(|| format!("running {}", exe.display()))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+fn short(rev: &str) -> &str {
+    &rev[..12.min(rev.len())]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fspec_core::lock::LockedPkg;
 
     fn lock(rev: &str) -> Lock {
         Lock {
@@ -104,10 +124,11 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_engine_or_schema_bootstraps_once() {
-        assert!(needed(&lock("new"), "old", fspec_remote::ENGINE, false));
-        assert!(needed(&lock("same"), "same", 0, false));
-        assert!(!needed(&lock("same"), "same", fspec_remote::ENGINE, false));
-        assert!(!needed(&lock("new"), "old", 0, true));
+    fn another_revision_hands_over_once() {
+        assert!(needed(&lock("new"), "old", false));
+        assert!(needed(&lock("new"), "unknown", false));
+        assert!(!needed(&lock("same"), "same", false));
+        assert!(!needed(&lock("new"), "old", true));
+        assert!(!needed(&Lock::default(), "old", false));
     }
 }

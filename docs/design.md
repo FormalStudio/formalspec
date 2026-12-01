@@ -2336,13 +2336,20 @@ the host keeps the fspec it runs: the repo the installer writes has no
 
 macOS hosts are left out of the engine package. A remote apply to a Mac whose
 fspec is older builds the locked engine natively there with the user's cargo,
-since macOS has no static target or build container. A direct local plan or apply
-checks its own revision the same way: a stale engine builds or fetches the locked
-one and re-executes the same command once, before evaluation or any backend runs.
-The remote `--local` handoff is skipped because its driver already did that check.
-The artifact lookup uses the host platform's own recipe, so a macOS host never
-executes a Linux binary. The revision check uses the bootstrapped binary's
-recorded revision, not the state left by the previous apply.
+since macOS has no static target or build container.
+
+Every fspec has the commit it was built from compiled in (`crates/fspec/build.rs`
+reads the checkout's `.git/HEAD`, since the build container has no git), and
+`fspec facts --engine-rev` prints it. A direct local plan or apply compares it
+with the locked engine before evaluation or any backend runs, and an apply does
+so before it takes its place in the queue. On another revision it hands the same
+command to the locked engine once: the installed `/usr/local/bin/fspec` when
+that is the locked one, otherwise a pulled or built copy. A Linux host runs that
+copy from a temporary directory and the apply installs the engine package as
+usual. A macOS host has no engine package, so the copy is installed to
+`/usr/local/bin/fspec` with sudo and stays current that way. The remote `--local`
+handoff is skipped because its driver already did that check. The artifact lookup
+uses the host platform's own recipe, so a macOS host never executes a Linux binary.
 
 ## Remote hosts
 
@@ -2368,7 +2375,8 @@ through the `Runner`:
    or lock key a spec can use; one lower than this fspec's fails the same way
    (`fspec on g815 is older than this one (engine 0 < 1)`), since it may
    reject the spec or ignore lock keys it does not know. The locked engine's
-   revision is compared separately with `fspec facts --engine-rev`: a stale
+   revision is compared separately with `fspec facts --engine-rev`, which prints
+   the commit compiled into the remote's binary: a stale
    engine with a current schema number still upgrades before the spec runs,
    so a solver or apply fix in the lock is the one used for this apply. A
    remote with no fspec at all, such as a new

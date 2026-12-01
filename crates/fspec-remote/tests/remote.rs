@@ -432,7 +432,6 @@ fn an_older_remote_gets_the_locked_engine_before_the_spec() {
     assert!(calls[at("oras pull")].contains(oci));
     assert!(calls[at("engine.new")].contains("cat >"));
     assert!(at("sudo install") < at("tar"), "{calls:#?}");
-    assert!(calls[at("sudo install")].contains("printf '%s\\n' abc | sudo tee /usr/local/bin/fspec.rev"), "{calls:#?}");
 }
 
 #[test]

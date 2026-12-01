@@ -275,7 +275,7 @@ enum Command {
     Facts {
         #[arg(long)]
         json: bool,
-        /// The engine source revision, for a remote applying a newer lock before its own update.
+        /// The commit this fspec was built from, which a driver compares with the locked engine.
         #[arg(long, hide = true)]
         engine_rev: bool,
     },
@@ -782,7 +782,20 @@ fn main() -> Result<()> {
                 }
                 let this = local_hostname();
                 let queue = paths.user_state_dir().join("queue");
-                let bootstrapped = std::env::var_os("FSPEC_BOOTSTRAPPED").is_some();
+                // Before the queue, so the locked engine takes its own place in it.
+                let mine = match all {
+                    true => spec.hosts.iter().find(|h| remote_alias(h, &this, &paths, false).is_none()),
+                    false => {
+                        Some(named(&spec, host.as_deref())?).filter(|h| remote_alias(h, &this, &paths, false).is_none())
+                    }
+                };
+                if let Some(h) = mine {
+                    let pinned = Pinned::new(&spec_path, rev.as_deref())?;
+                    let args: Vec<String> = std::env::args().skip(1).collect();
+                    if let Some(code) = bootstrap::run(&LiveRunner, &paths, h, &pinned.spec_dir, &args, false)? {
+                        std::process::exit(code);
+                    }
+                }
                 let request = fspec_core::queue::Request {
                     spec_dir: spec_dir.clone(),
                     rev: rev.clone(),
@@ -791,7 +804,7 @@ fn main() -> Result<()> {
                 // The spec is read again at the front of the queue: what was read before waiting may
                 // be older than what the apply ahead of this one converged.
                 let apply_one = |h: &Host| -> Result<()> {
-                    let apply = |waited: bool| -> Result<()> {
+                    fspec_core::queue::run(&queue, &h.name, &request, wait, |waited| {
                         fspec_core::activity::phase(Phase::Evaluating, None);
                         let pinned = Pinned::new(&spec_path, rev.as_deref())?;
                         let fresh;
@@ -803,18 +816,6 @@ fn main() -> Result<()> {
                             false => &spec,
                         };
                         let h = spec.host(&h.name)?;
-                        if remote_alias(h, &this, &paths, false).is_none()
-                            && let Some(code) = bootstrap::run(
-                                &LiveRunner,
-                                &paths,
-                                h,
-                                &pinned.spec_dir,
-                                &std::env::args().skip(1).collect::<Vec<_>>(),
-                                false,
-                            )?
-                        {
-                            std::process::exit(code);
-                        }
                         match remote_alias(h, &this, &paths, false) {
                             Some(_) if skip => {
                                 bail!("--skip-undecryptable-secrets applies this machine only, not {}", h.name)
@@ -829,12 +830,8 @@ fn main() -> Result<()> {
                                 apply_local(&paths, &pinned, h, *scope, wait, skip)
                             }
                         }
-                    };
-                    if bootstrapped {
-                        apply(false)
-                    } else {
-                        fspec_core::queue::run(&queue, &h.name, &request, wait, apply).map(drop)
-                    }
+                    })
+                    .map(drop)
                 };
                 if *all {
                     if !is_live(&paths) {
@@ -982,15 +979,7 @@ fn main() -> Result<()> {
         }
         Command::Facts { json, engine_rev } => {
             if *engine_rev {
-                if let Ok(rev) = std::fs::read_to_string(format!("{}.rev", fspec_core::engine::BIN)) {
-                    println!("{}", rev.trim());
-                    return Ok(());
-                }
-                let state = State::load(&state_dir(&paths, Scope::System).join("state.json"))?;
-                let lock = fspec_store::lock_from_state(&state);
-                let rev =
-                    lock.named(fspec_core::engine::NAME).next().and_then(|p| p.rev.as_deref()).unwrap_or("unknown");
-                println!("{rev}");
+                println!("{}", bootstrap::REV);
                 return Ok(());
             }
             let probe = Probe::local(local_hostname(), &paths);

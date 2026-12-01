@@ -263,7 +263,7 @@ impl Remote<'_> {
             .find(|p| p.is_file())
             .with_context(|| format!("the locked fspec build holds no {} executable", engine::NAME))?;
         self.runner.check(&cmd::upload_engine(alias, &exe))?;
-        let out = self.runner.run(&cmd::install_engine(alias, wanted.unwrap_or("unknown")))?;
+        let out = self.runner.run(&cmd::install_engine(alias))?;
         if out.status != 0 {
             bail!("installing fspec on {alias} exited {}", out.status);
         }
