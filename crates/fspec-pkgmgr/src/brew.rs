@@ -108,6 +108,12 @@ fn install(cx: &Cx, w: &Want) -> Result<Option<String>> {
                 f.name,
                 out.stderr.trim()
             ),
+            // Homebrew belongs to one account; anyone else's install stops at its lock files.
+            None if out.stderr.contains("Permission denied") => bail!(
+                "{install} failed: Homebrew here belongs to another account. Set `brew_user` on the host so one \
+                 account installs for everyone (guide: Several people on one Mac): {}",
+                out.stderr.trim()
+            ),
             _ => bail!("{install} failed (exit {}): {}", out.status, out.stderr.trim()),
         }
     }
