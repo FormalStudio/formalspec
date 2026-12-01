@@ -58,8 +58,13 @@ they expand with `host.user` set to `struct(name, home)`, so a one-argument
 module serves both, and what they return is kept on that user
 (`users[].resources` in `fspec eval`), not in the host's `resources`. A user's
 resources are home files and secrets, `user = True` services and timers, user
-`defaults`, and packages; a package is machine-wide, so the host applies it once
-in the system scope however many users declare it, and anything else
+`defaults`, and packages. A system-scope package from a user (anything but
+Homebrew, which runs as the user or `brew_user`) runs as root, so only a user
+with `admin = True` may declare one: whoever can push the spec is an admin of
+its hosts, and a user's modules or app list must not reach root otherwise. A
+package two users declare is applied once. A `mode = "link"` file with a `src`
+is refused in a user's modules, as it would point into the applier's checkout.
+Anything else
 system-wide is an evaluation error naming the user. Once any user has
 `modules`, the host's own user-scope resources (its `~` files, agents, user
 `defaults`, a `brew()` package without `brew_user`) belong to the first user in
@@ -2635,9 +2640,12 @@ pass for every other declared user with a user scope, `home_user` and each
 user given `modules`, even ones that declare nothing yet (so a user whose last
 resource went is pruned): fspec again, as
 `sudo launchctl asuser <uid> sudo -u <name> -H fspec apply --local --scope
-user` (or `plan --json`), over a copy of the spec in `/tmp` that every account
-can read, with the cached `gh:` loads and `--checkout` pointing `mode = "link"`
-files at the real working tree. `launchctl asuser` puts the run in the user's
+user` (or `plan --json`), over a copy of the spec staged for that account alone
+(a 0700 directory in `/tmp` chowned to it, files 0600 or 0700, without `.git`
+and without the `.age` files of secrets that are not its own, with the cached
+`gh:` loads) and handed back and removed after the pass. Before an apply pass,
+the caller reads the account's `apps.json` as root and refuses that pass when
+the spec lacks its last `fspec app` commit, as for its own scope. `launchctl asuser` puts the run in the user's
 bootstrap namespace and `sudo -H` gives it the user's identity and home, so its
 files are the user's own, its `defaults` reach the user's preferences and its
 agents load into `gui/<uid>`. An account with no login session has no

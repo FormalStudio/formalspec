@@ -82,7 +82,9 @@ def apps(host):
 A list with no user part reads as before, so an `apps.star` from a single-user spec needs no
 change. The commit subject names the list (`feat(apps): install figma on studio/ana`), and undo
 looks only at commits to the caller's list. An entry of a user's list is refused when the host or
-that user already declares the package.
+that user already declares the package. A package that would run as root (anything but Homebrew)
+is refused in the list of a user who is not `admin = True`, with the eval error that says to ask an
+admin. `--host` with a user's list requires the ssh alias to log in as that user.
 
 Most of what a person installs lands in their own account. A Homebrew package on a host with
 `brew_user` is machine-wide and needs the system scope. When the caller cannot apply the system
@@ -258,9 +260,9 @@ fspec capture [--dry-run]
 ```
 
 Run on a Mac by someone who installed with Homebrew before the spec managed it: it reads `brew
-leaves --installed-on-request` (formulae asked for by name, not their dependencies) and `brew
-list --cask -1`, and adds each one that neither the spec nor the caller's list in `apps.star`
-already has, as `brew:<name>` or `cask:<name>`, to the caller's list (the same list `fspec app`
+info --json=v2 --installed` (formulae with `installed_on_request`, which leaves out what came in
+only as a dependency, and every cask), and adds each one that nothing on the host declares, for
+any user, and the caller's list in `apps.star` does not already have, as `brew:<name>` or `cask:<name>`, to the caller's list (the same list `fspec app`
 uses). The edit is made, resolved into `fspec.lock`, committed (`feat(apps): capture 12 apps on
 studio/ana`) and pushed exactly as an install is, but nothing is applied: the packages are
 already on the machine, and the next apply finds them there. `--dry-run` prints what it would

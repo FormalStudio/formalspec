@@ -194,14 +194,11 @@ fn macos_creates_a_missing_account_with_a_password_nobody_keeps() {
     apply_scope(&w.cx(Scope::System), &[&UsersBackend], &[desired(ana)]).unwrap();
     let lines = w.runner.lines();
     assert_eq!(lines[0], "dscl . -read /Users/ana");
-    let add = &lines[1];
-    assert!(
-        add.starts_with("sysadminctl -addUser ana -fullName 'Ana Ruiz' -UID 503 -shell /bin/zsh -password "),
-        "{add}"
-    );
-    assert!(add.ends_with(" -admin"), "{add}");
-    let password = add.split(" -password ").nth(1).unwrap().split(' ').next().unwrap();
-    assert_eq!(password.len(), 48);
+    assert_eq!(lines[1], "sysadminctl -addUser ana -fullName 'Ana Ruiz' -UID 503 -shell /bin/zsh -password - -admin");
+    // The password reaches sysadminctl on stdin only, never on a command line.
+    let stdin = w.runner.calls.lock().unwrap()[1].stdin.clone().unwrap();
+    assert!(stdin.len() == 49 && stdin.ends_with('\n') && stdin.trim().chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(!lines.iter().any(|l| l.contains(stdin.trim())));
     assert_eq!(lines[2], "dscl . -read /Users/ana");
     assert_eq!(lines.len(), 3, "{lines:?}");
 
@@ -212,6 +209,18 @@ fn macos_creates_a_missing_account_with_a_password_nobody_keeps() {
     let err = apply_scope(&failed.cx(Scope::System), &[&UsersBackend], &[desired(plain)]).unwrap_err();
     let err = format!("{err:#}");
     assert!(err.contains("could not create user:ana") && !err.contains("-password"), "{err}");
+}
+
+#[test]
+fn a_rollback_never_deletes_an_account_it_created() {
+    let w = World::darwin();
+    w.runner.respond("dscl . -read /Users/", Output { status: 56, ..Output::default() });
+    w.runner.respond("sysadminctl -addUser bob", Output { status: 1, ..Output::default() });
+    let user = |n: &str| desired(resource(json!({"kind": "user", "name": n})));
+    apply_scope(&w.cx(Scope::System), &[&UsersBackend], &[user("ana"), user("bob")]).unwrap_err();
+    let lines = w.runner.lines();
+    assert!(lines.iter().any(|l| l.starts_with("sysadminctl -addUser ana")), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("-deleteUser")), "{lines:?}");
 }
 
 #[test]

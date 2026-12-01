@@ -85,7 +85,7 @@ own modules `host.user` is `None`. An existing one-argument `def cli(host)` work
 
 ```starlark
 def dev(host):
-    return [pkg("ripgrep"), file("~/.gitconfig", src = "files/gitconfig-" + host.user.name)]
+    return [pkg("ripgrep", source = brew()), file("~/.gitconfig", src = "files/gitconfig-" + host.user.name)]
 
 hosts = [host(
     "studio",

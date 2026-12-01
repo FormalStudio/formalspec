@@ -602,7 +602,8 @@ fn host_<'v>(
             let u = UserDecl::from_value(v).with_context(|| format!("{what}(users = ...) takes user(...) values"))?;
             let mut data = u.data();
             let uname = data.get("name").and_then(Json::as_str).unwrap_or_default().to_string();
-            let owned = user_resources(&what, &uname, u.modules, &facts, eval)?;
+            let admin = data.get("admin").and_then(Json::as_bool) == Some(true);
+            let owned = user_resources(&what, &uname, admin, u.modules, &facts, eval)?;
             let obj = data.as_object_mut().context("user(...) is an object")?;
             obj.remove("kind");
             if !u.modules.is_none() {
@@ -615,6 +616,14 @@ fn host_<'v>(
         }
     }
     if let Some(by) = map.get("brew_user").and_then(Json::as_str).map(str::to_string) {
+        // Casks copy apps into /Applications, which is root:admin 0775.
+        if let Some(u) = declared_users.iter().find(|u| u["name"] == by.as_str())
+            && u.get("admin").and_then(Json::as_bool) != Some(true)
+        {
+            bail!(
+                "{what}: user({by}) is the brew_user, so it installs casks into /Applications, which only the admin group can write; declare it with admin = True"
+            );
+        }
         let owned = declared_users.iter_mut().filter_map(|u| u.get_mut("resources")?.as_array_mut()).flatten();
         for r in resources.iter_mut().chain(owned) {
             if r.get("kind").and_then(Json::as_str) == Some("pkg")
@@ -696,6 +705,7 @@ fn facts_struct<'v>(heap: Heap<'v>, f: &Facts, user: Option<&str>) -> Value<'v> 
 fn user_resources<'v>(
     what: &str,
     user: &str,
+    admin: bool,
     modules: Value<'v>,
     facts: &Facts,
     eval: &mut Evaluator<'v, '_, '_>,
@@ -725,6 +735,25 @@ fn user_resources<'v>(
             bail!(
                 "{who}: {} is system-wide, so it cannot belong to one user; return it from the host's modules",
                 system.key()
+            );
+        }
+        // The trust rule: a user's modules and app list run as root only through an admin. Homebrew
+        // packages run as the user or as `brew_user`, never as root.
+        if !admin && r.scope() == fspec_core::Scope::System {
+            bail!(
+                "{who}: {} installs for the whole machine as root, which only an admin's modules may do; ask an \
+                 admin to add it to the host's modules",
+                r.key()
+            );
+        }
+        // A link points into the applier's checkout, which another account cannot read.
+        if let Some(f) = parts.iter().find_map(|r| match r {
+            Resource::File(f) if f.mode == fspec_core::resource::FileMode::Link && f.target.is_none() => Some(f),
+            _ => None,
+        }) {
+            bail!(
+                "{who}: file:{} is mode = \"link\" into the spec checkout, which this account cannot read; use the default mode",
+                f.path
             );
         }
     }

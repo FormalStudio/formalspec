@@ -97,7 +97,19 @@ fn install(cx: &Cx, w: &Want) -> Result<Option<String>> {
             cx.runner.check(&if f.cask { c.arg("--cask") } else { c }.arg(format!("{tap}/{}", f.name)))?;
         }
         None => {
-            cx.runner.check(&cmd(user, "install", f))?;
+            let out = cx.runner.run(&cmd(user, "install", f))?;
+            if out.status != 0 {
+                match user {
+                    // A `pkg` installer cask runs `sudo installer`; brew_user has no password to give.
+                    Some(u) if f.cask && out.stderr.contains("sudo") => bail!(
+                        "cask {} runs an installer that needs sudo, which {u} (brew_user) cannot use; install it by \
+                         hand as an admin or leave it out of the spec: {}",
+                        f.name,
+                        out.stderr.trim()
+                    ),
+                    _ => bail!("{} failed (exit {}): {}", cmd(user, "install", f), out.status, out.stderr.trim()),
+                }
+            }
         }
     }
     version(cx, user, f)

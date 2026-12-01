@@ -1792,7 +1792,10 @@ fn plan_others(paths: &Paths, pinned: &Pinned, host: &Host) -> Result<Plan> {
             continue;
         };
         let pass = users::Pass { name: name.clone(), uid: *uid };
-        let out = LiveRunner.check(&users::command(others.root, &pass, &others.how, &args))?;
+        let out = others.run(host, &pass, &args, false)?;
+        if out.status != 0 {
+            bail!("user {name}'s plan failed: {}", out.stderr.trim());
+        }
         let plan: Plan = serde_json::from_str(&out.stdout).with_context(|| format!("reading user {name}'s plan"))?;
         all.changes
             .extend(plan.changes.into_iter().map(|c| fspec_core::plan::Change { user: Some(name.clone()), ..c }));
@@ -1805,9 +1808,35 @@ fn plan_others(paths: &Paths, pinned: &Pinned, host: &Host) -> Result<Plan> {
 struct Others {
     users: Vec<(String, Option<u32>)>,
     root: bool,
-    how: users::Invocation,
-    /// The spec copy `how` reads, removed when the passes are done.
-    _shared: tempfile::TempDir,
+    exe: PathBuf,
+    spec_dir: PathBuf,
+    spec_file: String,
+    checkout: PathBuf,
+    commit: Option<String>,
+}
+
+impl Others {
+    /// Runs `args` as `pass` over a copy of the spec staged for it alone, removed afterwards.
+    fn run(
+        &self,
+        host: &Host,
+        pass: &users::Pass,
+        args: &[&str],
+        interactive: bool,
+    ) -> Result<fspec_core::runner::Output> {
+        let staged = users::stage(&LiveRunner, self.root, host, pass, &self.spec_dir, &self.spec_file)?;
+        let how = users::Invocation {
+            exe: self.exe.clone(),
+            spec: staged.spec.clone(),
+            checkout: self.checkout.clone(),
+            commit: self.commit.clone(),
+        };
+        let cmd = users::command(self.root, pass, &how, args);
+        let out = LiveRunner.run(&if interactive { cmd.interactive() } else { cmd });
+        // SAFETY: getuid cannot fail and touches no memory.
+        staged.release(&LiveRunner, self.root, unsafe { libc::getuid() })?;
+        out
+    }
 }
 
 /// `None` when there is no other user to run, or the platform leaves each user to apply their own.
@@ -1818,7 +1847,7 @@ fn others(paths: &Paths, pinned: &Pinned, host: &Host) -> Result<Option<Others>>
     let me = account(paths)?;
     if !users::supported(host)? {
         for u in host.user_scopes().filter(|u| u.name != me) {
-            println!("user {}: its user scope applies when {} runs `fspec apply --scope user`", u.name, u.name);
+            eprintln!("user {}: its user scope applies when {} runs `fspec apply --scope user`", u.name, u.name);
         }
         return Ok(None);
     }
@@ -1826,15 +1855,15 @@ fn others(paths: &Paths, pinned: &Pinned, host: &Host) -> Result<Option<Others>>
     if users.is_empty() {
         return Ok(None);
     }
-    let cache = fspec_core::lock::loads_cache();
-    let (shared, spec) = users::shared_copy(&pinned.spec_dir, &file_name(&pinned.spec_path)?, cache.as_deref())?;
-    let how = users::Invocation {
+    Ok(Some(Others {
+        users,
+        root: is_root(&LiveRunner)?,
         exe: std::env::current_exe()?,
-        spec,
+        spec_dir: pinned.spec_dir.clone(),
+        spec_file: file_name(&pinned.spec_path)?,
         checkout: pinned.checkout.clone().unwrap_or_else(|| pinned.spec_dir.clone()),
         commit: pinned.commit.clone(),
-    };
-    Ok(Some(Others { users, root: is_root(&LiveRunner)?, how, _shared: shared }))
+    }))
 }
 
 /// Applies the other users with modules, each as itself, after the caller's own scopes.
@@ -1856,7 +1885,15 @@ fn apply_others(paths: &Paths, pinned: &Pinned, host: &Host, wait: bool, skip_se
             continue;
         };
         let pass = users::Pass { name: name.clone(), uid: *uid };
-        let out = LiveRunner.run(&users::command(others.root, &pass, &others.how, &args).interactive())?;
+        // The pass prunes that user's scope, so a checkout without their last app change would undo it.
+        if let Some(applied) = users::marker(&LiveRunner, others.root, &pass)?
+            && let Err(e) = check_marker(pinned, &applied, &format!("user {name}"))
+        {
+            eprintln!("fspec: {e:#}");
+            failed.push(name.clone());
+            continue;
+        }
+        let out = others.run(host, &pass, &args, true)?;
         if out.status != 0 {
             failed.push(name.clone());
         }
@@ -2010,13 +2047,18 @@ fn apply_local(
 /// Refuses to apply this machine from a spec that lacks the commit `fspec app` last pushed from
 /// it, which would undo that install. A spec outside git has no history to ask.
 fn check_apps(paths: &Paths, pinned: &Pinned) -> Result<()> {
-    let Some(applied) = std::fs::read(paths.user_state_dir().join("apps.json"))
+    let applied = std::fs::read(paths.user_state_dir().join("apps.json"))
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.get("commit")?.as_str().map(str::to_string))
-    else {
-        return Ok(());
-    };
+        .and_then(|v| v.get("commit")?.as_str().map(str::to_string));
+    match applied {
+        Some(applied) => check_marker(pinned, &applied, "this machine"),
+        None => Ok(()),
+    }
+}
+
+/// Refuses when `applied`, the last `fspec app` commit of `whose` user scope, is not in the spec.
+fn check_marker(pinned: &Pinned, applied: &str, whose: &str) -> Result<()> {
     let repo = pinned.checkout.as_deref().unwrap_or(&pinned.spec_dir);
     let ours = match &pinned.commit {
         Some(c) => c.clone(),
@@ -2025,9 +2067,9 @@ fn check_apps(paths: &Paths, pinned: &Pinned) -> Result<()> {
             _ => return Ok(()),
         },
     };
-    if LiveRunner.run(&fspec_remote::cmd::git_contains(repo, &applied, &ours))?.status != 0 {
+    if LiveRunner.run(&fspec_remote::cmd::git_contains(repo, applied, &ours))?.status != 0 {
         bail!(
-            "this machine was last changed by `fspec app` at {}, which this spec does not have; pull first",
+            "{whose} was last changed by `fspec app` at {}, which this spec does not have; pull first",
             &applied[..12.min(applied.len())]
         );
     }

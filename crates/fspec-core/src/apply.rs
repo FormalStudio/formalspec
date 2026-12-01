@@ -353,7 +353,7 @@ pub fn plan_scope(cx: &Cx, backends: &[&dyn Backend], desired: &[Desired], state
     }
     for change in p.changes.iter_mut().filter(|c| c.action == Action::Remove) {
         let Some(Entry { resource: Resource::Pkg(pkg), record, .. }) = state.entries.get(&change.key) else { continue };
-        if pkg.keep_data {
+        if !trashes_data(pkg) {
             continue;
         }
         let paths = data_paths(cx, pkg, Some(record), &claims)?;
@@ -658,6 +658,12 @@ fn refresh_untouched(
     Ok(records)
 }
 
+/// Whether removing `pkg` moves its app data to the trash. A package installed once for everyone
+/// through `brew_user` keeps it: the data in whoever applies is theirs, not the package's.
+fn trashes_data(pkg: &crate::resource::Pkg) -> bool {
+    !pkg.keep_data && !matches!(pkg.source, Source::Brew { user: Some(_), .. })
+}
+
 /// Removed packages lose their app data to the trash once every backend has removed what it
 /// owned. This is the engine's job, not a backend's, so every package source behaves the same
 /// and the moves share the apply's journal.
@@ -665,7 +671,7 @@ fn trash_removed<'o>(cx: &Cx, removals: impl Iterator<Item = &'o Op>, journal: &
     let claims = user_claims(cx)?;
     for op in removals {
         if let Resource::Pkg(pkg) = op.resource()
-            && !pkg.keep_data
+            && trashes_data(pkg)
         {
             let record = op.current.as_ref().map(|e| &e.record);
             trash_paths(cx, journal, Some(&pkg.name), &data_paths(cx, pkg, record, &claims)?)
@@ -678,7 +684,9 @@ fn trash_removed<'o>(cx: &Cx, removals: impl Iterator<Item = &'o Op>, journal: &
 /// A package that comes back (a rollback re-adds it) gets the data its removal trashed.
 fn restore_returned<'o>(cx: &Cx, adds: impl Iterator<Item = &'o Op>, journal: &mut Journal) -> Result<()> {
     for op in adds {
-        if let Resource::Pkg(pkg) = op.resource() {
+        if let Resource::Pkg(pkg) = op.resource()
+            && trashes_data(pkg)
+        {
             restore_pkg(cx, journal, &pkg.name).with_context(|| format!("restoring the data of {}", pkg.name))?;
         }
     }

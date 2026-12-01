@@ -328,9 +328,12 @@ user(name, uid = None, shell = None, groups = [], admin = None, full_name = None
 | `modules` | resource, list, function or `None` | `[]` | What this account has: expanded like the host's `modules`, with `host.user` set. Only in `host(users = ...)` |
 
 A user's modules may return home files and secrets (`~/...`), `user = True` services and timers,
-user `defaults`, and packages. The first four belong to that account: `~` is its home and fspec
+user `defaults`, and Homebrew packages. They belong to that account: `~` is its home and fspec
 applies them as it (see [Several people on one Mac](../guides/users-and-macos.md#several-people-on-one-mac)).
-Packages are machine-wide and installed once, however many users declare them. Anything else
+Homebrew packages install as the user, or once for everyone as `brew_user`. Any other package runs
+as root, so it is an evaluation error unless the user has `admin = True` (the [trust
+rule](../guides/users-and-macos.md#who-may-install-what)). A `mode = "link"` file with a `src` is
+an error too: it would point into another account's checkout. Anything else
 system-wide (a file outside `~`, a system service, `setting`, `repo`, `sync`, another `user`) is an
 evaluation error naming the user. `fspec eval` marks such a user `"modules": true` and lists what
 its modules returned under its `resources`.
@@ -340,7 +343,7 @@ Once any user has `modules`, the host's own user-scope resources belong to the f
 modules, and an account outside `users` gets nothing user-scoped. With no user modules, they go to
 whoever applies.
 
-On Linux a missing account is created with `useradd`, and an existing one gets the declared UID and shell with `usermod`. An account with no subordinate uid or gid range in `/etc/subuid` or `/etc/subgid` gets a free 65536-wide one. On macOS a missing account is created with `sysadminctl -addUser` and a random password nobody keeps; an existing one gets its login shell, its UID checked, and its `admin` membership when `admin` is set.
+On Linux a missing account is created with `useradd`, and an existing one gets the declared UID and shell with `usermod`. An account with no subordinate uid or gid range in `/etc/subuid` or `/etc/subgid` gets a free 65536-wide one. On macOS a missing account is created with `sysadminctl -addUser` and a random password nobody keeps, given on stdin; a rollback never deletes it; an existing one gets its login shell, its UID checked, and its `admin` membership when `admin` is set.
 
 ## defaults
 

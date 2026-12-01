@@ -335,7 +335,7 @@ fn dscl_value(cx: &Cx, name: &str, key: &str) -> Result<Option<String>> {
 
 fn darwin(cx: &Cx, u: &User, shell: Option<&str>, journal: &mut Journal) -> Result<()> {
     if cx.runner.run(&dscl(&u.name, None))?.status != 0 {
-        return add_darwin(cx, u, shell, journal);
+        return add_darwin(cx, u, shell);
     }
     if let (Some(want), Some(live)) = (u.uid, dscl_value(cx, &u.name, "UniqueID")?)
         && live != want.to_string()
@@ -373,7 +373,8 @@ fn admin_edit(flag: &str, name: &str) -> Cmd {
 }
 
 /// `sysadminctl -addUser` without an interactive admin creates the account and its home when
-/// run as root. The password is random and never stored: an admin sets a real one later.
+/// run as root. The password is random and never stored: an admin sets a real one later. It goes
+/// in on stdin (`-password -` prompts for it), so no command line, log or error carries it.
 fn add_user_cmd(u: &User, shell: Option<&str>, password: &str) -> Cmd {
     let mut add = Cmd::new("sysadminctl").args(["-addUser", &u.name]);
     if let Some(name) = &u.full_name {
@@ -385,17 +386,17 @@ fn add_user_cmd(u: &User, shell: Option<&str>, password: &str) -> Cmd {
     if let Some(shell) = shell {
         add = add.args(["-shell", shell]);
     }
-    add = add.args(["-password", password]);
+    add = add.args(["-password", "-"]).stdin(format!("{password}\n"));
     if u.admin == Some(true) {
         add = add.arg("-admin");
     }
     add
 }
 
-fn add_darwin(cx: &Cx, u: &User, shell: Option<&str>, journal: &mut Journal) -> Result<()> {
+/// Not journaled: a rollback never deletes an account, which may already hold someone's files;
+/// the next apply finds it and reconciles it.
+fn add_darwin(cx: &Cx, u: &User, shell: Option<&str>) -> Result<()> {
     let add = add_user_cmd(u, shell, &throwaway_password()?);
-    journal.record(Undo::Run { cmd: Cmd::new("sysadminctl").args(["-deleteUser", &u.name, "-keepHome"]) })?;
-    // The command line holds the password, so a failure is reported without it.
     let out = cx.runner.run(&add)?;
     if out.status != 0 {
         bail!("sysadminctl could not create user:{} (exit {}): {}", u.name, out.status, out.stderr.trim());

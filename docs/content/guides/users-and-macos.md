@@ -67,7 +67,7 @@ A new group membership applies to new logins. Log out and in again, or reboot.
 
 A missing account is created with `sysadminctl -addUser`, with the `full_name`, `uid`, `shell`
 and `admin` you set, and its home in `/Users`. It gets a random password that fspec never stores
-or prints, so nobody can log in with a password yet: the first login is by ssh key (a
+or prints and hands to `sysadminctl` on stdin, never on a command line, so nobody can log in with a password yet: the first login is by ssh key (a
 `file("/Users/alex/.ssh/authorized_keys", ...)` or an `authorized_keys.d` entry), and an admin
 sets the real password with `sudo passwd alex` or
 `sudo sysadminctl -resetPasswordFor alex -newPassword -`.
@@ -81,7 +81,8 @@ users = [user("alex", shell = "/opt/homebrew/bin/fish", admin = True, full_name 
 ```
 
 `plan` reports `account alex is missing`, `uid is 502`, `shell is /bin/zsh`, `not an admin` or
-`is an admin` as drift. fspec never deletes a macOS account or its home.
+`is an admin` as drift. fspec never deletes a macOS account or its home, not even when a later
+step of the apply that created it fails: the account stays and the next apply reconciles it.
 
 ## Several people on one Mac
 
@@ -90,7 +91,9 @@ files, launchd agents and preferences. Give each `user(...)` its own `modules`. 
 the host's modules, with `host.user` set to that person (`host.user.name`, `host.user.home`), and
 what they return belongs to that account: `~` is their home, a `user = True` service or timer is
 an agent in their `~/Library/LaunchAgents` loaded into their session, and a user `defaults` key is
-their preference. Packages are machine-wide: a package two people declare is installed once.
+their preference. Homebrew packages are theirs too, or everyone's through `brew_user` (see [Share
+one Homebrew](#share-one-homebrew)); other packages need an admin (see [Who may install
+what](#who-may-install-what)).
 
 ```starlark
 def base(host):
@@ -98,7 +101,7 @@ def base(host):
 
 def dev(host):
     return [
-        pkg("ripgrep"),
+        pkg("ripgrep", source = brew()),
         pkg("git", source = brew()),
         file("~/.gitconfig", src = "files/gitconfig-" + host.user.name),
     ]
@@ -116,7 +119,7 @@ hosts = [host(
     brew_user = "brew",
     users = [
         user("admin", admin = True),
-        user("brew", full_name = "Homebrew"),
+        user("brew", full_name = "Homebrew", admin = True),
         user("ana", uid = 503, full_name = "Ana Ruiz", modules = [dev, design]),
         user("ben", uid = 504, full_name = "Ben Okafor", modules = [dev]),
     ],
@@ -125,7 +128,9 @@ hosts = [host(
 ```
 
 A function in a user's modules may return home files and secrets, `user = True` services and
-timers, user `defaults` and packages. Anything else system-wide, such as a file in `/etc`, a system
+timers, user `defaults` and Homebrew packages. A `mode = "link"` file is refused, since it would
+point into the checkout of whoever applies, which that account cannot read; use the default mode,
+which copies. Anything else system-wide, such as a file in `/etc`, a system
 service or a `setting`, is an evaluation error that names the user; it belongs in the host's own
 `modules`. The host's own `~` resources, agents and user `defaults` belong to the first user in
 `users` (the Mac's owner, `admin` above) and to nobody else, so an existing single-user spec's
@@ -133,6 +138,22 @@ dotfiles do not spread into the new accounts. An account that is not in `users` 
 the user scope, and fspec says so. `fspec eval` names that first user as the host's `home_user`.
 On a host where no user has `modules`, the host's `~` resources go to whoever applies, as always.
 `fspec eval` lists what each user's modules returned under that user's `resources`.
+
+### Who may install what
+
+Everything a user's modules or `fspec app` list adds runs as that user, or as `brew_user`, never
+as root, unless the user is declared `admin = True`:
+
+- Homebrew packages (`brew()`, casks) are fine for anyone. Without `brew_user` they install as
+  that user; with it, once for the machine as the `brew_user` account.
+- Any other package (`npm`, `github`, `url`, `aqua`, `cargo`, `git()` builds, a `pkg` with build
+  commands) installs for the whole machine as root, so from a user who is not an admin it is an
+  evaluation error naming the user and the package, and `fspec app install` refuses it with the
+  same message: ask an admin to add it to the host's modules.
+
+The host's own modules have no such limit. Whoever can push to the spec repository is
+therefore an admin of every host it describes, whatever their macOS account is; give push
+access accordingly.
 
 ### Apply for everyone
 
@@ -145,14 +166,17 @@ An admin who can `sudo` runs one `fspec apply`:
 3. Every other user with a user scope (the first user, and each user with `modules`), one after
    the other: fspec runs again as that user
    (`launchctl asuser <uid> sudo -u <name> -H fspec apply --local --scope user`), so files are
-   theirs, `defaults` reach their preferences and agents load into their session. Each user's
+   theirs, `defaults` reach their preferences and agents load into their session. Each pass reads
+   a copy of the spec made for that account alone: a 0700 directory in `/tmp` it owns, without
+   `.git` or other people's secrets, removed when the pass ends. A pass is refused, and the
+   others still run, when the spec lacks the last `fspec app` change that user made. Each user's
    state stays in their own `~/.local/state/fspec`, so nobody's apply removes another's files.
 
 ```console
 $ fspec apply
 host studio
   + user:ana
-  + pkg:ripgrep  aqua:ripgrep
+  + pkg:ripgrep  brew:ripgrep
   ...
 user ana
 host studio
@@ -185,12 +209,20 @@ user, which only works for the account that owns Homebrew.
 
 fspec does not install Homebrew. Set the account up once:
 
-1. Declare it, as above (`user("brew", full_name = "Homebrew")`), and run `fspec apply` so fspec
-   creates it. It gets no password, so nobody logs in as it.
+1. Declare it, as above (`user("brew", full_name = "Homebrew", admin = True)`), and run `fspec
+   apply` so fspec creates it. It must be an admin: casks copy apps into `/Applications`, which
+   is `root:admin` and mode 0775, and evaluation refuses a `brew_user` declared without `admin =
+   True`. Its password is random and nobody knows it, so nobody logs in as it and its `sudo`
+   never succeeds.
 2. Install Homebrew as an admin if the Mac has none: `/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"`.
 3. Give the account the prefix: `sudo chown -R brew /opt/homebrew`.
 4. Add `brew_user = "brew"` to the host and run `fspec apply`. Brew packages an earlier apply
    installed in someone's user scope move to the system scope without being reinstalled.
+
+A cask whose installer is a `.pkg` runs `sudo installer`, which `brew` cannot do without a
+password. fspec does not grant it one: that cask fails with a message naming it, and an admin
+installs it by hand or leaves it out. Removing a shared package leaves everyone's data in their
+homes alone, since it is not the package's to trash.
 
 ### Install apps without editing the spec
 
@@ -212,13 +244,15 @@ feat(apps): install slack on studio/ben 1a2b3c4d5e6f
 
 Each person's list is their own (`studio/ben` in `apps.star`), so Ana's apps do not appear in
 Ben's list, and `fspec app list`, `uninstall` and `undo` work on the caller's list only. The change
-is committed, pushed and applied for Ben's account. With `brew_user` set, a Homebrew package is
+is committed, pushed and applied for Ben's account. With `--host`, the ssh alias must log in as
+Ben, or fspec refuses before applying, since the apply there would change the login's account. With `brew_user` set, a Homebrew package is
 machine-wide; when Ben is a standard account without `sudo`, fspec commits and pushes it and says
 it lands on the next system apply, which an admin runs.
 
 Someone who installed apps with Homebrew before the spec existed runs `fspec capture`. It adds
-every formula they asked Homebrew for (`brew leaves --installed-on-request`) and every cask to their
-list, leaving out what the spec already declares, then commits and pushes. Nothing on the Mac
+every formula they asked Homebrew for (`installed_on_request` in `brew info --json=v2
+--installed`, which counts one asked for by name even when something else depends on it) and every
+cask to their list, leaving out what the spec declares for anyone on the host, then commits and pushes. Nothing on the Mac
 changes. `fspec capture --dry-run` shows the list first.
 
 ## Set defaults

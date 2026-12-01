@@ -1,15 +1,17 @@
 //! The other declared users of a shared host. A full `apply` or `plan` converges the system scope
 //! and the running account's own user scope, then runs fspec again as each other user with a
-//! user scope (given modules, or the host's first user): in that user's launchd context, over a copy of the spec every
-//! account can read, with that user's home and its own state in `~/.local/state/fspec`.
+//! user scope (given modules, or the host's first user): in that user's launchd context, over a
+//! private copy of the spec staged for that account alone, with that user's home and its own state
+//! in `~/.local/state/fspec`.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use fspec_core::facts::Os;
 use fspec_core::lock::{Lock, SHIPPED_LOADS};
 use fspec_core::runner::{Cmd, Runner};
-use fspec_core::{Facts, Host};
+use fspec_core::{Facts, Host, Resource, Scope};
 
 /// A user to run fspec as.
 #[derive(Debug, PartialEq, Eq)]
@@ -54,10 +56,7 @@ pub struct Invocation {
 pub fn command(root: bool, pass: &Pass, how: &Invocation, args: &[&str]) -> Cmd {
     let uid = pass.uid.to_string();
     let inner = ["launchctl", "asuser", &uid, "sudo", "-u", &pass.name, "-H"];
-    let mut cmd = match root {
-        true => Cmd::new(inner[0]).args(inner[1..].iter().copied()),
-        false => Cmd::new("sudo").args(inner),
-    };
+    let mut cmd = as_root(root, &inner);
     cmd = cmd.arg(how.exe.display().to_string()).arg("--spec").arg(how.spec.display().to_string());
     cmd = cmd.arg("--checkout").arg(how.checkout.display().to_string());
     if let Some(commit) = &how.commit {
@@ -66,75 +65,129 @@ pub fn command(root: bool, pass: &Pass, how: &Invocation, args: &[&str]) -> Cmd 
     cmd.args(args.iter().copied())
 }
 
-/// [`share`] into a fresh directory under `/tmp`, removed when the returned guard drops, and the
-/// path of `spec_file` in it.
-pub fn shared_copy(spec_dir: &Path, spec_file: &str, cache: Option<&Path>) -> Result<(tempfile::TempDir, PathBuf)> {
-    let tmp = tempfile::Builder::new().prefix("fspec-users-").tempdir_in("/tmp")?;
-    readable(tmp.path(), true)?;
-    let dest = tmp.path().join("spec");
-    share(spec_dir, cache, &dest)?;
-    Ok((tmp, dest.join(spec_file)))
+fn as_root(root: bool, args: &[&str]) -> Cmd {
+    match root {
+        true => Cmd::new(args[0]).args(args[1..].iter().copied()),
+        false => Cmd::new("sudo").args(args.iter().copied()),
+    }
 }
 
-/// Copy `spec_dir`, without its `.git`, into `dest`, readable by every account, with the `gh:`
-/// load files `cache` holds for the lock, so another user evaluates exactly this spec without
-/// reading the caller's home or fetching.
-pub fn share(spec_dir: &Path, cache: Option<&Path>, dest: &Path) -> Result<()> {
-    copy_tree(spec_dir, dest, true)?;
-    let lock = Lock::load(&spec_dir.join("fspec.lock"))?;
-    if let Some(cache) = cache {
+/// The commit `fspec app` last recorded in `pass`'s own `apps.json`, read as root since homes are
+/// private.
+pub fn marker(runner: &dyn Runner, root: bool, pass: &Pass) -> Result<Option<String>> {
+    let path = format!("/Users/{}/.local/state/fspec/apps.json", pass.name);
+    let out = runner.run(&as_root(root, &["cat", &path]))?;
+    Ok((out.status == 0)
+        .then(|| serde_json::from_str::<serde_json::Value>(&out.stdout).ok())
+        .flatten()
+        .and_then(|v| v.get("commit")?.as_str().map(str::to_string)))
+}
+
+/// A copy of the spec only one pass's account can read, in a 0700 directory under `/tmp` that
+/// account owns. [`Staged::release`] hands it back to the caller, who removes it.
+pub struct Staged {
+    dir: tempfile::TempDir,
+    pub spec: PathBuf,
+}
+
+/// Stage `spec_dir` for `pass` (see [`copy`]), leaving out the `.age` files of secrets that are not
+/// that account's, so it evaluates exactly this spec without reading the caller's home or fetching.
+pub fn stage(
+    runner: &dyn Runner,
+    root: bool,
+    host: &Host,
+    pass: &Pass,
+    spec_dir: &Path,
+    spec_file: &str,
+) -> Result<Staged> {
+    let dir = tempfile::Builder::new().prefix("fspec-user-").tempdir_in("/tmp")?;
+    private(dir.path(), true)?;
+    let dest = dir.path().join("spec");
+    copy(spec_dir, &dest, &others_secrets(host, &pass.name))?;
+    runner.check(&as_root(root, &["chown", "-R", &pass.uid.to_string(), &dir.path().display().to_string()]))?;
+    Ok(Staged { spec: dest.join(spec_file), dir })
+}
+
+impl Staged {
+    /// Give the copy back to `uid`, the caller, so dropping it removes it.
+    pub fn release(self, runner: &dyn Runner, root: bool, uid: u32) -> Result<()> {
+        let path = self.dir.path().display().to_string();
+        runner.check(&as_root(root, &["chown", "-R", &uid.to_string(), &path]))?;
+        Ok(())
+    }
+}
+
+/// The `.age` files of secrets on this host that `name`'s user scope does not decrypt.
+fn others_secrets(host: &Host, name: &str) -> BTreeSet<PathBuf> {
+    let srcs = |rs: &mut dyn Iterator<Item = &Resource>| -> BTreeSet<PathBuf> {
+        rs.filter_map(|r| match r {
+            Resource::Secret(s) => Some(PathBuf::from(&s.src)),
+            _ => None,
+        })
+        .collect()
+    };
+    let desired = host.desired_for(name);
+    let mine = srcs(&mut desired.iter().map(|d| &d.resource).filter(|r| r.scope() == Scope::User));
+    srcs(&mut host.declared()).into_iter().filter(|s| !mine.contains(s)).collect()
+}
+
+/// Copy `spec_dir` into `dest`, leaving out `.git` and `skip` (paths relative to `spec_dir`),
+/// with the `gh:` load files the lock names, every directory 0700 and every file 0600 or 0700.
+pub fn copy(spec_dir: &Path, dest: &Path, skip: &BTreeSet<PathBuf>) -> Result<()> {
+    copy_tree(spec_dir, dest, Path::new(""), skip)?;
+    if let Some(cache) = fspec_core::lock::loads_cache() {
+        let lock = Lock::load(&spec_dir.join("fspec.lock"))?;
         for rel in lock.loads.iter().flat_map(|(key, l)| l.rel_paths(key)) {
             let from = cache.join(&rel);
             if from.is_file() {
                 let to = dest.join(SHIPPED_LOADS).join(&rel);
-                create_shared_dirs(dest, to.parent().context("a load file has a directory")?)?;
+                create_private_dirs(dest, to.parent().context("a load file has a directory")?)?;
                 std::fs::copy(&from, &to).with_context(|| format!("copying {}", from.display()))?;
-                readable(&to, false)?;
+                private(&to, false)?;
             }
         }
     }
-    readable(dest, true)
+    Ok(())
 }
 
-fn copy_tree(from: &Path, to: &Path, top: bool) -> Result<()> {
+fn copy_tree(from: &Path, to: &Path, rel: &Path, skip: &BTreeSet<PathBuf>) -> Result<()> {
     std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
-    readable(to, true)?;
+    private(to, true)?;
     for entry in std::fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
         let entry = entry?;
-        let (src, dst) = (entry.path(), to.join(entry.file_name()));
+        let (src, dst, rel) = (entry.path(), to.join(entry.file_name()), rel.join(entry.file_name()));
         let kind = entry.file_type()?;
-        if top && entry.file_name() == ".git" {
+        if rel == Path::new(".git") || skip.contains(&rel) {
             continue;
         }
         if kind.is_symlink() {
             std::os::unix::fs::symlink(std::fs::read_link(&src)?, &dst)?;
         } else if kind.is_dir() {
-            copy_tree(&src, &dst, false)?;
+            copy_tree(&src, &dst, &rel, skip)?;
         } else {
             std::fs::copy(&src, &dst).with_context(|| format!("copying {}", src.display()))?;
-            readable(&dst, false)?;
+            private(&dst, false)?;
         }
     }
     Ok(())
 }
 
-fn create_shared_dirs(base: &Path, dir: &Path) -> Result<()> {
+fn create_private_dirs(base: &Path, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let mut at = PathBuf::from(dir);
     while at.starts_with(base) && at != base {
-        readable(&at, true)?;
+        private(&at, true)?;
         at.pop();
     }
     Ok(())
 }
 
-fn readable(path: &Path, dir: bool) -> Result<()> {
+/// Owner-only: 0700 for a directory or an executable, 0600 for any other file.
+fn private(path: &Path, dir: bool) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(path)?.permissions().mode();
-    let want = mode | if dir { 0o555 } else { 0o444 };
-    if want != mode {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(want))?;
-    }
+    let want = if dir || mode & 0o111 != 0 { 0o700 } else { 0o600 };
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(want))?;
     Ok(())
 }
 
@@ -192,20 +245,53 @@ mod tests {
     }
 
     #[test]
-    fn the_shared_copy_leaves_git_out_and_every_account_can_read_it() {
+    fn a_pass_reads_its_own_accounts_app_marker_as_root() {
+        let pass = Pass { name: "ana".into(), uid: 503 };
+        let runner = RecordingRunner::default();
+        runner.respond("sudo cat /Users/ana/", Output { stdout: r#"{"commit":"abc"}"#.into(), ..Output::default() });
+        assert_eq!(marker(&runner, false, &pass).unwrap().as_deref(), Some("abc"));
+        assert_eq!(runner.lines(), ["sudo cat /Users/ana/.local/state/fspec/apps.json"]);
+        let none = RecordingRunner::default();
+        none.respond("cat", Output { status: 1, ..Output::default() });
+        assert_eq!(marker(&none, true, &pass).unwrap(), None);
+    }
+
+    #[test]
+    fn a_pass_gets_a_private_copy_without_git_or_other_peoples_secrets() {
         use std::os::unix::fs::PermissionsExt;
         let src = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(src.path().join(".git")).unwrap();
-        std::fs::create_dir_all(src.path().join("modules")).unwrap();
+        for dir in [".git", "modules", "secrets"] {
+            std::fs::create_dir_all(src.path().join(dir)).unwrap();
+        }
         std::fs::write(src.path().join("spec.star"), "hosts = []").unwrap();
         std::fs::write(src.path().join("modules/a.star"), "").unwrap();
-        std::fs::set_permissions(src.path().join("modules/a.star"), std::fs::Permissions::from_mode(0o600)).unwrap();
-        let dest = tempfile::tempdir().unwrap();
-        let to = dest.path().join("spec");
-        share(src.path(), None, &to).unwrap();
-        assert!(to.join("spec.star").is_file() && !to.join(".git").exists());
-        let mode = std::fs::metadata(to.join("modules/a.star")).unwrap().permissions().mode();
-        assert_eq!(mode & 0o444, 0o444);
-        assert_eq!(std::fs::metadata(to.join("modules")).unwrap().permissions().mode() & 0o555, 0o555);
+        std::fs::set_permissions(src.path().join("modules/a.star"), std::fs::Permissions::from_mode(0o664)).unwrap();
+        std::fs::write(src.path().join("secrets/ana.age"), "x").unwrap();
+        std::fs::write(src.path().join("secrets/kyan.age"), "x").unwrap();
+        let secret = |path: &str, src: &str| serde_json::json!({"kind": "secret", "path": path, "src": src});
+        let host: Host = serde_json::from_value(serde_json::json!({
+            "name": "mac", "platform": "aarch64-darwin", "home_user": "kyan",
+            "resources": [secret("~/.kyan", "secrets/kyan.age"), secret("/etc/x", "secrets/sys.age")],
+            "users": [
+                {"name": "kyan"},
+                {"name": "ana", "modules": true, "resources": [secret("~/.ana", "secrets/ana.age")]},
+            ],
+        }))
+        .unwrap();
+        let runner = RecordingRunner::default();
+        let pass = Pass { name: "ana".into(), uid: 503 };
+        let staged = stage(&runner, false, &host, &pass, src.path(), "spec.star").unwrap();
+        let to = staged.spec.parent().unwrap().to_path_buf();
+        assert!(staged.spec.is_file() && !to.join(".git").exists());
+        assert!(to.join("secrets/ana.age").is_file() && !to.join("secrets/kyan.age").exists());
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&to.join("modules/a.star")), 0o600);
+        assert_eq!(mode(&to.join("modules")), 0o700);
+        assert_eq!(mode(to.parent().unwrap()), 0o700);
+        let top = to.parent().unwrap().display().to_string();
+        assert_eq!(runner.lines(), [format!("sudo chown -R 503 {top}")]);
+        staged.release(&runner, false, 501).unwrap();
+        assert_eq!(runner.lines()[1], format!("sudo chown -R 501 {top}"));
+        assert!(!Path::new(&top).exists(), "released copies are removed");
     }
 }

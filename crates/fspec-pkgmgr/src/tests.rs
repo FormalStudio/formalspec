@@ -336,6 +336,19 @@ fn with_a_brew_user_homebrew_runs_as_that_account_in_the_system_scope() {
 }
 
 #[test]
+fn a_cask_whose_installer_needs_sudo_fails_by_name_under_a_brew_user() {
+    let w = World::darwin();
+    let stderr = "sudo: a terminal is required to read the password\nError: Failure while executing; `/usr/bin/sudo`";
+    w.runner.respond(
+        "sudo -u brew -H brew install --cask zoom",
+        Output { status: 1, stderr: stderr.into(), ..Output::default() },
+    );
+    let zoom = pkg("zoom", json!({"kind": "brew", "cask": true, "user": "brew"}), "pinned");
+    let err = format!("{:#}", w.apply(Scope::System, &[zoom]).unwrap_err());
+    assert!(err.contains("cask zoom runs an installer that needs sudo, which brew (brew_user) cannot use"), "{err}");
+}
+
+#[test]
 fn naming_a_brew_user_hands_the_users_brew_packages_over_without_reinstalling_them() {
     let w = World::darwin();
     w.apply(Scope::User, &[brew("ripgrep", false, "pinned")]).unwrap();

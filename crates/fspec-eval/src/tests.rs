@@ -571,7 +571,7 @@ def base(host):
 hosts = [host(
     "mac",
     platform = "aarch64-darwin",
-    users = [user("ana", admin = True, modules = [dev, notes]), user("bob", modules = [dev]), user("kyan")],
+    users = [user("ana", admin = True, modules = [dev, notes]), user("bob", admin = True, modules = [dev]), user("kyan")],
     modules = [base],
 )]
 "#;
@@ -650,6 +650,37 @@ fn without_user_modules_whoever_applies_gets_the_hosts_home_and_with_them_the_fi
     assert!(!keys("ana").contains(&"pkg:git".into()) && !keys("ana").contains(&"file:~/.a".into()));
     assert!(keys("ana").contains(&"file:~/.b".into()));
     assert_eq!(mac.user_scopes().map(|u| u.name.as_str()).collect::<Vec<_>>(), ["kyan", "ana"]);
+}
+
+#[test]
+fn only_an_admin_or_homebrew_reaches_the_system_scope_from_a_users_modules() {
+    let spec = |admin: &str, pkg: &str| {
+        format!(
+            r#"hosts = [host("mac", platform = "aarch64-darwin", brew_user = "brew",
+    users = [user("ana", admin = {admin}, modules = [lambda host: [{pkg}]])])]"#
+        )
+    };
+    let err = format!("{:#}", eval_str(&spec("False", r#"pkg("cowsay", source = npm("cowsay"))"#), &[]).unwrap_err());
+    assert!(
+        err.contains("user(ana): pkg:cowsay installs for the whole machine as root") && err.contains("ask an admin"),
+        "{err}"
+    );
+    eval_str(&spec("True", r#"pkg("cowsay", source = npm("cowsay"))"#), &[]).unwrap();
+    eval_str(&spec("False", r#"pkg("git", source = brew())"#), &[]).unwrap();
+    let err = format!("{:#}", eval_str(&spec("True", r#"file("~/.a", src = "a", mode = "link")"#), &[]).unwrap_err());
+    assert!(err.contains("file:~/.a is mode = \"link\""), "{err}");
+}
+
+#[test]
+fn the_brew_user_must_be_an_admin_to_write_applications() {
+    let spec = |admin: &str| {
+        format!(
+            r#"hosts = [host("mac", platform = "aarch64-darwin", brew_user = "brew", users = [user("brew"{admin})])]"#
+        )
+    };
+    let err = format!("{:#}", eval_str(&spec(""), &[]).unwrap_err());
+    assert!(err.contains("user(brew) is the brew_user") && err.contains("admin = True"), "{err}");
+    eval_str(&spec(", admin = True"), &[]).unwrap();
 }
 
 #[test]

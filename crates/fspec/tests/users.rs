@@ -15,7 +15,7 @@ def base(host):
 hosts = [host(
     "mac",
     platform = "aarch64-darwin",
-    users = [user("ana", modules = [dev, notes]), user("ben", modules = [dev]), user("kyan")],
+    users = [user("ana", admin = True, modules = [dev, notes]), user("ben", admin = True, modules = [dev]), user("kyan")],
     modules = [base],
 )]
 "#;

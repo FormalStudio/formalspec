@@ -271,6 +271,17 @@ fn pkgs<'a>(host: &'a Host, key: &str) -> impl Iterator<Item = &'a Pkg> {
     })
 }
 
+/// Every package declared on `host`, every user's included: Homebrew's prefix is shared, so what
+/// capture finds may be anyone's.
+fn host_pkgs(host: &Host) -> Vec<&Pkg> {
+    host.declared()
+        .filter_map(|r| match r {
+            Resource::Pkg(p) => Some(p),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Whether this account can apply the system scope now: it is root, sudo needs no password,
 /// polkit can ask, or there is a terminal to ask in and the account is an administrator.
 pub fn can_change_system(runner: &dyn Runner, terminal: bool, has_pkexec: bool) -> Result<bool> {
@@ -746,6 +757,7 @@ fn change(
                     let this = local_hostname();
                     match remote_alias(h, &this, paths, false) {
                         Some(alias) => {
+                            same_login(&LiveRunner, &alias, &made.key)?;
                             activity::phase(Phase::Remote, None);
                             activity::step(|s| s.item = Some(format!("{host} over ssh")));
                             pinned.remote(false, true)?.apply(h, &alias, Some(crate::scope_name(made.scope)))?;
@@ -791,6 +803,20 @@ fn change(
         })
         .map(drop)
     })
+}
+
+/// Refuses a user's list over an ssh login of another account: the apply there would converge,
+/// and `apps.json` record, that login's user scope instead of the list owner's.
+fn same_login(runner: &dyn Runner, alias: &str, key: &str) -> Result<()> {
+    let Some((host, owner)) = key.split_once('/') else { return Ok(()) };
+    let login = runner.check(&fspec_remote::cmd::batch(alias).arg("id -un"))?.stdout.trim().to_string();
+    if login != owner {
+        bail!(
+            "{key} is {owner}'s list, but ssh {alias} logs in as {login}, whose user scope an apply there would \
+             change; run it on {host} as {owner}, or point the ssh alias at {owner}"
+        );
+    }
+    Ok(())
 }
 
 fn has_pkexec() -> bool {
@@ -953,20 +979,36 @@ fn resolve(paths: &Paths, dir: &Path, spec_file: &Path, names: &[String]) -> Res
     Ok(())
 }
 
-/// What Homebrew holds because someone asked for it: `brew leaves --installed-on-request`
-/// formulae, which leaves out what was pulled in as a dependency, and every cask.
+/// What Homebrew holds because someone asked for it: every formula installed on request, which
+/// leaves out what was pulled in only as a dependency (but not one also asked for by name), and
+/// every cask, tap-qualified where they come from a tap.
 pub fn brew_installed(runner: &dyn Runner, today: &str) -> Result<Vec<Entry>> {
-    let mut found = Vec::new();
-    let lists: [(&str, &[&str]); 2] =
-        [("brew", &["leaves", "--installed-on-request"]), ("cask", &["list", "--cask", "-1"])];
-    for (source, args) in lists {
-        for name in runner.check(&Cmd::new("brew").args(args.iter().copied()))?.stdout.lines().map(str::trim) {
-            if !name.is_empty() {
-                found.push(entry(&format!("{source}:{name}"), today)?);
-            }
-        }
+    #[derive(Deserialize)]
+    struct Inventory {
+        formulae: Vec<Formula>,
+        casks: Vec<Cask>,
     }
-    Ok(found)
+    #[derive(Deserialize)]
+    struct Formula {
+        full_name: String,
+        installed: Vec<Keg>,
+    }
+    #[derive(Deserialize)]
+    struct Keg {
+        #[serde(default)]
+        installed_on_request: bool,
+    }
+    #[derive(Deserialize)]
+    struct Cask {
+        full_token: String,
+    }
+    let out = runner.check(&Cmd::new("brew").args(["info", "--json=v2", "--installed"]))?;
+    let inv: Inventory = serde_json::from_str(&out.stdout).context("reading `brew info --json=v2 --installed`")?;
+    let formulae = inv.formulae.into_iter().filter(|f| f.installed.iter().any(|k| k.installed_on_request));
+    formulae
+        .map(|f| entry(&format!("brew:{}", f.full_name), today))
+        .chain(inv.casks.into_iter().map(|c| entry(&format!("cask:{}", c.full_token), today)))
+        .collect()
 }
 
 /// The `installed` entries that neither the spec's `declared` packages nor `listed` have yet.
@@ -999,7 +1041,7 @@ pub fn capture(paths: &Paths, spec_path: &Path, dry_run: bool) -> Result<()> {
             Ok(text) => parse(&text)?,
             Err(_) => Apps::new(),
         };
-        let declared: Vec<&Pkg> = pkgs(h, &key).collect();
+        let declared = host_pkgs(h);
         let new = missing(installed, &declared, apps.get(&key).map(Vec::as_slice).unwrap_or_default());
         for e in &new {
             println!("{}  {}", e.id(), e.name);
@@ -1023,7 +1065,7 @@ pub fn capture(paths: &Paths, spec_path: &Path, dry_run: bool) -> Result<()> {
         let dir = scratch.path().join("tree").join(&repo.rel);
         let spec_file = dir.join(spec_name);
         let before = fspec_eval::evaluate(&spec_file)?;
-        let declared: Vec<&Pkg> = pkgs(before.host(&host)?, &key).collect();
+        let declared = host_pkgs(before.host(&host)?);
         let list = apps.entry(key.clone()).or_default();
         let new = missing(installed.clone(), &declared, list);
         if new.is_empty() {
@@ -1397,18 +1439,29 @@ mod tests {
         assert!(same(sunshine, "brew", "lizardbyte/homebrew/sunshine") && !same(sunshine, "brew", "sunshine"));
         assert_eq!(names("mac/ben"), ["git"]);
         assert_eq!(subject("feat(apps): install figma on mac/ana"), Some((Edit::Install, "figma", "mac/ana")));
+        // Capture from ben's account leaves out ana's figma, which the shared prefix also holds.
+        let captured = missing(vec![e("cask:figma"), e("cask:slack")], &host_pkgs(mac), &[]);
+        assert_eq!(captured.iter().map(Entry::id).collect::<Vec<_>>(), ["cask:slack"]);
     }
 
     #[test]
     fn capture_takes_what_homebrew_was_asked_for_and_the_spec_lacks() {
         let runner = RecordingRunner::default();
-        runner.respond(
-            "brew leaves --installed-on-request",
-            Output { stdout: "git\nripgrep\nfspec\nlizardbyte/homebrew/sunshine\n".into(), ..Output::default() },
-        );
-        runner.respond("brew list --cask -1", Output { stdout: "figma\nslack\n".into(), ..Output::default() });
+        let kegs = |asked: bool| serde_json::json!([{"installed_on_request": asked}]);
+        let inventory = serde_json::json!({
+            "formulae": [
+                {"full_name": "git", "installed": kegs(true)},
+                // Asked for by name though something else depends on it too.
+                {"full_name": "ripgrep", "installed": kegs(true)},
+                {"full_name": "pcre2", "installed": kegs(false)},
+                {"full_name": "fspec", "installed": kegs(true)},
+                {"full_name": "lizardbyte/homebrew/sunshine", "installed": kegs(true)},
+            ],
+            "casks": [{"full_token": "figma"}, {"full_token": "slack"}],
+        });
+        runner.respond("brew info", Output { stdout: inventory.to_string(), ..Output::default() });
         let installed = brew_installed(&runner, "2026-12-01").unwrap();
-        assert_eq!(runner.lines(), ["brew leaves --installed-on-request", "brew list --cask -1"]);
+        assert_eq!(runner.lines(), ["brew info --json=v2 --installed"]);
         let ids: Vec<String> = installed.iter().map(Entry::id).collect();
         assert_eq!(
             ids,
@@ -1425,6 +1478,17 @@ mod tests {
             new.iter().map(Entry::id).collect::<Vec<_>>(),
             ["brew:ripgrep", "brew:lizardbyte/homebrew/sunshine", "cask:figma"]
         );
+    }
+
+    #[test]
+    fn a_users_list_is_applied_over_ssh_only_as_that_user() {
+        let runner = RecordingRunner::default();
+        runner.respond("ssh", Output { stdout: "kyan\n".into(), ..Output::default() });
+        let err = format!("{:#}", same_login(&runner, "studio", "studio/ana").unwrap_err());
+        assert!(err.contains("ssh studio logs in as kyan"), "{err}");
+        assert!(runner.lines()[0].ends_with("studio 'id -un'"), "{:?}", runner.lines());
+        same_login(&runner, "studio", "studio/kyan").unwrap();
+        same_login(&RecordingRunner::default(), "studio", "studio").unwrap();
     }
 
     #[test]

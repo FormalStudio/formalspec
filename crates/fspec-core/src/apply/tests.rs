@@ -263,6 +263,24 @@ fn removing_a_package_trashes_its_data_unless_keep_data() {
 }
 
 #[test]
+fn removing_a_package_shared_through_brew_user_leaves_the_appliers_data_alone() {
+    let w = World::new();
+    let config = data(&w, ".config/gh");
+    let shared = |name: &str| {
+        let mut d = pkg(name, serde_json::json!({"data": ["~/.config/gh"]}));
+        let Resource::Pkg(p) = &mut d.resource else { unreachable!() };
+        p.source = serde_json::from_value(serde_json::json!({"kind": "brew", "user": "brew"})).unwrap();
+        d
+    };
+    apply_scope(&w.cx(Scope::System), BOTH, &[shared("gh")]).unwrap();
+    let state = w.state(Scope::System);
+    let plan = plan_scope(&w.cx(Scope::System), BOTH, &[], &state).unwrap();
+    assert!(!plan.changes[0].detail.contains("trash"), "{}", plan.changes[0].detail);
+    apply_scope(&w.cx(Scope::System), BOTH, &[]).unwrap();
+    assert!(config.join("save").exists());
+}
+
+#[test]
 fn a_failing_apply_puts_trashed_data_back() {
     let w = World::new();
     let steam = data(&w, ".local/share/Steam");
