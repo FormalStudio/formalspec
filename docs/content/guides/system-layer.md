@@ -281,8 +281,12 @@ host(
 Moving the pin with the next `fspec update` rewrites the variable and runs the upgrade again.
 Moving it back to an older date downgrades. A failed apply restores the old variable and
 repository files and upgrades against them, so the machine returns to the snapshot it started
-from. A repo initialization failure disables only the repository named in the error and retries,
-so an unrelated vendor outage does not roll back file and service changes. If the solver offers
+from. Apply refreshes the repositories once and runs every other zypper command with
+`--no-refresh`, so a vendor repository that is down keeps the metadata it had and does not fail
+an install from another one. The upgrade itself refuses to start while a repository has no
+metadata at all: fspec disables only the repository named in that error and retries, so an
+unrelated vendor outage does not roll back file and service changes. An upgrade that finishes
+with one failed rpm scriptlet is kept and reported. If the solver offers
 to keep an obsolete installed package another package needs, fspec locks that package only for
 the transaction and removes the lock afterward. If needed, zypper then resolves the complete
 retained version set with `--force-resolution`, after a dry run rejects dependency breaks and

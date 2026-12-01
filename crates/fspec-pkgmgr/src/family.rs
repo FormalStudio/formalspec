@@ -187,11 +187,24 @@ impl Family {
     }
 }
 
-/// zypper with `--non-interactive`, a global option that has to come before the command.
-/// snapper's zypp plugin would add a pre and post snapshot of `/` to every run, beside the one
-/// the apply already took.
+/// zypper with its global options, which have to come before the command. `--no-refresh` reads
+/// the metadata [`zypper_refresh`] left: without it every command downloads every repo's
+/// metadata again, and one vendor repo that is down fails an install from another. snapper's
+/// zypp plugin would add a pre and post snapshot of `/` to every run, beside the one the apply
+/// already took.
 pub(crate) fn zypper<'a>(args: impl IntoIterator<Item = &'a str>) -> Cmd {
-    Cmd::new("zypper").arg("--non-interactive").args(args).env("DISABLE_SNAPPER_ZYPP_PLUGIN", "1")
+    locked(Cmd::new("zypper").args(["--non-interactive", "--no-refresh"]).args(args))
+}
+
+/// `zypper refresh`, the one command that downloads repo metadata.
+pub(crate) fn zypper_refresh<'a>(args: impl IntoIterator<Item = &'a str>) -> Cmd {
+    locked(Cmd::new("zypper").args(["--non-interactive", "refresh"]).args(args))
+}
+
+/// zypper exits 7 at once when PackageKit or another zypper holds the zypp lock, unless it is
+/// told how long to wait for it.
+fn locked(cmd: Cmd) -> Cmd {
+    cmd.env("DISABLE_SNAPPER_ZYPP_PLUGIN", "1").env("ZYPP_LOCK_TIMEOUT", "600")
 }
 
 fn zypper_install() -> Cmd {

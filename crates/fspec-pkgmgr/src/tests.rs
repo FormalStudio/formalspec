@@ -750,7 +750,8 @@ fn flatpak_removal_trashes_the_app_data_under_var_app() {
 const TW: &str = "opensuse-tumbleweed";
 
 fn is_snapshot_move(line: &str) -> bool {
-    ["refresh", "dist-upgrade", "modifyrepo"].iter().any(|c| line.starts_with(&format!("zypper --non-interactive {c}")))
+    let rest = line.strip_prefix("zypper --non-interactive ").unwrap_or_default();
+    ["refresh", "--no-refresh dist-upgrade", "--no-refresh modifyrepo"].iter().any(|c| rest.starts_with(c))
 }
 
 /// How each distro family spells its commands.
@@ -811,8 +812,8 @@ const FAMS: [Fam; 5] = [
     Fam {
         distro: TW,
         kind: "zypper",
-        install: "zypper --non-interactive install --auto-agree-with-licenses",
-        remove: "zypper --non-interactive remove --clean-deps",
+        install: "zypper --non-interactive --no-refresh install --auto-agree-with-licenses",
+        remove: "zypper --non-interactive --no-refresh remove --clean-deps",
         version: "rpm -q --whatprovides --qf %{VERSION}-%{RELEASE}\\n",
         batch: "rpm -q --qf %{NAME}\\t",
         printed: "3.3-1",
@@ -1165,11 +1166,12 @@ fn tumbleweed_points_the_repos_at_the_locked_snapshot_then_upgrades() {
         lines,
         [
             "zypper --non-interactive --no-refresh install --dry-run --auto-agree-with-licenses htop",
-            "zypper --non-interactive modifyrepo --disable repo-oss",
+            "zypper --non-interactive refresh",
+            "zypper --non-interactive --no-refresh modifyrepo --disable repo-oss",
             "zypper --non-interactive refresh --force fspec-oss fspec-non-oss",
-            "zypper --non-interactive dist-upgrade --auto-agree-with-licenses",
+            "zypper --non-interactive --no-refresh dist-upgrade --auto-agree-with-licenses",
             "getent hosts download.opensuse.org",
-            "zypper --non-interactive install --auto-agree-with-licenses htop",
+            "zypper --non-interactive --no-refresh install --auto-agree-with-licenses htop",
         ]
     );
     assert_eq!(snapshot_var(&w), "20261018\n");
@@ -1194,8 +1196,9 @@ fn tumbleweed_points_the_repos_at_the_locked_snapshot_then_upgrades() {
     assert_eq!(
         lines,
         [
+            "zypper --non-interactive refresh",
             "zypper --non-interactive refresh --force fspec-oss fspec-non-oss",
-            "zypper --non-interactive dist-upgrade --auto-agree-with-licenses",
+            "zypper --non-interactive --no-refresh dist-upgrade --auto-agree-with-licenses",
         ]
     );
     assert_eq!(snapshot_var(&w), "20261020\n");
@@ -1223,11 +1226,12 @@ fn an_unmanaged_repo_failure_is_isolated_and_the_rest_of_the_apply_succeeds() {
     .unwrap();
     w.answer("zypper --non-interactive refresh --force", 0, "");
     w.runner.respond_once(
-        "zypper --non-interactive dist-upgrade",
+        "zypper --non-interactive --no-refresh dist-upgrade",
         Output {
-            status: 106,
-            stdout: "Warning: Skipping repository 'google-chrome' because of the above error.\n\
-                     [google-chrome|https://dl.google.com/linux/chrome/rpm/stable/x86_64] Failed to retrieve new repository metadata.\n"
+            status: 4,
+            stdout: "[google-chrome|https://dl.google.com/linux/chrome/rpm/stable/x86_64] Failed to retrieve new repository metadata.\n\
+                     Warning: Skipping repository 'google-chrome' because of the above error.\n\
+                     Some of the repositories have not been refreshed because of an error.\n"
                 .into(),
             stderr: String::new(),
         },
@@ -1251,73 +1255,93 @@ fn an_unmanaged_repo_failure_is_isolated_and_the_rest_of_the_apply_succeeds() {
     assert!(lines.iter().any(|l| l.contains("dist-upgrade --auto-agree-with-licenses")), "{lines:#?}");
     assert!(!lines.iter().any(|l| l.contains("modifyrepo --disable repo-openh264")), "{lines:#?}");
     assert!(w.state(Scope::System).entries.contains_key(&want[0].resource.key()));
-    assert_eq!(lines.iter().filter(|l| l.starts_with("zypper --non-interactive dist-upgrade")).count(), 2);
+    assert_eq!(lines.iter().filter(|l| l.starts_with("zypper --non-interactive --no-refresh dist-upgrade")).count(), 2);
 }
 
+const NOTEBOOK_PROBLEM: &str = "Problem: 1: the installed python313-notebook-7.5.6-1.3.noarch requires \
+     '(python313-jupyterlab >= 4.5.1 with python313-jupyterlab < 4.6)', but this requirement cannot be provided\n \
+     Solution 1: Following actions will be done:\n  deinstallation of python313-notebook-7.5.6-1.3.noarch\n \
+     Solution 2: keep obsolete python313-jupyterlab-4.5.11-1.1.noarch\n \
+     Solution 3: break python313-notebook-7.5.6-1.3.noarch by ignoring some of its dependencies\n";
+const DUP: &str = "zypper --non-interactive --no-refresh dist-upgrade";
+
+fn lock_of(name: &str) -> String {
+    format!("zypper --non-interactive --no-refresh addlock --comment 'fspec snapshot transition' {name}")
+}
+
+/// zypper prints one problem's solutions per run, so the second kept package only shows once the
+/// first is locked. The fixtures are what the 20261121 to 20261127 move printed.
 #[test]
 fn a_snapshot_keeps_an_installed_dependency_the_new_snapshot_dropped() {
     let w = tumbleweed();
-    w.runner.respond_once(
-        "zypper --non-interactive dist-upgrade",
-        Output {
-            status: 4,
-            stdout: "Problem: 1: the installed python313-notebook requires python313-jupyterlab\n\
-                     Solution 1: deinstallation of python313-notebook\n\
-                     Solution 2: keep obsolete python313-jupyterlab-4.5.11-1.1.noarch\n\
-                     Solution 3: break python313-notebook by ignoring some dependencies\n"
-                .into(),
-            stderr: String::new(),
-        },
-    );
-    w.runner.respond_once(
-        "zypper --non-interactive dist-upgrade",
-        Output {
-            status: 4,
-            stdout: "Problem: 2: the installed python313-jupyterlab requires jupyter-jupyterlab = 4.5.11\n\
-                     Solution 1: remove lock to allow removal of python313-jupyterlab\n\
-                     Solution 2: keep obsolete jupyter-jupyterlab-4.5.11-1.1.noarch\n\
-                     Solution 3: break python313-jupyterlab by ignoring some dependencies\n"
-                .into(),
-            stderr: String::new(),
-        },
-    );
-    w.answer(
-        "zypper --non-interactive dist-upgrade",
-        4,
-        "Problem: 2: the installed python313-jupyterlab requires jupyter-jupyterlab = 4.5.11\n\
-         Solution 1: remove lock to allow removal of python313-jupyterlab\n\
-         Solution 2: keep obsolete jupyter-jupyterlab-4.5.11-1.1.noarch\n",
-    );
-    w.answer("zypper --non-interactive dist-upgrade --auto-agree-with-licenses --force-resolution", 0, "");
+    let second = "Problem: 1: the installed python313-jupyterlab-4.5.11-1.1.noarch requires \
+                  'jupyter-jupyterlab = 4.5.11', but this requirement cannot be provided\n \
+                  Solution 1: deinstallation of python313-jupyterlab-4.5.11-1.1.noarch\n \
+                  Solution 2: keep obsolete jupyter-jupyterlab-4.5.11-1.1.noarch\n";
+    // The one registered last answers first.
+    w.runner.respond_once(DUP, Output { status: 4, stdout: second.into(), stderr: String::new() });
+    w.runner.respond_once(DUP, Output { status: 4, stdout: NOTEBOOK_PROBLEM.into(), stderr: String::new() });
     w.apply(Scope::System, &[distro_res(TW, &["htop"])]).unwrap();
     let lines = w.take();
-    let lock =
-        "zypper --non-interactive addlock --comment 'fspec snapshot transition' python313-jupyterlab-4.5.11-1.1.noarch";
-    let unlock = "zypper --non-interactive removelock python313-jupyterlab-4.5.11-1.1.noarch";
-    assert!(lines.iter().any(|l| l == lock), "{lines:#?}");
-    assert!(lines.iter().any(|l| l == unlock), "{lines:#?}");
-    let other_lock =
-        "zypper --non-interactive addlock --comment 'fspec snapshot transition' jupyter-jupyterlab-4.5.11-1.1.noarch";
-    let other_unlock = "zypper --non-interactive removelock jupyter-jupyterlab-4.5.11-1.1.noarch";
-    assert!(lines.iter().any(|l| l == other_lock), "{lines:#?}");
-    assert!(lines.iter().any(|l| l == other_unlock), "{lines:#?}");
-    assert!(
-        lines.iter().any(|l| l.contains("dist-upgrade --auto-agree-with-licenses --force-resolution")),
+    let at = |needle: &str| lines.iter().position(|l| l == needle).unwrap_or_else(|| panic!("no {needle}: {lines:#?}"));
+    assert!(at(&lock_of("python313-jupyterlab")) < at(&lock_of("jupyter-jupyterlab")), "{lines:#?}");
+    for name in ["python313-jupyterlab", "jupyter-jupyterlab"] {
+        at(&format!("zypper --non-interactive --no-refresh removelock {name}"));
+    }
+    assert_eq!(lines.iter().filter(|l| l.starts_with(DUP)).count(), 3, "{lines:#?}");
+    assert!(!lines.iter().any(|l| l.contains("--force-resolution")), "{lines:#?}");
+    assert!(w.state(Scope::System).entries.contains_key(&distro_res(TW, &[]).resource.key()));
+}
+
+#[test]
+fn a_kept_dependency_that_still_does_not_resolve_is_forced_after_a_dry_run() {
+    let w = tumbleweed();
+    w.answer(DUP, 4, NOTEBOOK_PROBLEM);
+    w.answer(&format!("{DUP} --auto-agree-with-licenses --force-resolution"), 0, "");
+    w.apply(Scope::System, &[distro_res(TW, &["htop"])]).unwrap();
+    let lines = w.take();
+    let at = |needle: &str| {
+        lines.iter().position(|l| l.ends_with(needle)).unwrap_or_else(|| panic!("no {needle}: {lines:#?}"))
+    };
+    assert_eq!(
+        lines.iter().filter(|l| l.ends_with("dist-upgrade --auto-agree-with-licenses")).count(),
+        2,
         "{lines:#?}"
     );
-    assert!(!lines.iter().any(|l| l.contains("break python")), "{lines:#?}");
-    assert!(w.state(Scope::System).entries.contains_key(&distro_res(TW, &[]).resource.key()));
+    assert!(at("--force-resolution --dry-run") < at("--force-resolution"), "{lines:#?}");
+    assert!(lines.last().is_some_and(|l| !l.contains("addlock")), "{lines:#?}");
+}
+
+#[test]
+fn a_snapshot_move_whose_scriptlet_failed_is_kept() {
+    let w = tumbleweed();
+    w.runner.respond_once(DUP, Output { status: 107, ..Default::default() });
+    w.apply(Scope::System, &[distro_res(TW, &["htop"])]).unwrap();
+    assert_eq!(snapshot_var(&w), "20261018\n");
+}
+
+#[test]
+fn a_repo_that_cannot_load_does_not_fail_an_install_or_a_refresh() {
+    let w = tumbleweed();
+    w.answer(
+        "zypper --non-interactive refresh",
+        4,
+        "Skipping repository 'google-chrome' because of the above error.\n",
+    );
+    w.answer("zypper --non-interactive refresh --force", 0, "");
+    w.answer("zypper --non-interactive --no-refresh install --auto-agree-with-licenses", 106, "");
+    w.apply(Scope::System, &[distro_res(TW, &["htop"])]).unwrap();
 }
 
 #[test]
 fn a_zypper_solver_conflict_still_rolls_the_apply_back() {
     let w = tumbleweed();
-    w.answer("zypper --non-interactive dist-upgrade", 4, "Problem: 1: ffmpeg conflicts with libavcodec\n");
+    w.answer("zypper --non-interactive --no-refresh dist-upgrade", 4, "Problem: 1: ffmpeg conflicts with libavcodec\n");
     let err = w.apply(Scope::System, &[distro_res(TW, &["htop"])]).unwrap_err();
     assert!(format!("{err:#}").contains("rolled back"), "{err:#}");
     assert!(w.state(Scope::System).entries.is_empty());
     let calls = w.runner.lines();
-    assert_eq!(calls.iter().filter(|l| l.starts_with("zypper --non-interactive dist-upgrade")).count(), 1);
+    assert_eq!(calls.iter().filter(|l| l.starts_with("zypper --non-interactive --no-refresh dist-upgrade")).count(), 1);
 }
 
 #[test]
@@ -1329,21 +1353,21 @@ fn a_failed_upgrade_puts_the_old_snapshot_back_and_upgrades_against_it() {
     w.take();
 
     w.lock.zypper.insert("h".into(), LockedZypper { snapshot: "20261020".into() });
-    w.answer("zypper --non-interactive dist-upgrade", 8, "");
+    w.answer("zypper --non-interactive --no-refresh dist-upgrade", 8, "");
     assert!(w.apply(Scope::System, &want).is_err());
     assert_eq!(snapshot_var(&w), "20261018\n");
     let lines = w.take();
-    assert_eq!(lines.last().unwrap(), "zypper --non-interactive dist-upgrade --auto-agree-with-licenses");
+    assert_eq!(lines.last().unwrap(), "zypper --non-interactive --no-refresh dist-upgrade --auto-agree-with-licenses");
 }
 
 #[test]
 fn a_first_pin_that_fails_reenables_the_rolling_repos() {
     let w = tumbleweed();
-    w.answer("zypper --non-interactive dist-upgrade", 8, "");
+    w.answer("zypper --non-interactive --no-refresh dist-upgrade", 8, "");
     assert!(w.apply(Scope::System, &[distro_res(TW, &[])]).is_err());
     let lines = w.take();
     let n = lines.len();
-    assert_eq!(lines[n - 1..], ["zypper --non-interactive modifyrepo --enable repo-oss".to_string()]);
+    assert_eq!(lines[n - 1..], ["zypper --non-interactive --no-refresh modifyrepo --enable repo-oss".to_string()]);
     assert!(!w.paths.root.join("etc/zypp/vars.d/fspec_snapshot").exists());
     assert!(!w.paths.root.join("etc/zypp/repos.d/fspec-oss.repo").exists());
 }
@@ -1401,11 +1425,16 @@ fn a_repo_imports_its_pinned_key_before_zypper_adds_it_and_its_packages_install_
     let key = w.paths.root.join("var/cache/fspec/keys/1password.asc");
     assert_eq!(fs::read(&key).unwrap(), b"armored key");
     assert!(at("gpg") < at("rpm --import"));
-    assert!(at("rpm --import") < at(&format!("zypper --non-interactive addrepo --no-refresh {REPO_URL} 1password")));
-    assert!(at("zypper --non-interactive addrepo") < at("zypper --non-interactive dist-upgrade"));
     assert!(
-        at("zypper --non-interactive dist-upgrade")
-            < at("zypper --non-interactive install --auto-agree-with-licenses 1password-cli")
+        at("rpm --import")
+            < at(&format!("zypper --non-interactive --no-refresh addrepo --no-refresh {REPO_URL} 1password"))
+    );
+    assert!(
+        at("zypper --non-interactive --no-refresh addrepo") < at("zypper --non-interactive --no-refresh dist-upgrade")
+    );
+    assert!(
+        at("zypper --non-interactive --no-refresh dist-upgrade")
+            < at("zypper --non-interactive --no-refresh install --auto-agree-with-licenses 1password-cli")
     );
 
     w.take();
@@ -1437,15 +1466,15 @@ fn a_known_repo_at_another_url_is_replaced_and_a_dropped_one_removed() {
     assert_eq!(
         lines,
         [
-            "zypper --non-interactive removerepo 1password".to_string(),
-            format!("zypper --non-interactive addrepo --no-refresh {REPO_URL} 1password"),
+            "zypper --non-interactive --no-refresh removerepo 1password".to_string(),
+            format!("zypper --non-interactive --no-refresh addrepo --no-refresh {REPO_URL} 1password"),
         ]
     );
 
     fs::write(&file, format!("[1password]\nenabled=1\nbaseurl={REPO_URL}\n")).unwrap();
     assert!(w.plan(Scope::System, &want).unwrap().changes.is_empty());
     w.apply(Scope::System, &[]).unwrap();
-    assert_eq!(w.take(), ["zypper --non-interactive removerepo 1password"]);
+    assert_eq!(w.take(), ["zypper --non-interactive --no-refresh removerepo 1password"]);
 }
 
 #[test]
@@ -1476,7 +1505,8 @@ fn a_package_tied_to_a_repo_installs_from_it_apart_from_the_batch() {
     let installs: Vec<String> = w.take().into_iter().filter(|l| l.contains(" install ")).collect();
     assert!(
         installs.contains(
-            &"zypper --non-interactive install --auto-agree-with-licenses --from 1password 1password-cli".into()
+            &"zypper --non-interactive --no-refresh install --auto-agree-with-licenses --from 1password 1password-cli"
+                .into()
         ),
         "{installs:#?}"
     );
@@ -1502,9 +1532,12 @@ fn a_repo_package_the_distro_built_drifts_until_it_comes_from_the_repo() {
     let changes = w.plan(Scope::System, &want).unwrap().changes;
     assert_eq!(changes.len(), 1, "{changes:?}");
     w.apply(Scope::System, &want).unwrap();
-    assert!(w.take().contains(
-        &"zypper --non-interactive install --auto-agree-with-licenses --from 1password 1password-cli".into()
-    ));
+    assert!(
+        w.take().contains(
+            &"zypper --non-interactive --no-refresh install --auto-agree-with-licenses --from 1password 1password-cli"
+                .into()
+        )
+    );
 
     w.answer(search, 0, &solvable("1password"));
     assert!(w.plan(Scope::System, &want).unwrap().changes.is_empty());
@@ -1541,7 +1574,7 @@ fn a_repo_add_refresh_failure_is_deferred_not_fatal() {
     disable_rolling(&w);
     w.fetch.bodies.insert(KEY_URL.into(), b"armored key".to_vec());
     gpg_says(&w, ONEPASSWORD_FPR);
-    w.answer("zypper --non-interactive addrepo", 4, "");
+    w.answer("zypper --non-interactive --no-refresh addrepo", 4, "");
     let want = [from_1password("1password-cli"), repo_res(ONEPASSWORD_FPR), distro_res(TW, &[])];
     w.apply(Scope::System, &want).unwrap();
     assert!(w.state(Scope::System).entries.keys().all(|k| k.kind == "distro"));
@@ -1562,10 +1595,11 @@ fn a_repo_that_cannot_refresh_is_disabled_and_deferred() {
     };
     assert!(
         at("zypper --non-interactive refresh 1password")
-            < at("zypper --non-interactive modifyrepo --disable 1password")
+            < at("zypper --non-interactive --no-refresh modifyrepo --disable 1password")
     );
     assert!(
-        at("zypper --non-interactive modifyrepo --disable 1password") < at("zypper --non-interactive dist-upgrade")
+        at("zypper --non-interactive --no-refresh modifyrepo --disable 1password")
+            < at("zypper --non-interactive --no-refresh dist-upgrade")
     );
     assert!(!lines.iter().any(|l| l.contains("install --auto-agree-with-licenses 1password-cli")), "{lines:#?}");
 }
@@ -1600,10 +1634,11 @@ fn a_bang_name_swaps_out_a_conflicting_package_and_a_failed_apply_keeps_the_swap
         distro_res(TW, &["tuned-ppd", "!power-profiles-daemon"]),
         pkg("zzz", json!({"kind": "zypper", "names": []}), "pinned"),
     ];
-    w.answer("zypper --non-interactive install --auto-agree-with-licenses zzz", 1, "");
+    w.answer("zypper --non-interactive --no-refresh install --auto-agree-with-licenses zzz", 1, "");
     assert!(w.apply(Scope::System, &want).is_err());
     let lines = w.take();
-    let install = "zypper --non-interactive install --auto-agree-with-licenses tuned-ppd !power-profiles-daemon";
+    let install =
+        "zypper --non-interactive --no-refresh install --auto-agree-with-licenses tuned-ppd !power-profiles-daemon";
     assert!(lines.iter().any(|l| l == install), "{lines:#?}");
     assert!(
         !lines.iter().any(|l| l.contains("remove tuned-ppd") || l.ends_with("licenses power-profiles-daemon")),
@@ -1619,12 +1654,14 @@ fn a_zypper_install_whose_scriptlet_failed_counts_and_reinstalls_that_package() 
     let w = tumbleweed();
     disable_rolling(&w);
     let warning = "warning: %post(op-2.41.1-1.x86_64) scriptlet failed, exit status 127\n";
-    w.answer("zypper --non-interactive install --auto-agree-with-licenses htop op", 107, warning);
+    w.answer("zypper --non-interactive --no-refresh install --auto-agree-with-licenses htop op", 107, warning);
     w.apply(Scope::System, &[distro_res(TW, &["htop", "op"])]).unwrap();
     let lines = w.take();
     assert!(
-        lines
-            .contains(&"zypper --non-interactive install --force --auto-agree-with-licenses op-2.41.1-1.x86_64".into()),
+        lines.contains(
+            &"zypper --non-interactive --no-refresh install --force --auto-agree-with-licenses op-2.41.1-1.x86_64"
+                .into()
+        ),
         "{lines:#?}"
     );
     assert!(!lines.iter().any(|l| l.contains("remove")), "{lines:#?}");
@@ -1641,12 +1678,12 @@ fn a_scriptlet_retry_keeps_the_packages_repo_and_reports_a_second_failure() {
     .unwrap();
     let warning = "warning: %post(op-2.41.1-1.x86_64) scriptlet failed, exit status 127\n";
     w.answer(
-        "zypper --non-interactive install --auto-agree-with-licenses --from 1password 1password-cli",
+        "zypper --non-interactive --no-refresh install --auto-agree-with-licenses --from 1password 1password-cli",
         107,
         warning,
     );
     w.answer(
-        "zypper --non-interactive install --force --auto-agree-with-licenses --from 1password op-2.41.1-1.x86_64",
+        "zypper --non-interactive --no-refresh install --force --auto-agree-with-licenses --from 1password op-2.41.1-1.x86_64",
         107,
         warning,
     );
@@ -1863,7 +1900,7 @@ fn a_dropped_name_skips_the_dry_run_and_takes_its_deps_before_the_adds() {
     w.apply(Scope::System, &[distro_res(TW, &["rustup"])]).unwrap();
     let lines = w.take();
     assert!(!lines.iter().any(|l| l.starts_with(DRY_RUN)), "{lines:#?}");
-    let rm = lines.iter().position(|l| l == "zypper --non-interactive remove --clean-deps rust-src");
+    let rm = lines.iter().position(|l| l == "zypper --non-interactive --no-refresh remove --clean-deps rust-src");
     let add = lines.iter().position(|l| l.starts_with(FAMS[4].install) && l.ends_with(" rustup"));
     assert!(rm.is_some() && rm < add, "{lines:#?}");
 }

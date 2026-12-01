@@ -118,6 +118,12 @@ pub trait Runner: Sync {
 }
 
 fn checked(cmd: &Cmd, out: Output, ok: &[i32]) -> Result<Output> {
+    // zypper exits 106 when the command did its work but left out a repo it could not load. A
+    // package only that repo carries fails as not found instead.
+    if cmd.program == "zypper" && out.status == crate::zypp::REPOS_SKIPPED {
+        eprintln!("fspec: `{cmd}` left out a repo it could not load");
+        return Ok(out);
+    }
     if !ok.contains(&out.status) {
         let why = match out.stderr.trim() {
             "" => {

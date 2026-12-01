@@ -332,6 +332,9 @@ impl Backend for DistroBackend {
                 records.insert(op.key.clone(), fspec_core::apply::deferred(why));
             }
         }
+        if fam == Family::Zypper && ops.iter().any(|o| o.desired.is_some() && repo(o).is_none()) {
+            zypper::refresh(cx)?;
+        }
         for op in ops.iter().filter(|o| repo(o).is_none()) {
             let Some(d) = &op.desired else { continue };
             let want = &distro(&d.resource)?.packages;

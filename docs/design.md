@@ -1345,15 +1345,30 @@ to resolve: an upgrade of NetworkManager, tailscale or systemd-resolved restarts
 them from its scripts, and the next zypper call would otherwise fail every repo.
 Moving the pin rewrites only the variable and runs
 the upgrade again, which also downgrades when the pin moved back. Other repos
-such as openh264 are left alone. A repo initialization failure (exit 106) names
-the repo; fspec disables only the repos named in that failure and retries the
-upgrade, so an unrelated vendor outage does not roll back file and service changes.
+such as openh264 are left alone.
+
+Every zypper command in an apply runs with `--no-refresh`. Without it each
+command downloads every enabled repo's metadata again, so one vendor repo that
+is down, or a DNS gap after a network service restarts, fails an install from
+another repo. Instead apply runs `zypper refresh` once before the distro
+packages and once before the `pkg` packages, and a repo that cannot refresh
+keeps the metadata it had: its newest packages wait for the next apply. zypper
+is also told to wait for the zypp lock (`ZYPP_LOCK_TIMEOUT`) instead of exiting
+7 while PackageKit or another zypper holds it. Exit 106, a command that did its
+work while skipping a repo it could not load, counts as success. dist-upgrade
+is stricter and refuses to start while an enabled repo has no usable metadata
+at all; fspec disables the repos that failure names for the move and retries,
+so an unrelated vendor outage does not roll back file and service changes.
+A dist-upgrade that exits 107 is in, with one rpm scriptlet failed: fspec
+reports it and keeps the move, since undoing it would downgrade the system.
 The undo puts the old variable and repo files back, re-enables the rolling repos
 and runs the same upgrade against them, but only after an upgrade succeeded: a
 failed initialization or solver never commits packages, so rollback does not run
 the same failing upgrade again. When the solver offers to keep an obsolete installed
-package, fspec temporarily locks exactly those packages and retries, then removes
-the locks whether the retry succeeds or fails. If those retries still cannot resolve,
+package, fspec temporarily locks exactly those packages by name and retries, then removes
+the locks whether the retry succeeds or fails. zypper prints one problem's solutions per
+run, so a retry can name another package to keep; the retries stop when one names nothing
+new. If they still cannot resolve,
 fspec lets zypper choose the complete retained version set with `--force-resolution`,
 first dry-running it and refusing declared-package removal or dependency breaks. It
 never accepts an unsafe solver solution. `plan` reports drift

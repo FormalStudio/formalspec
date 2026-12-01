@@ -10,9 +10,9 @@ use fspec_core::journal::{Journal, Undo, remove_any};
 use fspec_core::resource::Repo;
 use fspec_core::runner::Cmd;
 
-use crate::family::zypper;
+use crate::family::{zypper, zypper_refresh};
 
-use fspec_core::zypp::{SNAPSHOT_REPOS, SNAPSHOT_VAR as VAR, pinned, snapshot_repo};
+use fspec_core::zypp::{REPOS_SKIPPED, SCRIPT_FAILED, SNAPSHOT_REPOS, SNAPSHOT_VAR as VAR, pinned, snapshot_repo};
 
 /// Rolling repos a pin disables, as paths on download.opensuse.org or cdn.opensuse.org.
 /// `update` has no snapshots and would pull packages newer than the pin.
@@ -121,34 +121,67 @@ pub(crate) fn move_to(cx: &Cx, journal: &mut Journal, snapshot: &str, declared: 
         journal.record(Undo::Run { cmd: zypper(["modifyrepo", "--enable"]).args(rolling.iter().copied()) })?;
         cx.runner.check(&zypper(["modifyrepo", "--disable"]).args(rolling.iter().copied()))?;
     }
-    cx.runner.check(&zypper(["refresh", "--force"]).args(SNAPSHOT_REPOS.map(|(a, _)| a)))?;
-    let out = cx.runner.run(&dup)?;
-    if out.status == 0 {
+    cx.runner.check(&zypper_refresh(["--force"]).args(SNAPSHOT_REPOS.map(|(a, _)| a)))?;
+    let mut out = cx.runner.run(&dup)?;
+    let mut text = format!("{}\n{}", out.stdout, out.stderr);
+    // dist-upgrade refuses to start while an enabled repo has no usable metadata, since it could
+    // not tell that repo's packages from orphans. Such a repo sits out the move; the next apply's
+    // refresh brings it back.
+    let failed: Vec<&RepoFile> = match text.contains(UNREFRESHED) {
+        true => known.iter().filter(|r| text.contains(&format!("[{}|", r.alias))).collect(),
+        false => Vec::new(),
+    };
+    if !failed.is_empty() {
+        for repo in &failed {
+            eprintln!("fspec: repo {} has no usable metadata; leaving it out of the snapshot move", repo.alias);
+            journal.record(Undo::Run { cmd: zypper(["modifyrepo", "--enable"]).arg(&repo.alias) })?;
+            cx.runner.check(&zypper(["modifyrepo", "--disable"]).arg(&repo.alias))?;
+        }
+        out = cx.runner.run(&dup)?;
+        text = format!("{}\n{}", out.stdout, out.stderr);
+    }
+    if committed(&dup, &out) {
         journal.record(Undo::Run { cmd: dup })?;
         return wait_for_dns(cx);
     }
-    let text = format!("{}\n{}", out.stdout, out.stderr);
-    // 106 is repo initialization failing before zypper can resolve or commit anything.
-    if out.status != 106 {
-        if out.status == 4 {
-            return keep_obsolete(cx, journal, &dup, &text, declared).and_then(|()| wait_for_dns(cx));
-        }
+    if out.status != 4 {
         bail!("`{dup}` exited {}: {}\n{}", out.status, out.stderr.trim(), out.stdout.trim())
     }
-    let failed: Vec<&RepoFile> = known.iter().filter(|r| text.contains(&format!("[{}|", r.alias))).collect();
-    if failed.is_empty() {
-        bail!("`{dup}` exited {}: {}", out.status, text.trim())
+    if obsolete_packages(&text).is_empty() {
+        let found = problems(&text);
+        let shown = if found.is_empty() { text.trim().to_string() } else { found.join("\n") };
+        bail!("zypper needs a manual solver choice:\n{shown}")
     }
-    for repo in &failed {
-        eprintln!("fspec: repo {} cannot refresh; leaving it out of the snapshot move", repo.alias);
-        cx.runner.check(&zypper(["modifyrepo", "--disable"]).arg(&repo.alias))?;
+    keep_obsolete(cx, journal, &dup, &text, declared).and_then(|()| wait_for_dns(cx))
+}
+
+/// What zypper prints when a command needs a repo whose metadata it could not load.
+const UNREFRESHED: &str = "have not been refreshed because of an error";
+
+/// Whether the transaction is in. A failed rpm scriptlet (107) leaves every package installed,
+/// so undoing the move for it would downgrade the whole system over one package's script.
+fn committed(cmd: &Cmd, out: &fspec_core::runner::Output) -> bool {
+    if out.status == SCRIPT_FAILED {
+        eprintln!("fspec: `{cmd}` installed, but an rpm scriptlet failed; see /var/log/zypp/history");
     }
-    cx.runner.check(&dup.clone())?;
-    for repo in &failed {
-        journal.record(Undo::Run { cmd: zypper(["modifyrepo", "--enable"]).arg(&repo.alias) })?;
+    matches!(out.status, 0 | SCRIPT_FAILED)
+}
+
+/// Download the metadata of every enabled repo once, so the commands after it can run with
+/// `--no-refresh`. A repo that cannot refresh keeps the metadata it had: a vendor's outage or a
+/// short DNS gap then costs its newest packages for one apply, not the apply.
+pub(crate) fn refresh(cx: &Cx) -> Result<()> {
+    let out = cx.runner.run(&zypper_refresh([]))?;
+    if out.status != 0 {
+        let text = format!("{}\n{}", out.stdout, out.stderr);
+        let skipped: Vec<&str> =
+            text.lines().map(str::trim).filter(|l| l.starts_with("Skipping repository ")).collect();
+        match skipped.is_empty() {
+            true => eprintln!("fspec: `zypper refresh` exited {}; using the metadata already there", out.status),
+            false => eprintln!("fspec: using the metadata already there: {}", skipped.join("; ")),
+        }
     }
-    journal.record(Undo::Run { cmd: dup })?;
-    wait_for_dns(cx)
+    Ok(())
 }
 
 /// Accept only zypper's own "keep obsolete" solutions: the new snapshot does not carry an
@@ -157,48 +190,41 @@ pub(crate) fn move_to(cx: &Cx, journal: &mut Journal, snapshot: &str, declared: 
 fn keep_obsolete(cx: &Cx, journal: &mut Journal, dup: &Cmd, text: &str, declared: &[String]) -> Result<()> {
     let mut retained = Vec::new();
     let mut out = fspec_core::runner::Output { status: 4, stdout: text.into(), stderr: String::new() };
-    for _ in 0..32 {
-        let names = obsolete_packages(&format!("{}\n{}", out.stdout, out.stderr));
+    // Each retry can reveal a dependency the last one hid; one that names nothing new will not
+    // resolve by retaining more.
+    while out.status == 4 {
+        let names: Vec<String> = obsolete_packages(&format!("{}\n{}", out.stdout, out.stderr))
+            .into_iter()
+            .filter(|n| !retained.contains(n))
+            .collect();
         if names.is_empty() {
-            bail!(
-                "zypper needs a manual solver choice:\n{}",
-                problems(&format!("{}\n{}", out.stdout, out.stderr)).join("\n")
-            )
+            break;
         }
         for name in names {
             let lock = zypper(["addlock", "--comment", "fspec snapshot transition"]).arg(&name);
-            let unlock = zypper(["removelock"]).arg(&name);
-            journal.record(Undo::Run { cmd: unlock.clone() })?;
+            journal.record(Undo::Run { cmd: zypper(["removelock"]).arg(&name) })?;
             cx.runner.check(&lock)?;
             retained.push(name);
         }
         out = cx.runner.run(dup)?;
-        if out.status == 0 {
-            break;
-        }
-        if out.status != 4 {
-            bail!(
-                "`{dup}` exited {} after retaining removed packages: {}\n{}",
-                out.status,
-                out.stderr.trim(),
-                out.stdout.trim()
-            )
-        }
     }
-    let mut failure = None;
+    let done = committed(dup, &out);
+    if !done && out.status != 4 {
+        bail!(
+            "`{dup}` exited {} after retaining removed packages: {}\n{}",
+            out.status,
+            out.stderr.trim(),
+            out.stdout.trim()
+        )
+    }
     for name in &retained {
         let unlock = zypper(["removelock"]).arg(name);
         let cleanup = cx.runner.run(&unlock)?;
-        if cleanup.status != 0 && failure.is_none() {
-            failure = Some(format!(
-                "`{unlock}` exited {}: {}\n{}",
-                cleanup.status,
-                cleanup.stderr.trim(),
-                cleanup.stdout.trim()
-            ));
+        if cleanup.status != 0 {
+            eprintln!("fspec: `{unlock}` exited {}: {}", cleanup.status, cleanup.stderr.trim());
         }
     }
-    if out.status == 0 {
+    if done {
         for name in &retained {
             journal
                 .record(Undo::Run { cmd: zypper(["addlock", "--comment", "fspec snapshot transition"]).arg(name) })?;
@@ -245,7 +271,7 @@ fn resolve_retained(cx: &Cx, journal: &mut Journal, dup: &Cmd, retained: &[Strin
             bail!("`{unlock}` exited {}: {}\n{}", cleanup.status, cleanup.stderr.trim(), cleanup.stdout.trim())
         }
     }
-    if result.status != 0 {
+    if !committed(&forced, &result) {
         bail!("`{forced}` exited {}: {}\n{}", result.status, result.stderr.trim(), result.stdout.trim())
     }
     for name in retained {
@@ -255,19 +281,26 @@ fn resolve_retained(cx: &Cx, journal: &mut Journal, dup: &Cmd, retained: &[Strin
     Ok(())
 }
 
+/// The names of the packages zypper offers to keep: it prints each as
+/// `name-version-release.arch`, and a lock on that whole string matches no package.
 fn obsolete_packages(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines().map(str::trim) {
         let Some(rest) = line.strip_prefix("Solution ") else { continue };
         let Some(rest) = rest.split_once(": keep obsolete ").map(|(_, r)| r) else { continue };
-        if let Some(name) = rest.split_whitespace().next()
-            && !name.is_empty()
-            && !out.iter().any(|n| n == name)
-        {
+        let Some(name) = rest.split_whitespace().next().and_then(package_name) else { continue };
+        if !out.iter().any(|n| n == name) {
             out.push(name.to_string());
         }
     }
     out
+}
+
+fn package_name(nevra: &str) -> Option<&str> {
+    let (rest, _arch) = nevra.rsplit_once('.')?;
+    let (rest, _release) = rest.rsplit_once('-')?;
+    let (name, _version) = rest.rsplit_once('-')?;
+    (!name.is_empty()).then_some(name)
 }
 
 fn problems(text: &str) -> Vec<&str> {
@@ -303,10 +336,10 @@ pub(crate) fn check_solvable(cx: &Cx, names: &[String]) -> Result<()> {
     if names.is_empty() {
         return Ok(());
     }
-    // `--no-refresh` reads the metadata zypper already has (the bootstrap's install left it on a
-    // new host), rather than downloading the repos the snapshot move replaces anyway.
-    let cmd = Cmd::new("zypper").args(["--non-interactive", "--no-refresh", "install", "--dry-run"]);
-    let out = cx.runner.run(&cmd.arg("--auto-agree-with-licenses").args(names))?;
+    // This reads the metadata zypper already has (the bootstrap's install left it on a new host);
+    // the repos the snapshot move replaces are not worth downloading first.
+    let cmd = zypper(["install", "--dry-run", "--auto-agree-with-licenses"]);
+    let out = cx.runner.run(&cmd.args(names))?;
     if out.status == 0 {
         return Ok(());
     }
@@ -334,7 +367,7 @@ pub(crate) fn held(cx: &Cx, dropped: &[String], declared: &[String]) -> Result<V
     let mut out = Vec::new();
     for name in dropped {
         // The summary's header is translated, and the parse reads the English one.
-        let cmd = zypper(["--no-refresh", "remove", "--dry-run", "--clean-deps"]).arg(name).env("LC_ALL", "C");
+        let cmd = zypper(["remove", "--dry-run", "--clean-deps"]).arg(name).env("LC_ALL", "C");
         let removed = removed_by(&cx.runner.run(&cmd)?.stdout);
         if let Some(by) = removed.iter().find(|r| names.contains(r)) {
             out.push((name.clone(), by.clone()));
@@ -469,7 +502,7 @@ pub(crate) fn add_repo(cx: &Cx, journal: &mut Journal, r: &Repo) -> Result<Optio
         let why = added.stderr.lines().chain(added.stdout.lines()).find(|l| !l.trim().is_empty()).unwrap_or("");
         return Ok(Some(format!("adding it failed: {}", why.trim())));
     }
-    let refresh = cx.runner.run(&zypper(["refresh"]).arg(&r.name))?;
+    let refresh = cx.runner.run(&zypper_refresh([r.name.as_str()]))?;
     if refresh.status != 0 {
         cx.runner.check(&zypper(["modifyrepo", "--disable"]).arg(&r.name))?;
         let why = refresh.stderr.lines().chain(refresh.stdout.lines()).find(|l| !l.trim().is_empty()).unwrap_or("");
@@ -497,9 +530,9 @@ pub(crate) fn repo_enabled(cx: &Cx, alias: &str) -> bool {
 /// Packman's ffmpeg), so the version alone cannot tell them apart. A build no repo carries any
 /// more, after the vendor moved on, matches only `(System Packages)` and does not count.
 pub(crate) fn from_another_repo(cx: &Cx, alias: &str, names: &[String]) -> Result<Vec<String>> {
-    let out = cx.runner.run(&zypper(["--no-refresh", "-x", "search", "--match-exact", "-s", "-i"]).args(names))?;
+    let out = cx.runner.run(&zypper(["-x", "search", "--match-exact", "-s", "-i"]).args(names))?;
     // 104 is zypper's "no matching items found".
-    if out.status != 0 && out.status != 104 {
+    if !matches!(out.status, 0 | 104 | REPOS_SKIPPED) {
         bail!("zypper search for repo:{alias} failed ({}): {}", out.status, out.stderr.trim());
     }
     let name = repos(cx).into_iter().find(|r| r.alias == alias).map_or_else(|| alias.to_string(), |r| r.name);

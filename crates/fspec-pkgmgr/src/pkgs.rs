@@ -169,7 +169,7 @@ fn cached_file(cx: &Cx, rec: &Map<String, Value>) -> Option<PathBuf> {
 /// ran before a package from the same transaction it needs but does not require (1password-cli's
 /// %post runs `groupadd` from shadow), so each such package is reinstalled once, with the whole
 /// transaction in place.
-const ZYPPER_SCRIPT_FAILED: i32 = 107;
+const ZYPPER_SCRIPT_FAILED: i32 = fspec_core::zypp::SCRIPT_FAILED;
 
 fn run_all(cx: &Cx, cmds: &[Cmd]) -> Result<()> {
     for c in cmds {
@@ -372,6 +372,9 @@ impl PkgEngine {
     /// one at a time, so the ones that can land do and the error names the one that cannot.
     pub fn commit(&self, cx: &Cx, ops: &[Op], journal: &mut Journal) -> Result<Records> {
         let fam = self.0;
+        if fam == Family::Zypper && ops.iter().any(|o| o.desired.is_some()) {
+            crate::zypper::refresh(cx)?;
+        }
         let mut records = Records::new();
         let mut done: Vec<(&Op, Want)> = Vec::new();
         let mut fresh: Vec<(&Op, Want)> = Vec::new();
