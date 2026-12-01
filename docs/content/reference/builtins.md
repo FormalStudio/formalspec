@@ -312,7 +312,7 @@ A scheduled job: a systemd timer, a cron entry or a launchd calendar interval.
 ## user
 
 ```starlark
-user(name, uid = None, shell = None, groups = [])
+user(name, uid = None, shell = None, groups = [], admin = None, full_name = None)
 ```
 
 | Argument | Type | Default | Meaning |
@@ -321,9 +321,10 @@ user(name, uid = None, shell = None, groups = [])
 | `uid` | int | none | Pin the UID so file ownership survives a reinstall |
 | `shell` | string | none | A name (`"fish"`), resolved through `/etc/shells`, or a path |
 | `groups` | list of strings | `[]` | Supplementary groups. Linux only. fspec adds missing groups and never removes one |
+| `admin` | bool | none | macOS only: whether the account is in the `admin` group. Unset leaves membership alone |
+| `full_name` | string | none | The display name given when fspec creates the account (`useradd -c` on Linux) |
 
-On Linux a missing account is created with `useradd`, and an existing one gets the declared UID and shell with `usermod`. An account with no subordinate uid or gid range in `/etc/subuid` or `/etc/subgid` gets a free 65536-wide one. On macOS the account must exist; fspec
-sets its login shell and checks the UID.
+On Linux a missing account is created with `useradd`, and an existing one gets the declared UID and shell with `usermod`. An account with no subordinate uid or gid range in `/etc/subuid` or `/etc/subgid` gets a free 65536-wide one. On macOS a missing account is created with `sysadminctl -addUser` and a random password nobody keeps; an existing one gets its login shell, its UID checked, and its `admin` membership when `admin` is set.
 
 ## defaults
 

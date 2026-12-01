@@ -185,12 +185,37 @@ fn macos_leaves_a_matching_shell_alone() {
 }
 
 #[test]
-fn macos_never_creates_or_renumbers_accounts() {
+fn macos_creates_a_missing_account_with_a_password_nobody_keeps() {
     let w = World::darwin();
-    w.runner.respond("dscl . -read /Users/kyan", Output { status: 56, ..Output::default() });
-    let err = apply_scope(&w.cx(Scope::System), &[&UsersBackend], &[desired(mac_user("/bin/zsh"))]).unwrap_err();
-    assert!(format!("{err:#}").contains("never creates macOS accounts"), "{err:#}");
+    w.runner.respond_once("dscl . -read /Users/ana", Output { status: 56, ..Output::default() });
+    let ana = resource(json!({
+        "kind": "user", "name": "ana", "uid": 503, "shell": "/bin/zsh", "admin": true, "full_name": "Ana Ruiz"
+    }));
+    apply_scope(&w.cx(Scope::System), &[&UsersBackend], &[desired(ana)]).unwrap();
+    let lines = w.runner.lines();
+    assert_eq!(lines[0], "dscl . -read /Users/ana");
+    let add = &lines[1];
+    assert!(
+        add.starts_with("sysadminctl -addUser ana -fullName 'Ana Ruiz' -UID 503 -shell /bin/zsh -password "),
+        "{add}"
+    );
+    assert!(add.ends_with(" -admin"), "{add}");
+    let password = add.split(" -password ").nth(1).unwrap().split(' ').next().unwrap();
+    assert_eq!(password.len(), 48);
+    assert_eq!(lines[2], "dscl . -read /Users/ana");
+    assert_eq!(lines.len(), 3, "{lines:?}");
 
+    let failed = World::darwin();
+    failed.runner.respond("dscl . -read /Users/ana", Output { status: 56, ..Output::default() });
+    failed.runner.respond("sysadminctl", Output { status: 1, stderr: "no".into(), ..Output::default() });
+    let plain = resource(json!({"kind": "user", "name": "ana"}));
+    let err = apply_scope(&failed.cx(Scope::System), &[&UsersBackend], &[desired(plain)]).unwrap_err();
+    let err = format!("{err:#}");
+    assert!(err.contains("could not create user:ana") && !err.contains("-password"), "{err}");
+}
+
+#[test]
+fn macos_never_renumbers_an_account() {
     let w = World::darwin();
     w.runner.respond("dscl . -read /Users/kyan UniqueID", out("UniqueID: 502\n"));
     let err = apply_scope(&w.cx(Scope::System), &[&UsersBackend], &[desired(mac_user("/bin/zsh"))]).unwrap_err();
@@ -198,10 +223,38 @@ fn macos_never_creates_or_renumbers_accounts() {
 }
 
 #[test]
+fn macos_admin_membership_follows_the_spec_only_when_set() {
+    let admin = |v: bool| resource(json!({"kind": "user", "name": "ana", "admin": v}));
+    let w = World::darwin();
+    w.runner.respond("dseditgroup -o checkmember", Output { status: 67, ..Output::default() });
+    apply_scope(&w.cx(Scope::System), &[&UsersBackend], &[desired(admin(true))]).unwrap();
+    assert!(w.runner.lines().contains(&"dseditgroup -o edit -a ana -t user admin".to_string()));
+
+    let w = World::darwin();
+    apply_scope(&w.cx(Scope::System), &[&UsersBackend], &[desired(admin(false))]).unwrap();
+    assert!(w.runner.lines().contains(&"dseditgroup -o edit -d ana -t user admin".to_string()));
+
+    let w = World::darwin();
+    apply_scope(&w.cx(Scope::System), &[&UsersBackend], &[desired(resource(json!({"kind": "user", "name": "ana"})))])
+        .unwrap();
+    assert!(!w.runner.lines().iter().any(|l| l.starts_with("dseditgroup")), "{:?}", w.runner.lines());
+
+    let want = vec![desired(admin(true))];
+    let w = World::darwin();
+    apply_scope(&w.cx(Scope::System), &[&UsersBackend], &want).unwrap();
+    w.runner.respond("dseditgroup -o checkmember", Output { status: 67, ..Output::default() });
+    let state = State::load(&w.paths.system_state_dir().join("state.json")).unwrap();
+    let p = plan_scope(&w.cx(Scope::System), &[&UsersBackend], &want, &state).unwrap();
+    assert!(matches!(&p.changes[0].action, Action::Drift { notes } if notes == &["not an admin"]), "{p:?}");
+}
+
+#[test]
 fn check_rejects_macos_groups_and_bad_names() {
     let w = World::darwin();
     let err = UsersBackend.check(&w.cx(Scope::System), &kyan("zsh")).unwrap_err().to_string();
     assert!(err.contains("only manages the login shell"), "{err}");
+    let admin = resource(json!({"kind": "user", "name": "kyan", "admin": true}));
+    assert!(UsersBackend.check(&World::linux(Init::Systemd).cx(Scope::System), &admin).is_err());
     let bad = resource(json!({"kind": "user", "name": "-x"}));
     assert!(UsersBackend.check(&World::linux(Init::Systemd).cx(Scope::System), &bad).is_err());
 }

@@ -1202,9 +1202,14 @@ is otherwise read only at the next boot. An account with no entry in
 at or above 100000 that overlaps no range in either file, the same block in
 both, with `usermod --add-subuids --add-subgids`, so rootless podman works; an
 existing range is left alone, a missing one shows as drift, and a host without
-the files gets none. On macOS it only sets the login shell
-and checks the account and uid; it never creates accounts. Removing a `user`
-stops managing it and leaves the account. `defaults` journals the previous value
+the files gets none. On macOS a missing account is created with `sysadminctl
+-addUser` (with `full_name`, `uid`, `shell` and `-admin` when `admin = True`)
+and a random password that is never stored, so the account's first login is by
+ssh key until an admin sets a password; sysadminctl creates the home as well. An
+existing macOS account gets its login shell with `chsh`, its uid checked, and,
+when `admin` is set, its `admin` group membership reconciled with `dseditgroup`;
+unset `admin` leaves membership alone. Removing a `user` stops managing it and
+leaves the account and its home. `defaults` journals the previous value
 of each key so a failed apply restores it, and removal deletes a key only while
 it still holds the value fspec wrote. `defaults(..., system = True)` writes the
 machine-wide domain in /Library/Preferences as root, in the system scope.

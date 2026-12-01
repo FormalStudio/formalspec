@@ -1,9 +1,10 @@
 //! Accounts. Linux accounts are created with `useradd` before files are written, and get their
 //! uid, login shell and supplementary groups with `usermod` once packages are in, since packages
 //! install the shell, `usermod` itself and groups like `docker`. A Linux account without a
-//! subordinate uid or gid range gets one for rootless containers. On
-//! macOS the account must already exist and only the login shell is managed. Removing a `user`
-//! never deletes the account.
+//! subordinate uid or gid range gets one for rootless containers. A missing macOS account is
+//! created with `sysadminctl` and a random password nobody learns, so its first login is by ssh
+//! key until an admin sets one; an existing one gets its login shell and, when `admin` is set,
+//! its membership of the `admin` group. Removing a `user` never deletes the account.
 
 use std::path::Path;
 
@@ -36,7 +37,13 @@ impl Backend for UsersBackend {
         let Resource::User(u) = r else { return Ok(()) };
         check_user(u)?;
         if cx.facts.os == Os::Darwin && !u.groups.is_empty() {
-            bail!("user:{} sets groups, but fspec only manages the login shell of macOS accounts", u.name);
+            bail!(
+                "user:{} sets groups, but fspec only manages the login shell and admin membership of macOS accounts",
+                u.name
+            );
+        }
+        if cx.facts.os == Os::Linux && u.admin.is_some() {
+            bail!("user:{} sets admin, which is macOS only; on Linux list the admin group in groups", u.name);
         }
         Ok(())
     }
@@ -86,6 +93,11 @@ impl Backend for UsersBackend {
                     && live != want.to_string()
                 {
                     notes.push(format!("uid is {live}"));
+                }
+                match (u.admin, is_admin(cx, &u.name)?) {
+                    (Some(true), false) => notes.push("not an admin".into()),
+                    (Some(false), true) => notes.push("is an admin".into()),
+                    _ => {}
                 }
             }
         }
@@ -189,6 +201,9 @@ fn create(cx: &Cx, u: &User, shell: Option<&str>, journal: &mut Journal) -> Resu
     }
     if let Some(shell) = shell {
         add = add.args(["-s", shell]);
+    }
+    if let Some(name) = &u.full_name {
+        add = add.args(["-c", name]);
     }
     journal.record(Undo::Run { cmd: Cmd::new("userdel").arg(&u.name) })?;
     cx.runner.check(&add.arg(&u.name))?;
@@ -320,12 +335,20 @@ fn dscl_value(cx: &Cx, name: &str, key: &str) -> Result<Option<String>> {
 
 fn darwin(cx: &Cx, u: &User, shell: Option<&str>, journal: &mut Journal) -> Result<()> {
     if cx.runner.run(&dscl(&u.name, None))?.status != 0 {
-        bail!("user:{} does not exist; fspec never creates macOS accounts", u.name);
+        return add_darwin(cx, u, shell, journal);
     }
     if let (Some(want), Some(live)) = (u.uid, dscl_value(cx, &u.name, "UniqueID")?)
         && live != want.to_string()
     {
         bail!("user:{} has uid {live} but the spec says {want}; fspec does not change macOS accounts", u.name);
+    }
+    if let Some(want) = u.admin
+        && is_admin(cx, &u.name)? != want
+    {
+        let (on, off) = (admin_edit("-a", &u.name), admin_edit("-d", &u.name));
+        let (change, undo) = if want { (on, off) } else { (off, on) };
+        journal.record(Undo::Run { cmd: undo })?;
+        cx.runner.check(&change)?;
     }
     let Some(shell) = shell else { return Ok(()) };
     let live = dscl_value(cx, &u.name, "UserShell")?;
@@ -337,6 +360,61 @@ fn darwin(cx: &Cx, u: &User, shell: Option<&str>, journal: &mut Journal) -> Resu
     }
     cx.runner.check(&Cmd::new("chsh").args(["-s", shell, &u.name]))?;
     Ok(())
+}
+
+/// `dseditgroup -o checkmember` exits 0 for a member.
+fn is_admin(cx: &Cx, name: &str) -> Result<bool> {
+    let out = cx.runner.run(&Cmd::new("dseditgroup").args(["-o", "checkmember", "-m", name, "admin"]))?;
+    Ok(out.status == 0)
+}
+
+fn admin_edit(flag: &str, name: &str) -> Cmd {
+    Cmd::new("dseditgroup").args(["-o", "edit", flag, name, "-t", "user", "admin"])
+}
+
+/// `sysadminctl -addUser` without an interactive admin creates the account and its home when
+/// run as root. The password is random and never stored: an admin sets a real one later.
+fn add_user_cmd(u: &User, shell: Option<&str>, password: &str) -> Cmd {
+    let mut add = Cmd::new("sysadminctl").args(["-addUser", &u.name]);
+    if let Some(name) = &u.full_name {
+        add = add.args(["-fullName", name]);
+    }
+    if let Some(uid) = u.uid {
+        add = add.args(["-UID".to_string(), uid.to_string()]);
+    }
+    if let Some(shell) = shell {
+        add = add.args(["-shell", shell]);
+    }
+    add = add.args(["-password", password]);
+    if u.admin == Some(true) {
+        add = add.arg("-admin");
+    }
+    add
+}
+
+fn add_darwin(cx: &Cx, u: &User, shell: Option<&str>, journal: &mut Journal) -> Result<()> {
+    let add = add_user_cmd(u, shell, &throwaway_password()?);
+    journal.record(Undo::Run { cmd: Cmd::new("sysadminctl").args(["-deleteUser", &u.name, "-keepHome"]) })?;
+    // The command line holds the password, so a failure is reported without it.
+    let out = cx.runner.run(&add)?;
+    if out.status != 0 {
+        bail!("sysadminctl could not create user:{} (exit {}): {}", u.name, out.status, out.stderr.trim());
+    }
+    if cx.runner.run(&dscl(&u.name, None))?.status != 0 {
+        bail!("sysadminctl exited 0 but user:{} does not exist: {}", u.name, out.stderr.trim());
+    }
+    println!(
+        "user:{} created with a random password; log in by ssh key, or have an admin set one with `sudo passwd {}`",
+        u.name, u.name
+    );
+    Ok(())
+}
+
+fn throwaway_password() -> Result<String> {
+    use std::io::Read;
+    let mut bytes = [0u8; 24];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[cfg(test)]

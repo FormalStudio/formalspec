@@ -827,6 +827,12 @@ pub struct User {
     pub shell: Option<String>,
     #[serde(default)]
     pub groups: Vec<String>,
+    /// macOS: whether the account is in the `admin` group. Unset leaves its membership alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<bool>,
+    /// The account's display name, given when fspec creates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

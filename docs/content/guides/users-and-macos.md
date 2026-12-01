@@ -27,6 +27,8 @@ host(
 | `uid` | none | Pin the UID, so file ownership survives a reinstall |
 | `shell` | none | The login shell, by name or path |
 | `groups` | `[]` | Supplementary groups. Linux only |
+| `admin` | none | macOS only: `True` puts the account in the `admin` group, `False` takes it out. Unset leaves it alone |
+| `full_name` | none | The display name the account is created with |
 
 A shell name such as `"fish"` resolves to the entry in `/etc/shells` whose last component is
 `fish`, and to `/usr/bin/fish` when none is listed. Give a full path for a shell elsewhere, such
@@ -63,12 +65,23 @@ A new group membership applies to new logins. Log out and in again, or reboot.
 
 ### On macOS
 
-fspec never creates macOS accounts. The account must exist; fspec sets its login shell with
-`chsh` and checks that its UID matches `uid`. It does not manage groups on macOS:
+A missing account is created with `sysadminctl -addUser`, with the `full_name`, `uid`, `shell`
+and `admin` you set, and its home in `/Users`. It gets a random password that fspec never stores
+or prints, so nobody can log in with a password yet: the first login is by ssh key (a
+`file("/Users/alex/.ssh/authorized_keys", ...)` or an `authorized_keys.d` entry), and an admin
+sets the real password with `sudo passwd alex` or
+`sudo sysadminctl -resetPasswordFor alex -newPassword -`.
+
+For an account that exists, fspec sets its login shell with `chsh`, checks that its UID matches
+`uid`, and with `admin` set adds it to or removes it from the `admin` group with `dseditgroup`.
+It does not manage other groups on macOS:
 
 ```starlark
-users = [user("alex", shell = "/opt/homebrew/bin/fish")],
+users = [user("alex", shell = "/opt/homebrew/bin/fish", admin = True, full_name = "Alex Kim")],
 ```
+
+`plan` reports `account alex is missing`, `uid is 502`, `shell is /bin/zsh`, `not an admin` or
+`is an admin` as drift. fspec never deletes a macOS account or its home.
 
 ## Set defaults
 
@@ -187,9 +200,10 @@ fonts from a package under `/usr/local/share/fonts` with `pkg(share = {...})`; s
 
 | Error | Fix |
 | --- | --- |
-| ``user:alex does not exist; fspec never creates macOS accounts`` | Create the account in System Settings first |
+| ``sysadminctl could not create user:alex`` | Run the apply with sudo rights, and check that the `uid` is free (`dscl . -list /Users UniqueID`) |
 | ``user:alex has uid 502 but the spec says 501; fspec does not change macOS accounts`` | Fix `uid` in the spec, or drop it |
-| ``user:alex sets groups, but fspec only manages the login shell of macOS accounts`` | Remove `groups` on macOS hosts |
+| ``user:alex sets groups, but fspec only manages the login shell and admin membership of macOS accounts`` | Remove `groups` on macOS hosts; use `admin` for the admin group |
+| ``user:alex sets admin, which is macOS only`` | On Linux, list the admin group (`wheel`) in `groups` |
 | ``user:alex has the invalid group `a,b` `` | One group per list item |
 | ``defaults domain `/Library/Preferences/x` must be a bundle id or NSGlobalDomain`` | Use the bundle id, and `system = True` for `/Library/Preferences` |
 | ``a defaults value cannot be null; remove the line to delete the key`` | `None` is not a value. Delete the line |
