@@ -50,6 +50,10 @@ pub struct Host {
     /// This host is a VM another machine runs, booted with `fspec vm start`.
     #[serde(default)]
     pub vm: Option<Vm>,
+    /// The account that owns the Homebrew prefix and runs every `brew` package, in the system
+    /// scope, so the people using the machine need not own it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brew_user: Option<String>,
 }
 
 /// `sync(...)`: app data that moves between the user's hosts with `fspec sync`.
@@ -428,6 +432,7 @@ impl Resource {
                     Scope::User
                 }
             }
+            Resource::Pkg(Pkg { source: Source::Brew { user: Some(_), .. }, .. }) => Scope::System,
             // Homebrew refuses to run as root, and atoll installs into the user's data directory.
             Resource::Pkg(Pkg { source: Source::Brew { .. } | Source::Mac { .. }, .. }) => Scope::User,
             _ => Scope::System,
@@ -575,6 +580,10 @@ pub enum Source {
         /// installed by its full name, which is how Homebrew trusts one item of a tap.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tap: Option<String>,
+        /// The account that runs Homebrew for it, set from the host's `brew_user`. Such a package
+        /// is machine-wide and installs in the system scope as that account.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
     },
     Dnf(DistroPkgs),
     Pacman(DistroPkgs),
@@ -674,7 +683,7 @@ impl fmt::Display for Source {
             Source::Python => write!(f, "{kind}"),
             Source::Github { repo, .. } => write!(f, "{kind}:{repo}"),
             Source::Flatpak { id, .. } => write!(f, "{kind}{}", opt(id)),
-            Source::Brew { name, cask, tap } => {
+            Source::Brew { name, cask, tap, .. } => {
                 let tap = tap.as_ref().map(|t| format!(":{t}")).unwrap_or_default();
                 write!(f, "{kind}{}{tap}{}", if *cask { ":cask" } else { "" }, opt(name))
             }

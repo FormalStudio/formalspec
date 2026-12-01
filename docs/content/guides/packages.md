@@ -155,6 +155,11 @@ and installs the item by its full name (`felixkratz/formulae/sketchybar`), which
 item of the tap and not the whole tap. The tap stays when you remove the package. Homebrew is
 macOS only.
 
+Homebrew refuses to run as root, so brew packages install as the account that applies, in the user
+scope. On a Mac several people share, `host(brew_user = "brew")` has one account own Homebrew
+instead: every brew package installs as that account (`sudo -u brew -H brew install ...`) in the
+system scope. See [Several people on one Mac](users-and-macos.md#share-one-homebrew).
+
 ### Mac apps
 
 ```starlark

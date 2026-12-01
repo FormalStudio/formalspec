@@ -611,6 +611,17 @@ fn host_<'v>(
             declared_users.push(data);
         }
     }
+    if let Some(by) = map.get("brew_user").and_then(Json::as_str).map(str::to_string) {
+        let owned = declared_users.iter_mut().filter_map(|u| u.get_mut("resources")?.as_array_mut()).flatten();
+        for r in resources.iter_mut().chain(owned) {
+            if r.get("kind").and_then(Json::as_str) == Some("pkg")
+                && let Some(source) = r.get_mut("source").and_then(Json::as_object_mut)
+                && source.get("kind").and_then(Json::as_str) == Some("brew")
+            {
+                source.insert("user".into(), by.clone().into());
+            }
+        }
+    }
     if !declared_users.is_empty() {
         map.insert("users".into(), Json::Array(declared_users));
     }
@@ -1027,6 +1038,9 @@ fn builtins(builder: &mut GlobalsBuilder) {
         #[starlark(args)] args: UnpackTuple<Value<'v>>,
         #[starlark(kwargs)] kwargs: Value<'v>,
     ) -> anyhow::Result<Resource_> {
+        if DictRef::from_value(kwargs).is_some_and(|kw| kw.iter().any(|(k, _)| k.unpack_str() == Some("user"))) {
+            bail!("brew() takes no user; host(brew_user = ...) names the account that runs Homebrew");
+        }
         make::<Source>("brew", &["name"], args, kwargs)
     }
 

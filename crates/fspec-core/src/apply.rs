@@ -19,7 +19,7 @@ use crate::lock::Lock;
 use crate::par;
 use crate::paths::Paths;
 use crate::plan::{Action, Change, Plan, check_unique, plan};
-use crate::resource::{Desired, Key, Resource, Scope};
+use crate::resource::{Desired, Key, Pkg, Resource, Scope, Source};
 use crate::runner::Runner;
 use crate::state::{Entry, State};
 use crate::trash::{data_paths, restore_pkg, trash_paths};
@@ -267,6 +267,8 @@ pub trait Backend: Sync {
 pub fn plan_scope(cx: &Cx, backends: &[&dyn Backend], desired: &[Desired], state: &State) -> Result<Plan> {
     // Keys carry no scope, and the commit looks resources up by key across both.
     check_unique(desired)?;
+    let elsewhere: Vec<Key> =
+        desired.iter().filter(|d| d.resource.scope() != cx.scope).map(|d| d.resource.key()).collect();
     let desired: Vec<Desired> = desired.iter().filter(|d| d.resource.scope() == cx.scope).cloned().collect();
     let empty = State::default();
     let (system, user) = match cx.scope {
@@ -337,6 +339,14 @@ pub fn plan_scope(cx: &Cx, backends: &[&dyn Backend], desired: &[Desired], state
     for change in p.changes.iter_mut().filter(|c| c.action == Action::Remove) {
         if let Some(Entry { resource: Resource::File(f), .. }) = state.entries.get(&change.key)
             && cx.resolve(&f.path).is_ok_and(|p| claimed.contains(&p))
+        {
+            change.action = Action::HandOver;
+        }
+        // A brew package moves between scopes when the host's `brew_user` is set or dropped. It
+        // is the same install either way, so the scope it left forgets it and leaves it in place.
+        if let Some(Entry { resource: Resource::Pkg(Pkg { source: Source::Brew { .. }, .. }), .. }) =
+            state.entries.get(&change.key)
+            && elsewhere.contains(&change.key)
         {
             change.action = Action::HandOver;
         }

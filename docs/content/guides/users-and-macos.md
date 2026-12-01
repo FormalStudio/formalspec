@@ -97,10 +97,15 @@ def base(host):
     return [setting("pmset", "sleep", 0), file("~/.zshrc", src = "files/zshrc")]
 
 def dev(host):
-    return [pkg("ripgrep"), file("~/.gitconfig", src = "files/gitconfig-" + host.user.name)]
+    return [
+        pkg("ripgrep"),
+        pkg("git", source = brew()),
+        file("~/.gitconfig", src = "files/gitconfig-" + host.user.name),
+    ]
 
 def design(host):
     return [
+        pkg("figma", source = brew(cask = True)),
         service("sync-assets", exec = "/usr/local/bin/sync-assets", user = True),
         defaults("com.apple.dock", "autohide", True),
     ]
@@ -108,8 +113,10 @@ def design(host):
 hosts = [host(
     "studio",
     platform = "aarch64-darwin",
+    brew_user = "brew",
     users = [
         user("admin", admin = True),
+        user("brew", full_name = "Homebrew"),
         user("ana", uid = 503, full_name = "Ana Ruiz", modules = [dev, design]),
         user("ben", uid = 504, full_name = "Ben Okafor", modules = [dev]),
     ],
@@ -160,6 +167,24 @@ another machine does all of this over ssh, as the account ssh logs in as.
 
 Two people running `fspec apply` at once take turns on the system scope, whose lock is
 `/var/lib/fspec/apply.lock` for every account.
+
+### Share one Homebrew
+
+Homebrew lives in `/opt/homebrew` and is owned by the account that installed it, and it refuses to
+run as root. `brew_user = "brew"` makes one account own it for everyone: every brew package, from
+the host's modules or from a user's, installs as that account in the system scope
+(`sudo -u brew -H brew install ...`), once for the whole machine. Nobody else needs to own
+`/opt/homebrew`, and everyone runs what it installed. Without `brew_user`, brew packages install
+as whoever applies, which on a shared Mac only works for the account that owns Homebrew.
+
+fspec does not install Homebrew. Set the account up once:
+
+1. Declare it, as above (`user("brew", full_name = "Homebrew")`), and run `fspec apply` so fspec
+   creates it. It gets no password, so nobody logs in as it.
+2. Install Homebrew as an admin if the Mac has none: `/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"`.
+3. Give the account the prefix: `sudo chown -R brew /opt/homebrew`.
+4. Add `brew_user = "brew"` to the host and run `fspec apply`. Brew packages an earlier apply
+   installed in someone's user scope move to the system scope without being reinstalled.
 
 ## Set defaults
 

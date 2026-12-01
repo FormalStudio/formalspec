@@ -31,7 +31,7 @@ covers `gh:` loads.
 ```starlark
 host(name, platform, system = None, users = [], modules = [], ssh = name,
      protect = [], persist = [], release_age = None, builders = [], sync = [],
-     locale = None, keymap = None, timezone = None, vm = None)
+     locale = None, keymap = None, timezone = None, vm = None, brew_user = None)
 ```
 
 | Argument | Type | Default | Meaning |
@@ -51,6 +51,7 @@ host(name, platform, system = None, users = [], modules = [], ssh = name,
 | `keymap` | string | none | Keyboard layout for the console and the desktop: `us`, `de`. Linux with systemd, or Void |
 | `timezone` | string | none | A zoneinfo name: `Europe/Madrid`. `/etc/localtime` links to it. Linux only |
 | `vm` | `vm(...)` | none | This host is a VM another machine runs; see [vm](#vm) |
+| `brew_user` | string | none | macOS: the account that owns Homebrew. Every `brew` package, the users' included, installs as it (`sudo -u <brew_user> -H brew`) in the system scope. Unset: as the account that applies, in the user scope |
 
 A function in `modules` receives a struct with:
 

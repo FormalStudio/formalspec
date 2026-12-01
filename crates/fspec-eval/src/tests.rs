@@ -48,7 +48,7 @@ fn example_spec() {
         Resource::Pkg(p) if p.name == "aerospace" => Some(p.source.clone()),
         _ => None,
     });
-    assert_eq!(aerospace, Some(Source::Brew { name: None, cask: true, tap: None }));
+    assert_eq!(aerospace, Some(Source::Brew { name: None, cask: true, tap: None, user: None }));
     let rg = mac.resources.iter().find_map(|r| match r {
         Resource::Pkg(p) if p.name == "ripgrep" => Some(p.source.clone()),
         _ => None,
@@ -663,4 +663,54 @@ hosts = [host("mac", platform = "aarch64-darwin", users = [u], modules = [m])]
     let mac = spec.host("mac").unwrap();
     assert!(matches!(&mac.resources[0], Resource::File(f) if f.content == Some(serde_json::json!("503ana"))));
     assert_eq!(mac.users[0].uid, Some(503));
+}
+
+#[test]
+fn a_brew_user_makes_every_brew_package_machine_wide() {
+    let spec = eval_str(
+        r#"
+def dev(host):
+    return [pkg("git", source = brew()), pkg("figma", source = brew(cask = True)), file("~/.x", content = "")]
+hosts = [host(
+    "mac",
+    platform = "aarch64-darwin",
+    brew_user = "brew",
+    users = [user("ana", modules = [dev]), user("ben", modules = [dev])],
+    modules = [pkg("jq", source = brew())],
+)]
+"#,
+        &[],
+    )
+    .unwrap();
+    let mac = spec.host("mac").unwrap();
+    assert_eq!(mac.brew_user.as_deref(), Some("brew"));
+    let brews: Vec<(String, fspec_core::Scope)> = mac
+        .desired()
+        .into_iter()
+        .filter_map(|d| match &d.resource {
+            Resource::Pkg(p) if matches!(&p.source, Source::Brew { user: Some(u), .. } if u == "brew") => {
+                Some((p.name.clone(), d.resource.scope()))
+            }
+            _ => None,
+        })
+        .collect();
+    let system = fspec_core::Scope::System;
+    assert_eq!(brews, [("jq".into(), system), ("git".into(), system), ("figma".into(), system)]);
+
+    let err = eval_str(r#"hosts = [pkg("x", source = brew(user = "me"))]"#, &[]).unwrap_err();
+    assert!(format!("{err:#}").contains("host(brew_user = ...)"), "{err:#}");
+
+    // Without it, a user's brew package is theirs, applied in their own pass.
+    let spec = eval_str(
+        r#"
+def dev(host):
+    return [pkg("git", source = brew())]
+hosts = [host("mac", platform = "aarch64-darwin", users = [user("ana", modules = [dev])])]
+"#,
+        &[],
+    )
+    .unwrap();
+    let mac = spec.host("mac").unwrap();
+    assert!(!mac.desired().iter().any(|d| d.resource.key().to_string() == "pkg:git"));
+    assert!(mac.desired_for("ana").iter().any(|d| d.resource.key().to_string() == "pkg:git"));
 }

@@ -122,6 +122,7 @@ pub fn update(project: &Project, only: &[String], cx: &fspec_sources::Cx, paths:
             keymap: None,
             timezone: None,
             vm: None,
+            brew_user: None,
         })
         .collect();
     let old = Lock::load(&project.lock_path())?;

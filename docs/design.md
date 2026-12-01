@@ -493,7 +493,15 @@ without flatpak (the macbook) locks every Linux host's flatpaks; another remote
 is asked through the local `flatpak remote-info`. Brew records
 `version`; Homebrew can only install the current version, so the brew pin is
 checked (drift, then `brew upgrade`), not enforced, and an upgrade is not
-reversed on rollback. A removed distro or brew package that is no longer
+reversed on rollback. Homebrew refuses root, so a brew package is in the user
+scope and runs as the applying account, unless the host names a `brew_user`:
+then evaluation stamps that account on every brew source (`source.user`, which
+`brew(...)` itself refuses and which the lock key leaves out), the package is
+machine-wide and in the system scope, and the backend runs `sudo -u <user> -H
+brew`. Setting `brew_user` on a host whose brew packages were in the user scope
+moves them: the system scope adds them (`brew install` of an installed formula
+is a no-op) and the user scope hands them over, dropping them from its state
+without uninstalling. A removed distro or brew package that is no longer
 installed (by hand, or as a dependency of an earlier removal) is skipped, with
 no reinstall journaled for rollback. A `mac(...)` package locks its DMG or
 archive like a `url(...)`: `any = { url, hash }`, or one artifact per Linux

@@ -312,6 +312,43 @@ fn brew_installs_formula_and_cask_in_user_scope() {
 }
 
 #[test]
+fn with_a_brew_user_homebrew_runs_as_that_account_in_the_system_scope() {
+    let mut w = World::darwin();
+    w.lock.upsert(locked("ripgrep", "brew", Some("14.1.0"), &[]));
+    w.answer("sudo -u brew -H brew list --versions ripgrep", 0, "ripgrep 14.1.0\n");
+    let shared = |name: &str, cask: bool| pkg(name, json!({"kind": "brew", "cask": cask, "user": "brew"}), "pinned");
+    let want = [shared("ripgrep", false), shared("figma", true)];
+    assert!(w.plan(Scope::User, &want).unwrap().changes.is_empty());
+
+    w.apply(Scope::System, &want).unwrap();
+    assert_eq!(
+        w.take(),
+        [
+            "sudo -u brew -H brew install --cask figma",
+            "sudo -u brew -H brew list --cask --versions figma",
+            "sudo -u brew -H brew install ripgrep",
+            "sudo -u brew -H brew list --versions ripgrep",
+        ]
+    );
+    assert!(w.plan(Scope::System, &want).unwrap().changes.is_empty());
+    w.apply(Scope::System, &want[..1]).unwrap();
+    assert_eq!(w.take().last().unwrap(), "sudo -u brew -H brew uninstall --cask figma");
+}
+
+#[test]
+fn naming_a_brew_user_hands_the_users_brew_packages_over_without_reinstalling_them() {
+    let w = World::darwin();
+    w.apply(Scope::User, &[brew("ripgrep", false, "pinned")]).unwrap();
+    w.take();
+    let moved = [pkg("ripgrep", json!({"kind": "brew", "user": "brew"}), "pinned")];
+    let plan = w.plan(Scope::User, &moved).unwrap();
+    assert!(matches!(plan.changes[0].action, Action::HandOver), "{plan}");
+    w.apply(Scope::User, &moved).unwrap();
+    assert!(!w.take().iter().any(|l| l.contains("uninstall")));
+    assert!(w.state(Scope::User).entries.is_empty());
+}
+
+#[test]
 fn a_tapped_brew_package_taps_then_installs_by_its_full_name() {
     let w = World::darwin();
     let want = [

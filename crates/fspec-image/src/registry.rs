@@ -189,6 +189,7 @@ mod tests {
             keymap: None,
             timezone: None,
             vm: None,
+            brew_user: None,
         }
     }
 

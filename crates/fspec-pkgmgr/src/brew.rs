@@ -13,7 +13,8 @@ use serde_json::Map;
 
 use crate::{locked, pkg, query};
 
-/// Homebrew formulae and casks, user scope (Homebrew refuses to run as root).
+/// Homebrew formulae and casks. Homebrew refuses to run as root, so they are in the user scope,
+/// or with the host's `brew_user` in the system scope, run as that account through sudo.
 pub struct BrewBackend;
 
 #[derive(PartialEq)]
@@ -23,15 +24,31 @@ struct Formula {
     tap: Option<String>,
 }
 
+/// `brew`, as `user` when one is set.
+fn brew(user: Option<&str>) -> Cmd {
+    match user {
+        Some(u) => Cmd::new("sudo").args(["-u", u, "-H", "brew"]),
+        None => Cmd::new("brew"),
+    }
+}
+
+fn user(p: &Pkg) -> Option<&str> {
+    match &p.source {
+        Source::Brew { user, .. } => user.as_deref(),
+        _ => None,
+    }
+}
+
 struct Want {
     formula: Formula,
+    user: Option<String>,
     pinned: bool,
     /// Version from the lock; Homebrew installs the current one, so this only drives drift.
     locked: Option<String>,
 }
 
 fn formula(p: &Pkg) -> Result<Formula> {
-    let Source::Brew { name, cask, tap } = &p.source else { bail!("pkg:{} is not a brew package", p.name) };
+    let Source::Brew { name, cask, tap, .. } = &p.source else { bail!("pkg:{} is not a brew package", p.name) };
     if let Some(t) = tap
         && (t.split('/').count() != 2 || t.split('/').any(str::is_empty))
     {
@@ -42,22 +59,22 @@ fn formula(p: &Pkg) -> Result<Formula> {
 
 fn want(cx: &Cx, p: &Pkg) -> Result<Want> {
     let locked = locked(cx, p)?.and_then(|l| l.version.clone());
-    Ok(Want { formula: formula(p)?, pinned: p.mode == PkgMode::Pinned, locked })
+    Ok(Want { formula: formula(p)?, user: user(p).map(str::to_string), pinned: p.mode == PkgMode::Pinned, locked })
 }
 
-fn cmd(verb: &str, f: &Formula) -> Cmd {
-    let c = Cmd::new("brew").arg(verb);
+fn cmd(user: Option<&str>, verb: &str, f: &Formula) -> Cmd {
+    let c = brew(user).arg(verb);
     if f.cask { c.arg("--cask") } else { c }.arg(&f.name)
 }
 
-fn list_cmd(f: &Formula) -> Cmd {
-    let c = Cmd::new("brew").arg("list");
+fn list_cmd(user: Option<&str>, f: &Formula) -> Cmd {
+    let c = brew(user).arg("list");
     if f.cask { c.arg("--cask") } else { c }.args(["--versions", &f.name])
 }
 
 /// `brew list --versions` prints `name 1.2.3` and several versions space separated; the newest is last.
-fn version(cx: &Cx, f: &Formula) -> Result<Option<String>> {
-    Ok(query(cx, &list_cmd(f))?.and_then(|l| l.split_whitespace().last().map(str::to_string)))
+fn version(cx: &Cx, user: Option<&str>, f: &Formula) -> Result<Option<String>> {
+    Ok(query(cx, &list_cmd(user, f))?.and_then(|l| l.split_whitespace().last().map(str::to_string)))
 }
 
 /// Homebrew appends `_N` to the version when a formula is rebuilt; the lock holds the upstream version.
@@ -71,42 +88,43 @@ fn same_version(installed: &str, locked: &str) -> bool {
 
 /// No undo: a failed apply keeps what it installed (see `pkgs::install`).
 fn install(cx: &Cx, w: &Want) -> Result<Option<String>> {
-    let f = &w.formula;
+    let (f, user) = (&w.formula, w.user.as_deref());
     match &f.tap {
         // The tap stays when the package goes: other packages may come from it.
         Some(tap) => {
-            cx.runner.check(&Cmd::new("brew").args(["tap", tap]))?;
-            let c = Cmd::new("brew").arg("install");
+            cx.runner.check(&brew(user).args(["tap", tap]))?;
+            let c = brew(user).arg("install");
             cx.runner.check(&if f.cask { c.arg("--cask") } else { c }.arg(format!("{tap}/{}", f.name)))?;
         }
         None => {
-            cx.runner.check(&cmd("install", f))?;
+            cx.runner.check(&cmd(user, "install", f))?;
         }
     }
-    version(cx, f)
+    version(cx, user, f)
 }
 
 /// A formula already gone by hand is left alone: `brew uninstall` would fail the apply, and the
 /// journaled reinstall would bring it back on rollback.
-fn uninstall(cx: &Cx, journal: &mut Journal, f: &Formula) -> Result<()> {
-    if cx.runner.run(&list_cmd(f))?.status != 0 {
+fn uninstall(cx: &Cx, journal: &mut Journal, user: Option<&str>, f: &Formula) -> Result<()> {
+    if cx.runner.run(&list_cmd(user, f))?.status != 0 {
         return Ok(());
     }
-    journal.record(Undo::Run { cmd: cmd("install", f) })?;
-    cx.runner.check(&cmd("uninstall", f))?;
+    journal.record(Undo::Run { cmd: cmd(user, "install", f) })?;
+    cx.runner.check(&cmd(user, "uninstall", f))?;
     Ok(())
 }
 
 /// No undo is journaled for an upgrade: Homebrew cannot reinstall the previous version.
 fn adjust(cx: &Cx, w: &Want) -> Result<Option<String>> {
-    let live = version(cx, &w.formula)?;
+    let user = w.user.as_deref();
+    let live = version(cx, user, &w.formula)?;
     let behind = match (&live, &w.locked) {
         (Some(l), Some(want)) => !same_version(l, want),
         _ => false,
     };
     if w.pinned && behind {
-        cx.runner.check(&cmd("upgrade", &w.formula))?;
-        return version(cx, &w.formula);
+        cx.runner.check(&cmd(user, "upgrade", &w.formula))?;
+        return version(cx, user, &w.formula);
     }
     Ok(live)
 }
@@ -137,11 +155,14 @@ impl Backend for BrewBackend {
     fn drift_all(&self, cx: &Cx, entries: &[Entry]) -> Result<Vec<Vec<String>>> {
         let wants: Vec<Want> = entries.iter().map(|e| want(cx, pkg(&e.resource)?)).collect::<Result<_>>()?;
         let mut live = [BTreeMap::new(), BTreeMap::new()];
+        // Every brew package of one scope runs as the same account: the host's `brew_user` in the
+        // system scope, the applying user in the user scope.
+        let user = wants.first().and_then(|w| w.user.as_deref());
         for cask in [false, true] {
             if !wants.iter().any(|w| w.formula.cask == cask) {
                 continue;
             }
-            let c = Cmd::new("brew").arg("list");
+            let c = brew(user).arg("list");
             let out = cx.runner.run(&if cask { c.arg("--cask") } else { c }.arg("--versions"))?;
             for line in out.stdout.lines() {
                 let mut words = line.split_whitespace();
@@ -156,7 +177,7 @@ impl Backend for BrewBackend {
             let l = match live[usize::from(w.formula.cask)].get(&w.formula.name) {
                 Some(l) => Some(l.clone()),
                 None => {
-                    let output = cx.runner.run(&list_cmd(&w.formula))?;
+                    let output = cx.runner.run(&list_cmd(w.user.as_deref(), &w.formula))?;
                     if output.status != 0 {
                         return Ok(vec![format!("{} is not installed", w.formula.name)]);
                     }
@@ -176,21 +197,21 @@ impl Backend for BrewBackend {
         let mut records = Records::new();
         for op in ops {
             let had = match &op.current {
-                Some(e) => Some(formula(pkg(&e.resource)?)?),
+                Some(e) => Some((formula(pkg(&e.resource)?)?, user(pkg(&e.resource)?).map(str::to_string))),
                 None => None,
             };
             let Some(d) = &op.desired else {
-                if let Some(f) = had {
-                    uninstall(cx, journal, &f)?;
+                if let Some((f, by)) = had {
+                    uninstall(cx, journal, by.as_deref(), &f)?;
                 }
                 continue;
             };
             let w = want(cx, pkg(&d.resource)?)?;
             let installed = match had {
                 None => install(cx, &w)?,
-                Some(f) if f == w.formula => adjust(cx, &w)?,
-                Some(f) => {
-                    uninstall(cx, journal, &f)?;
+                Some((f, _)) if f == w.formula => adjust(cx, &w)?,
+                Some((f, by)) => {
+                    uninstall(cx, journal, by.as_deref(), &f)?;
                     install(cx, &w)?
                 }
             };
