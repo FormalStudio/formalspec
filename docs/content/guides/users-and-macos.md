@@ -168,7 +168,7 @@ An admin who can `sudo` runs one `fspec apply`:
    (`launchctl asuser <uid> sudo -u <name> -H fspec apply --local --scope user`), so files are
    theirs, `defaults` reach their preferences and agents load into their session. Each pass reads
    a copy of the spec made for that account alone: a 0700 directory in `/tmp` it owns, without
-   `.git` or other people's secrets, removed when the pass ends. A pass is refused, and the
+   `.git` and with only the `.age` files of that account's own secrets, removed when the pass ends. A pass is refused, and the
    others still run, when the spec lacks the last `fspec app` change that user made. Each user's
    state stays in their own `~/.local/state/fspec`, so nobody's apply removes another's files.
 
@@ -211,8 +211,8 @@ fspec does not install Homebrew. Set the account up once:
 
 1. Declare it, as above (`user("brew", full_name = "Homebrew", admin = True)`), and run `fspec
    apply` so fspec creates it. It must be an admin: casks copy apps into `/Applications`, which
-   is `root:admin` and mode 0775, and evaluation refuses a `brew_user` declared without `admin =
-   True`. Its password is random and nobody knows it, so nobody logs in as it and its `sudo`
+   is `root:admin` and mode 0775, and evaluation refuses a `brew_user` that is not in the host's
+   `users` with `admin = True`. Its password is random and nobody knows it, so nobody logs in as it and its `sudo`
    never succeeds.
 2. Install Homebrew as an admin if the Mac has none: `/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"`.
 3. Give the account the prefix: `sudo chown -R brew /opt/homebrew`.
@@ -252,7 +252,8 @@ it lands on the next system apply, which an admin runs.
 Someone who installed apps with Homebrew before the spec existed runs `fspec capture`. It adds
 every formula they asked Homebrew for (`installed_on_request` in `brew info --json=v2
 --installed`, which counts one asked for by name even when something else depends on it) and every
-cask to their list, leaving out what the spec declares for anyone on the host, then commits and pushes. Nothing on the Mac
+cask to their list, leaving out what any package on the host already installs (matched by Homebrew name, for anyone)
+and any name already taken in their own list, then commits and pushes. Nothing on the Mac
 changes. `fspec capture --dry-run` shows the list first.
 
 ## Set defaults

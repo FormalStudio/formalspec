@@ -658,10 +658,15 @@ fn refresh_untouched(
     Ok(records)
 }
 
-/// Whether removing `pkg` moves its app data to the trash. A package installed once for everyone
-/// through `brew_user` keeps it: the data in whoever applies is theirs, not the package's.
+/// Whether removing `pkg` moves its app data to the trash.
 fn trashes_data(pkg: &crate::resource::Pkg) -> bool {
-    !pkg.keep_data && !matches!(pkg.source, Source::Brew { user: Some(_), .. })
+    !pkg.keep_data && !shared(pkg)
+}
+
+/// A package installed once for everyone through `brew_user`: the data in whoever applies is
+/// theirs, not the package's, so its removal and return leave it alone.
+fn shared(pkg: &crate::resource::Pkg) -> bool {
+    matches!(pkg.source, Source::Brew { user: Some(_), .. })
 }
 
 /// Removed packages lose their app data to the trash once every backend has removed what it
@@ -685,7 +690,7 @@ fn trash_removed<'o>(cx: &Cx, removals: impl Iterator<Item = &'o Op>, journal: &
 fn restore_returned<'o>(cx: &Cx, adds: impl Iterator<Item = &'o Op>, journal: &mut Journal) -> Result<()> {
     for op in adds {
         if let Resource::Pkg(pkg) = op.resource()
-            && trashes_data(pkg)
+            && !shared(pkg)
         {
             restore_pkg(cx, journal, &pkg.name).with_context(|| format!("restoring the data of {}", pkg.name))?;
         }

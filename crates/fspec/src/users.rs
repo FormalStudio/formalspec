@@ -72,11 +72,16 @@ fn as_root(root: bool, args: &[&str]) -> Cmd {
     }
 }
 
-/// The commit `fspec app` last recorded in `pass`'s own `apps.json`, read as root since homes are
-/// private.
-pub fn marker(runner: &dyn Runner, root: bool, pass: &Pass) -> Result<Option<String>> {
-    let path = format!("/Users/{}/.local/state/fspec/apps.json", pass.name);
-    let out = runner.run(&as_root(root, &["cat", &path]))?;
+/// The commit `fspec app` last recorded in `pass`'s own `apps.json`, under the home directory
+/// services says the account has. Read as that account, and only from a regular file and only its
+/// first 4 KiB, so a fifo or a huge file it put there cannot hold up the apply.
+pub fn marker(runner: &dyn Runner, pass: &Pass) -> Result<Option<String>> {
+    let out =
+        runner.check(&Cmd::new("dscl").args([".", "-read", &format!("/Users/{}", pass.name), "NFSHomeDirectory"]))?;
+    let home = out.stdout.split_once(':').map(|(_, h)| h.trim()).context("dscl printed no home directory")?;
+    let path = format!("{home}/.local/state/fspec/apps.json");
+    let read = r#"test -f "$1" && ! test -L "$1" && head -c 4096 "$1""#;
+    let out = runner.run(&Cmd::new("sudo").args(["-u", &pass.name, "/bin/sh", "-c", read, "sh", &path]))?;
     Ok((out.status == 0)
         .then(|| serde_json::from_str::<serde_json::Value>(&out.stdout).ok())
         .flatten()
@@ -90,8 +95,8 @@ pub struct Staged {
     pub spec: PathBuf,
 }
 
-/// Stage `spec_dir` for `pass` (see [`copy`]), leaving out the `.age` files of secrets that are not
-/// that account's, so it evaluates exactly this spec without reading the caller's home or fetching.
+/// Stage `spec_dir` for `pass` (see [`copy`]), leaving out every `.age` file but the sources of
+/// the secrets that account's own pass on this host decrypts, so it evaluates exactly this spec without reading the caller's home or fetching.
 pub fn stage(
     runner: &dyn Runner,
     root: bool,
@@ -103,7 +108,7 @@ pub fn stage(
     let dir = tempfile::Builder::new().prefix("fspec-user-").tempdir_in("/tmp")?;
     private(dir.path(), true)?;
     let dest = dir.path().join("spec");
-    copy(spec_dir, &dest, &others_secrets(host, &pass.name))?;
+    copy(spec_dir, &dest, &own_secrets(host, &pass.name))?;
     runner.check(&as_root(root, &["chown", "-R", &pass.uid.to_string(), &dir.path().display().to_string()]))?;
     Ok(Staged { spec: dest.join(spec_file), dir })
 }
@@ -117,24 +122,22 @@ impl Staged {
     }
 }
 
-/// The `.age` files of secrets on this host that `name`'s user scope does not decrypt.
-fn others_secrets(host: &Host, name: &str) -> BTreeSet<PathBuf> {
-    let srcs = |rs: &mut dyn Iterator<Item = &Resource>| -> BTreeSet<PathBuf> {
-        rs.filter_map(|r| match r {
-            Resource::Secret(s) => Some(PathBuf::from(&s.src)),
+/// The `.age` files `name`'s user scope on this host decrypts.
+fn own_secrets(host: &Host, name: &str) -> BTreeSet<PathBuf> {
+    host.desired_for(name)
+        .into_iter()
+        .filter_map(|d| match d.resource {
+            Resource::Secret(s) if Resource::Secret(s.clone()).scope() == Scope::User => Some(PathBuf::from(s.src)),
             _ => None,
         })
         .collect()
-    };
-    let desired = host.desired_for(name);
-    let mine = srcs(&mut desired.iter().map(|d| &d.resource).filter(|r| r.scope() == Scope::User));
-    srcs(&mut host.declared()).into_iter().filter(|s| !mine.contains(s)).collect()
 }
 
-/// Copy `spec_dir` into `dest`, leaving out `.git` and `skip` (paths relative to `spec_dir`),
-/// with the `gh:` load files the lock names, every directory 0700 and every file 0600 or 0700.
-pub fn copy(spec_dir: &Path, dest: &Path, skip: &BTreeSet<PathBuf>) -> Result<()> {
-    copy_tree(spec_dir, dest, Path::new(""), skip)?;
+/// Copy `spec_dir` into `dest`, leaving out `.git` and every `.age` file but `keep` (paths
+/// relative to `spec_dir`), with the `gh:` load files the lock names, every directory 0700 and
+/// every file 0600 or 0700.
+pub fn copy(spec_dir: &Path, dest: &Path, keep: &BTreeSet<PathBuf>) -> Result<()> {
+    copy_tree(spec_dir, dest, Path::new(""), keep)?;
     if let Some(cache) = fspec_core::lock::loads_cache() {
         let lock = Lock::load(&spec_dir.join("fspec.lock"))?;
         for rel in lock.loads.iter().flat_map(|(key, l)| l.rel_paths(key)) {
@@ -150,20 +153,21 @@ pub fn copy(spec_dir: &Path, dest: &Path, skip: &BTreeSet<PathBuf>) -> Result<()
     Ok(())
 }
 
-fn copy_tree(from: &Path, to: &Path, rel: &Path, skip: &BTreeSet<PathBuf>) -> Result<()> {
+fn copy_tree(from: &Path, to: &Path, rel: &Path, keep: &BTreeSet<PathBuf>) -> Result<()> {
     std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
     private(to, true)?;
     for entry in std::fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
         let entry = entry?;
         let (src, dst, rel) = (entry.path(), to.join(entry.file_name()), rel.join(entry.file_name()));
         let kind = entry.file_type()?;
-        if rel == Path::new(".git") || skip.contains(&rel) {
+        let secret = rel.extension().is_some_and(|e| e == "age") && !keep.contains(&rel);
+        if rel == Path::new(".git") || secret {
             continue;
         }
         if kind.is_symlink() {
             std::os::unix::fs::symlink(std::fs::read_link(&src)?, &dst)?;
         } else if kind.is_dir() {
-            copy_tree(&src, &dst, &rel, skip)?;
+            copy_tree(&src, &dst, &rel, keep)?;
         } else {
             std::fs::copy(&src, &dst).with_context(|| format!("copying {}", src.display()))?;
             private(&dst, false)?;
@@ -245,15 +249,20 @@ mod tests {
     }
 
     #[test]
-    fn a_pass_reads_its_own_accounts_app_marker_as_root() {
+    fn a_pass_reads_its_own_accounts_app_marker_as_that_account_from_a_regular_file() {
         let pass = Pass { name: "ana".into(), uid: 503 };
         let runner = RecordingRunner::default();
-        runner.respond("sudo cat /Users/ana/", Output { stdout: r#"{"commit":"abc"}"#.into(), ..Output::default() });
-        assert_eq!(marker(&runner, false, &pass).unwrap().as_deref(), Some("abc"));
-        assert_eq!(runner.lines(), ["sudo cat /Users/ana/.local/state/fspec/apps.json"]);
+        runner.respond("dscl", Output { stdout: "NFSHomeDirectory: /Volumes/Home/ana\n".into(), ..Output::default() });
+        runner.respond("sudo -u ana", Output { stdout: r#"{"commit":"abc"}"#.into(), ..Output::default() });
+        assert_eq!(marker(&runner, &pass).unwrap().as_deref(), Some("abc"));
+        assert_eq!(
+            runner.lines()[1],
+            r#"sudo -u ana /bin/sh -c 'test -f "$1" && ! test -L "$1" && head -c 4096 "$1"' sh /Volumes/Home/ana/.local/state/fspec/apps.json"#
+        );
         let none = RecordingRunner::default();
-        none.respond("cat", Output { status: 1, ..Output::default() });
-        assert_eq!(marker(&none, true, &pass).unwrap(), None);
+        none.respond("dscl", Output { stdout: "NFSHomeDirectory: /Users/ana\n".into(), ..Output::default() });
+        none.respond("sudo", Output { status: 1, ..Output::default() });
+        assert_eq!(marker(&none, &pass).unwrap(), None);
     }
 
     #[test]
@@ -268,6 +277,8 @@ mod tests {
         std::fs::set_permissions(src.path().join("modules/a.star"), std::fs::Permissions::from_mode(0o664)).unwrap();
         std::fs::write(src.path().join("secrets/ana.age"), "x").unwrap();
         std::fs::write(src.path().join("secrets/kyan.age"), "x").unwrap();
+        // Declared only on another host.
+        std::fs::write(src.path().join("secrets/server.age"), "x").unwrap();
         let secret = |path: &str, src: &str| serde_json::json!({"kind": "secret", "path": path, "src": src});
         let host: Host = serde_json::from_value(serde_json::json!({
             "name": "mac", "platform": "aarch64-darwin", "home_user": "kyan",
@@ -284,6 +295,7 @@ mod tests {
         let to = staged.spec.parent().unwrap().to_path_buf();
         assert!(staged.spec.is_file() && !to.join(".git").exists());
         assert!(to.join("secrets/ana.age").is_file() && !to.join("secrets/kyan.age").exists());
+        assert!(!to.join("secrets/server.age").exists());
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&to.join("modules/a.star")), 0o600);
         assert_eq!(mode(&to.join("modules")), 0o700);

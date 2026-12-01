@@ -133,7 +133,7 @@ kept. `--older-than 0s` keeps only what the current generation needs.
 | `fspec app undo [<id>] [--host <h>] [--detach]` | The inverse of the newest `fspec app` change to the caller's list, or of `<id>`'s: an install is uninstalled, an uninstall installed again |
 | `fspec app owner <path or desktop id> [--json]` | Which package put a desktop file there (`spec` for a store, system or `mac(...)` package the spec installs, `flatpak` or `distro`) and whether `fspec app uninstall` takes it out |
 | `fspec app list [--host <h>] [--json]` | The caller's `apps.star` entries on the host |
-| `fspec capture [--dry-run]` | macOS: adds what Homebrew installed on request (`installed_on_request` in `brew info --json=v2 --installed`, every cask) and nothing on the host declares to the caller's list in `apps.star`, commits and pushes it. Changes nothing on the machine. `--dry-run` only prints |
+| `fspec capture [--dry-run]` | macOS: adds what Homebrew installed on request (`installed_on_request` in `brew info --json=v2 --installed`, every cask) and no package on the host installs to the caller's list in `apps.star`, commits and pushes it. Changes nothing on the machine. `--dry-run` only prints |
 | `fspec activity [--json] [--once]` | Prints what each running apply, update, rollback and run is doing, and follows them and any that start. `--json` passes the stream's lines through (the protocol is `docs/activity.md` in the repository); `--once` prints where each is and exits |
 | `fspec orphans [--host <h>]` | Lists app data under `~/.config`, `~/.local/share`, `~/.local/state` and `~/.cache` that no package claims |
 | `fspec orphans --claim <path> <pkg>` | Records `<path>` as `<pkg>`'s data, so removing the package trashes it |

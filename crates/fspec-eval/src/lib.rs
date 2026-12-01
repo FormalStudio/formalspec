@@ -617,11 +617,10 @@ fn host_<'v>(
     }
     if let Some(by) = map.get("brew_user").and_then(Json::as_str).map(str::to_string) {
         // Casks copy apps into /Applications, which is root:admin 0775.
-        if let Some(u) = declared_users.iter().find(|u| u["name"] == by.as_str())
-            && u.get("admin").and_then(Json::as_bool) != Some(true)
-        {
+        let declared = declared_users.iter().find(|u| u["name"] == by.as_str());
+        if declared.and_then(|u| u.get("admin")).and_then(Json::as_bool) != Some(true) {
             bail!(
-                "{what}: user({by}) is the brew_user, so it installs casks into /Applications, which only the admin group can write; declare it with admin = True"
+                "{what}: user({by}) is the brew_user, so it installs casks into /Applications, which only the admin group can write; declare it in users with admin = True"
             );
         }
         let owned = declared_users.iter_mut().filter_map(|u| u.get_mut("resources")?.as_array_mut()).flatten();

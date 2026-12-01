@@ -346,6 +346,13 @@ fn a_cask_whose_installer_needs_sudo_fails_by_name_under_a_brew_user() {
     let zoom = pkg("zoom", json!({"kind": "brew", "cask": true, "user": "brew"}), "pinned");
     let err = format!("{:#}", w.apply(Scope::System, &[zoom]).unwrap_err());
     assert!(err.contains("cask zoom runs an installer that needs sudo, which brew (brew_user) cannot use"), "{err}");
+    w.runner.respond(
+        "sudo -u brew -H brew install --cask acme/tools/vpn",
+        Output { status: 1, stderr: stderr.into(), ..Output::default() },
+    );
+    let vpn = pkg("vpn", json!({"kind": "brew", "cask": true, "user": "brew", "tap": "acme/tools"}), "pinned");
+    let err = format!("{:#}", w.apply(Scope::System, &[vpn]).unwrap_err());
+    assert!(err.contains("cask vpn runs an installer that needs sudo"), "{err}");
 }
 
 #[test]

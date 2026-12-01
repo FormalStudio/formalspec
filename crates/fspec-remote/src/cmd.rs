@@ -62,6 +62,11 @@ pub fn git_contains(repo: &Path, ancestor: &str, commit: &str) -> Cmd {
     Cmd::new("git").arg("-C").arg(repo.display().to_string()).args(["merge-base", "--is-ancestor", ancestor, commit])
 }
 
+/// Every `fspec app` commit in the history of `commit`: the commits an `apps.json` can name.
+pub fn git_app_commits(repo: &Path, commit: &str) -> Cmd {
+    Cmd::new("git").arg("-C").arg(repo.display().to_string()).args(["rev-list", "--grep=^feat(apps): ", commit])
+}
+
 /// The commit `rev` names, or a failure when it names none.
 pub fn git_rev(spec_dir: &Path, rev: &str) -> Cmd {
     Cmd::new("git")

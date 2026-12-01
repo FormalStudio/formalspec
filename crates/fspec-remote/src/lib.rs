@@ -19,6 +19,11 @@ pub use cmd::{Target, target};
 /// older fspec fails on them, or worse, ignores an unknown lock key.
 pub const ENGINE: u32 = 19;
 
+/// Shipped beside a spec that has `apps.star`: the `fspec app` commits in its history, one per
+/// line, which the remote has no git history to find. Its passes for other users check their
+/// `apps.json` against it.
+pub const APP_COMMITS: &str = ".fspec-app-commits";
+
 /// What `fspec facts --json` prints: the machine as it is, to compare against its declaration.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Probe {
@@ -358,6 +363,14 @@ impl Remote<'_> {
         let archive = tmp.path().join("spec.tar");
         self.runner.check(&cmd::tar_create(&self.spec_dir, &archive, &files))?;
         self.runner.check(&cmd::ship(alias, &commit, &dest, &archive, tree_dirty))?;
+        if self.spec_dir.join("apps.star").exists() {
+            let repo = self.checkout.as_deref().unwrap_or(&self.spec_dir);
+            let list = self.runner.check(&cmd::git_app_commits(repo, &commit))?.stdout;
+            std::fs::write(tmp.path().join(APP_COMMITS), list)?;
+            let archive = tmp.path().join("apps.tar");
+            self.runner.check(&cmd::tar_create(tmp.path(), &archive, &[APP_COMMITS.to_string()]))?;
+            self.runner.check(&cmd::ship_into(alias, &dest, &archive))?;
+        }
         let lock = Lock::load(&self.spec_dir.join("fspec.lock"))?;
         if let Some(cache) = self.loads_cache.clone().or_else(loads_cache) {
             let loads: Vec<String> = lock

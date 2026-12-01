@@ -1011,11 +1011,12 @@ pub fn brew_installed(runner: &dyn Runner, today: &str) -> Result<Vec<Entry>> {
         .collect()
 }
 
-/// The `installed` entries that neither the spec's `declared` packages nor `listed` have yet.
-pub fn missing(installed: Vec<Entry>, declared: &[&Pkg], listed: &[Entry]) -> Vec<Entry> {
+/// The `installed` entries no package on the host installs (`anywhere`, matched by what it
+/// installs) and whose name is free in the list they go to (its packages `there` and `listed`).
+pub fn missing(installed: Vec<Entry>, anywhere: &[&Pkg], there: &[&Pkg], listed: &[Entry]) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
     for e in installed {
-        let spec = declared.iter().any(|p| p.name == e.name || same(p, &e.source, &e.reference));
+        let spec = anywhere.iter().any(|p| same(p, &e.source, &e.reference)) || there.iter().any(|p| p.name == e.name);
         if !spec && !listed.iter().chain(&out).any(|a| a.name == e.name) {
             out.push(e);
         }
@@ -1041,8 +1042,8 @@ pub fn capture(paths: &Paths, spec_path: &Path, dry_run: bool) -> Result<()> {
             Ok(text) => parse(&text)?,
             Err(_) => Apps::new(),
         };
-        let declared = host_pkgs(h);
-        let new = missing(installed, &declared, apps.get(&key).map(Vec::as_slice).unwrap_or_default());
+        let there: Vec<&Pkg> = pkgs(h, &key).collect();
+        let new = missing(installed, &host_pkgs(h), &there, apps.get(&key).map(Vec::as_slice).unwrap_or_default());
         for e in &new {
             println!("{}  {}", e.id(), e.name);
         }
@@ -1065,9 +1066,10 @@ pub fn capture(paths: &Paths, spec_path: &Path, dry_run: bool) -> Result<()> {
         let dir = scratch.path().join("tree").join(&repo.rel);
         let spec_file = dir.join(spec_name);
         let before = fspec_eval::evaluate(&spec_file)?;
-        let declared = host_pkgs(before.host(&host)?);
+        let h = before.host(&host)?;
+        let (anywhere, there): (Vec<&Pkg>, Vec<&Pkg>) = (host_pkgs(h), pkgs(h, &key).collect());
         let list = apps.entry(key.clone()).or_default();
-        let new = missing(installed.clone(), &declared, list);
+        let new = missing(installed.clone(), &anywhere, &there, list);
         if new.is_empty() {
             println!("nothing to capture: the spec already has everything Homebrew installed on request");
             return Ok(());
@@ -1440,8 +1442,12 @@ mod tests {
         assert_eq!(names("mac/ben"), ["git"]);
         assert_eq!(subject("feat(apps): install figma on mac/ana"), Some((Edit::Install, "figma", "mac/ana")));
         // Capture from ben's account leaves out ana's figma, which the shared prefix also holds.
-        let captured = missing(vec![e("cask:figma"), e("cask:slack")], &host_pkgs(mac), &[]);
+        let ben: Vec<&Pkg> = pkgs(mac, "mac/ben").collect();
+        let captured = missing(vec![e("cask:figma"), e("cask:slack")], &host_pkgs(mac), &ben, &[]);
         assert_eq!(captured.iter().map(Entry::id).collect::<Vec<_>>(), ["cask:slack"]);
+        // Ana's `sunshine` is a tapped formula; Ben's own hand-installed `sunshine` from core is not it.
+        let captured = missing(vec![e("brew:sunshine")], &host_pkgs(mac), &ben, &[]);
+        assert_eq!(captured.iter().map(Entry::id).collect::<Vec<_>>(), ["brew:sunshine"]);
     }
 
     #[test]
@@ -1473,7 +1479,7 @@ mod tests {
         };
         let (git, fspec) = (brew("git"), brew("fspec"));
         let listed = [e("cask:slack")];
-        let new = missing(installed, &[&git, &fspec], &listed);
+        let new = missing(installed, &[&git, &fspec], &[&git, &fspec], &listed);
         assert_eq!(
             new.iter().map(Entry::id).collect::<Vec<_>>(),
             ["brew:ripgrep", "brew:lizardbyte/homebrew/sunshine", "cask:figma"]

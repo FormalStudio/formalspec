@@ -169,6 +169,28 @@ fn a_snapshot_ships_whole_under_its_commit_without_asking_git() {
 }
 
 #[test]
+fn a_spec_with_apps_ships_the_fspec_app_commits_its_history_holds() {
+    let (dir, runner) = fixture("");
+    fs::write(dir.path().join("apps.star"), "APPS = {}\n").unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let git = format!("git -C {} rev-list", checkout.path().display());
+    runner.respond(&git, ok("aaa111\nbbb222\n"));
+    let r = Remote {
+        commit: Some("def456".into()),
+        checkout: Some(checkout.path().to_path_buf()),
+        ..remote(dir.path(), &runner, false)
+    };
+    r.ship("g815").unwrap();
+    let lines = runner.lines();
+    assert!(lines.contains(&format!("{git} '--grep=^feat(apps): ' def456")), "{lines:?}");
+    let calls = runner.calls.lock().unwrap();
+    let listed = calls.iter().filter(|c| c.program == "tar").nth(1).unwrap();
+    assert_eq!(listed.stdin.as_deref(), Some(fspec_remote::APP_COMMITS));
+    let into = lines.last().unwrap();
+    assert!(into.contains("tar -xf - -C \"$HOME/.cache/fspec/spec/def456\""), "{lines:?}");
+}
+
+#[test]
 fn a_snapshot_resolves_the_rev_then_unpacks_its_archive_once() {
     let (dir, runner) = (tempfile::tempdir().unwrap(), RecordingRunner::default());
     let git = format!("git -C {}", dir.path().display());

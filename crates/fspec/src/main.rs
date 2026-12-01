@@ -1886,7 +1886,7 @@ fn apply_others(paths: &Paths, pinned: &Pinned, host: &Host, wait: bool, skip_se
         };
         let pass = users::Pass { name: name.clone(), uid: *uid };
         // The pass prunes that user's scope, so a checkout without their last app change would undo it.
-        if let Some(applied) = users::marker(&LiveRunner, others.root, &pass)?
+        if let Some(applied) = users::marker(&LiveRunner, &pass)?
             && let Err(e) = check_marker(pinned, &applied, &format!("user {name}"))
         {
             eprintln!("fspec: {e:#}");
@@ -2058,7 +2058,20 @@ fn check_apps(paths: &Paths, pinned: &Pinned) -> Result<()> {
 }
 
 /// Refuses when `applied`, the last `fspec app` commit of `whose` user scope, is not in the spec.
+/// A spec shipped over ssh has no history and carries the list of its `fspec app` commits instead.
 fn check_marker(pinned: &Pinned, applied: &str, whose: &str) -> Result<()> {
+    let refuse = || {
+        anyhow::anyhow!(
+            "{whose} was last changed by `fspec app` at {}, which this spec does not have; pull first",
+            &applied[..12.min(applied.len())]
+        )
+    };
+    if let Ok(list) = std::fs::read_to_string(pinned.spec_dir.join(fspec_remote::APP_COMMITS)) {
+        return match list.lines().any(|l| l.trim() == applied) {
+            true => Ok(()),
+            false => Err(refuse()),
+        };
+    }
     let repo = pinned.checkout.as_deref().unwrap_or(&pinned.spec_dir);
     let ours = match &pinned.commit {
         Some(c) => c.clone(),
@@ -2068,10 +2081,7 @@ fn check_marker(pinned: &Pinned, applied: &str, whose: &str) -> Result<()> {
         },
     };
     if LiveRunner.run(&fspec_remote::cmd::git_contains(repo, applied, &ours))?.status != 0 {
-        bail!(
-            "{whose} was last changed by `fspec app` at {}, which this spec does not have; pull first",
-            &applied[..12.min(applied.len())]
-        );
+        return Err(refuse());
     }
     Ok(())
 }

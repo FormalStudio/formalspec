@@ -657,7 +657,7 @@ fn only_an_admin_or_homebrew_reaches_the_system_scope_from_a_users_modules() {
     let spec = |admin: &str, pkg: &str| {
         format!(
             r#"hosts = [host("mac", platform = "aarch64-darwin", brew_user = "brew",
-    users = [user("ana", admin = {admin}, modules = [lambda host: [{pkg}]])])]"#
+    users = [user("ana", admin = {admin}, modules = [lambda host: [{pkg}]]), user("brew", admin = True)])]"#
         )
     };
     let err = format!("{:#}", eval_str(&spec("False", r#"pkg("cowsay", source = npm("cowsay"))"#), &[]).unwrap_err());
@@ -680,6 +680,9 @@ fn the_brew_user_must_be_an_admin_to_write_applications() {
     };
     let err = format!("{:#}", eval_str(&spec(""), &[]).unwrap_err());
     assert!(err.contains("user(brew) is the brew_user") && err.contains("admin = True"), "{err}");
+    let undeclared = r#"hosts = [host("mac", platform = "aarch64-darwin", brew_user = "brew")]"#;
+    let err = format!("{:#}", eval_str(undeclared, &[]).unwrap_err());
+    assert!(err.contains("declare it in users with admin = True"), "{err}");
     eval_str(&spec(", admin = True"), &[]).unwrap();
 }
 
@@ -747,7 +750,7 @@ hosts = [host(
     "mac",
     platform = "aarch64-darwin",
     brew_user = "brew",
-    users = [user("ana", modules = [dev]), user("ben", modules = [dev])],
+    users = [user("ana", modules = [dev]), user("ben", modules = [dev]), user("brew", admin = True)],
     modules = [pkg("jq", source = brew())],
 )]
 "#,

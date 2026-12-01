@@ -2642,10 +2642,15 @@ resource went is pruned): fspec again, as
 `sudo launchctl asuser <uid> sudo -u <name> -H fspec apply --local --scope
 user` (or `plan --json`), over a copy of the spec staged for that account alone
 (a 0700 directory in `/tmp` chowned to it, files 0600 or 0700, without `.git`
-and without the `.age` files of secrets that are not its own, with the cached
-`gh:` loads) and handed back and removed after the pass. Before an apply pass,
-the caller reads the account's `apps.json` as root and refuses that pass when
-the spec lacks its last `fspec app` commit, as for its own scope. `launchctl asuser` puts the run in the user's
+and with no `.age` file but those of the secrets its own pass on this host
+decrypts, with the cached `gh:` loads) and handed back and removed after the
+pass. Before an apply pass, the caller reads the account's `apps.json` as that
+account (from the home directory services report, only a regular file, at most
+4 KiB) and refuses that pass when the spec lacks its last `fspec app` commit, as
+for its own scope. A spec shipped over ssh has no git history, so when it has
+`apps.star` the sender ships `.fspec-app-commits` beside it, the `fspec app`
+commits in its history (`git rev-list --grep`), and the remote checks against
+that list. `launchctl asuser` puts the run in the user's
 bootstrap namespace and `sudo -H` gives it the user's identity and home, so its
 files are the user's own, its `defaults` reach the user's preferences and its
 agents load into `gui/<uid>`. An account with no login session has no

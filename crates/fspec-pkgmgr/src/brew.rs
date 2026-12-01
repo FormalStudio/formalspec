@@ -89,27 +89,26 @@ fn same_version(installed: &str, locked: &str) -> bool {
 /// No undo: a failed apply keeps what it installed (see `pkgs::install`).
 fn install(cx: &Cx, w: &Want) -> Result<Option<String>> {
     let (f, user) = (&w.formula, w.user.as_deref());
-    match &f.tap {
+    let install = match &f.tap {
         // The tap stays when the package goes: other packages may come from it.
         Some(tap) => {
             cx.runner.check(&brew(user).args(["tap", tap]))?;
             let c = brew(user).arg("install");
-            cx.runner.check(&if f.cask { c.arg("--cask") } else { c }.arg(format!("{tap}/{}", f.name)))?;
+            if f.cask { c.arg("--cask") } else { c }.arg(format!("{tap}/{}", f.name))
         }
-        None => {
-            let out = cx.runner.run(&cmd(user, "install", f))?;
-            if out.status != 0 {
-                match user {
-                    // A `pkg` installer cask runs `sudo installer`; brew_user has no password to give.
-                    Some(u) if f.cask && out.stderr.contains("sudo") => bail!(
-                        "cask {} runs an installer that needs sudo, which {u} (brew_user) cannot use; install it by \
-                         hand as an admin or leave it out of the spec: {}",
-                        f.name,
-                        out.stderr.trim()
-                    ),
-                    _ => bail!("{} failed (exit {}): {}", cmd(user, "install", f), out.status, out.stderr.trim()),
-                }
-            }
+        None => cmd(user, "install", f),
+    };
+    let out = cx.runner.run(&install)?;
+    if out.status != 0 {
+        match user {
+            // A `pkg` installer cask runs `sudo installer`; brew_user has no password to give.
+            Some(u) if f.cask && out.stderr.contains("sudo") => bail!(
+                "cask {} runs an installer that needs sudo, which {u} (brew_user) cannot use; install it by hand as \
+                 an admin or leave it out of the spec: {}",
+                f.name,
+                out.stderr.trim()
+            ),
+            _ => bail!("{install} failed (exit {}): {}", out.status, out.stderr.trim()),
         }
     }
     version(cx, user, f)

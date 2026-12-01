@@ -281,6 +281,19 @@ fn removing_a_package_shared_through_brew_user_leaves_the_appliers_data_alone() 
 }
 
 #[test]
+fn a_package_back_with_keep_data_gets_the_data_its_removal_trashed() {
+    let w = World::new();
+    let steam = data(&w, ".local/share/Steam");
+    let with = |extra: serde_json::Value| vec![pkg("steam", extra)];
+    apply_scope(&w.cx(Scope::System), BOTH, &with(serde_json::json!({"data": ["~/.local/share/Steam"]}))).unwrap();
+    apply_scope(&w.cx(Scope::System), BOTH, &[]).unwrap();
+    assert!(!steam.exists());
+    let kept = serde_json::json!({"data": ["~/.local/share/Steam"], "keep_data": true});
+    apply_scope(&w.cx(Scope::System), BOTH, &with(kept)).unwrap();
+    assert_eq!(fs::read_to_string(steam.join("save")).unwrap(), "game");
+}
+
+#[test]
 fn a_failing_apply_puts_trashed_data_back() {
     let w = World::new();
     let steam = data(&w, ".local/share/Steam");
