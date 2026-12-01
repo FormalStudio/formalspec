@@ -272,9 +272,9 @@ impl Host {
         self.users.iter().find(|u| u.name == name)
     }
 
-    /// The declared users whose modules declare something, in spec order.
+    /// The declared users given modules, in spec order.
     pub fn users_with_modules(&self) -> impl Iterator<Item = &User> {
-        self.users.iter().filter(|u| !u.resources.is_empty())
+        self.users.iter().filter(|u| u.modules)
     }
 
     /// Every resource the spec declares for this host, the users' modules included, unflattened.
@@ -883,6 +883,10 @@ pub struct User {
     /// The account's display name, given when fspec creates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_name: Option<String>,
+    /// Whether the user was given `modules`, so it gets a pass and its own `fspec app` list even
+    /// while they declare nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub modules: bool,
     /// What the user's `modules` declared: its home files, agents and preferences, applied in its
     /// own account, and packages, which are machine-wide.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

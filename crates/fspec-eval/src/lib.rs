@@ -605,6 +605,9 @@ fn host_<'v>(
             let owned = user_resources(&what, &uname, u.modules, &facts, eval)?;
             let obj = data.as_object_mut().context("user(...) is an object")?;
             obj.remove("kind");
+            if !u.modules.is_none() {
+                obj.insert("modules".into(), true.into());
+            }
             if !owned.is_empty() {
                 obj.insert("resources".into(), Json::Array(owned));
             }

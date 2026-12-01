@@ -1,6 +1,6 @@
 //! The other declared users of a shared host. A full `apply` or `plan` converges the system scope
-//! and the running account's own user scope, then runs fspec again as each other user whose
-//! modules declare something: in that user's launchd context, over a copy of the spec every
+//! and the running account's own user scope, then runs fspec again as each other user given
+//! modules: in that user's launchd context, over a copy of the spec every
 //! account can read, with that user's home and its own state in `~/.local/state/fspec`.
 
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ pub struct Pass {
     pub uid: u32,
 }
 
-/// The users other than `me` whose modules declare something, with their uid. `None` for a user
+/// The users other than `me` given modules, with their uid. `None` for a user
 /// whose account does not exist yet.
 pub fn others(runner: &dyn Runner, host: &Host, me: &str) -> Result<Vec<(String, Option<u32>)>> {
     let mut found = Vec::new();
@@ -175,9 +175,9 @@ mod tests {
         let host: Host = serde_json::from_value(serde_json::json!({
             "name": "mac", "platform": "aarch64-darwin",
             "users": [
-                {"name": "kyan", "resources": [{"kind": "file", "path": "~/.a", "content": "a"}]},
-                {"name": "ana", "resources": [{"kind": "file", "path": "~/.a", "content": "a"}]},
-                {"name": "ben", "resources": [{"kind": "file", "path": "~/.a", "content": "a"}]},
+                {"name": "kyan", "modules": true, "resources": [{"kind": "file", "path": "~/.a", "content": "a"}]},
+                {"name": "ana", "modules": true, "resources": [{"kind": "file", "path": "~/.a", "content": "a"}]},
+                {"name": "ben", "modules": true, "resources": [{"kind": "file", "path": "~/.a", "content": "a"}]},
                 {"name": "carl"},
             ],
         }))

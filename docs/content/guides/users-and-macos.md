@@ -186,6 +186,35 @@ fspec does not install Homebrew. Set the account up once:
 4. Add `brew_user = "brew"` to the host and run `fspec apply`. Brew packages an earlier apply
    installed in someone's user scope move to the system scope without being reinstalled.
 
+### Install apps without editing the spec
+
+Not everyone on the Mac wants to write Starlark. Run `fspec app init` once, then give that person
+the `apps` module it writes:
+
+```starlark
+load("//modules/apps.star", "apps")
+
+user("ben", uid = 504, full_name = "Ben Okafor", modules = [dev, apps])
+```
+
+From then on Ben installs from his own account and the spec keeps up:
+
+```console
+$ fspec app install cask:slack
+feat(apps): install slack on studio/ben 1a2b3c4d5e6f
+```
+
+Each person's list is their own (`studio/ben` in `apps.star`), so Ana's apps do not appear in
+Ben's list, and `fspec app list`, `uninstall` and `undo` work on the caller's list only. The change
+is committed, pushed and applied for Ben's account. With `brew_user` set, a Homebrew package is
+machine-wide; when Ben is a standard account without `sudo`, fspec commits and pushes it and says
+it lands on the next system apply, which an admin runs.
+
+Someone who installed apps with Homebrew before the spec existed runs `fspec capture`. It adds
+every formula they asked Homebrew for (`brew leaves --installed-on-request`) and every cask to their
+list, leaving out what the spec already declares, then commits and pushes. Nothing on the Mac
+changes. `fspec capture --dry-run` shows the list first.
+
 ## Set defaults
 
 `defaults(domain, key, value)` sets one key of a macOS preferences domain, like

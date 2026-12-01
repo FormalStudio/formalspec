@@ -15,7 +15,7 @@ use fspec_core::runner::{Cmd, LiveRunner, Runner};
 use fspec_core::{Host, Lock, Paths, Resource, Scope, State};
 use serde::{Deserialize, Serialize};
 
-use crate::{Pinned, ScopeArg, apply_local, remote_alias, state_dir};
+use crate::{Pinned, ScopeArg, account, apply_local, remote_alias, state_dir};
 
 pub const APPS: &str = "apps.star";
 pub const MODULE: &str = "modules/apps.star";
@@ -151,7 +151,8 @@ pub fn entry(id: &str, today: &str) -> Result<Entry> {
     }
     let last = reference.rsplit('/').next().unwrap_or(reference);
     let name = match source {
-        "npm" | "github" | "aqua" => last,
+        // A tapped formula, `owner/repo/name`, is named by its last part.
+        "npm" | "github" | "aqua" | "brew" | "cask" => last,
         _ => reference,
     };
     if source == "flatpak" && !crate::run::flatpak::is_app_id(reference) {
@@ -183,8 +184,8 @@ pub fn parse(text: &str) -> Result<Apps> {
 }
 
 /// `modules/apps.star`, written once by `fspec app init` and the spec author's from then on.
-pub const MODULE_TEXT: &str = r#"# The apps installed from the shell. `fspec app` keeps the list in //apps.star; a host gets
-# its own entries by adding `apps` to its modules.
+pub const MODULE_TEXT: &str = r#"# The apps installed from the shell. `fspec app` keeps the lists in //apps.star; a host gets
+# its own entries by adding `apps` to its modules, and a user its own by adding it to theirs.
 load("//apps.star", "APPS")
 
 def _source(a):
@@ -207,14 +208,16 @@ def _source(a):
         return npm(r)
     if s == "cargo":
         return cargo(r)
-    if s == "brew":
-        return brew(r)
-    if s == "cask":
-        return brew(r, cask = True)
+    if s == "brew" or s == "cask":
+        parts = r.split("/")
+        if len(parts) == 3:
+            return brew(parts[2], tap = parts[0] + "/" + parts[1], cask = s == "cask")
+        return brew(r, cask = s == "cask")
     fail("apps.star: no source " + s)
 
 def apps(host):
-    return [pkg(a["name"], source = _source(a)) for a in APPS.get(host.name, [])]
+    key = host.name if host.user == None else host.name + "/" + host.user.name
+    return [pkg(a["name"], source = _source(a)) for a in APPS.get(key, [])]
 "#;
 
 /// Whether `p` is the package `e` names, however the spec declared it.
@@ -231,20 +234,51 @@ pub fn same(p: &Pkg, source: &str, reference: &str) -> bool {
         Source::Github { repo, .. } => source == "github" && repo == reference,
         Source::Npm { name } => source == "npm" && name == reference,
         Source::Cargo { name } => source == "cargo" && name == reference,
-        Source::Brew { name, cask, .. } => {
+        Source::Brew { name, cask, tap, .. } => {
+            let name = name.as_deref().unwrap_or(&p.name);
             (source == "cask") == *cask
                 && matches!(source, "brew" | "cask")
-                && name.as_deref().unwrap_or(&p.name) == reference
+                && match tap {
+                    Some(tap) => reference == format!("{tap}/{name}"),
+                    None => name == reference,
+                }
         }
         _ => false,
     }
 }
 
-fn pkgs(host: &Host) -> impl Iterator<Item = &Pkg> {
-    host.resources.iter().filter_map(|r| match r {
+/// The list `account`'s changes on `host` go in: `host/account` when the host gives that account
+/// modules of its own, so each person on a shared machine keeps their own apps, else the host's.
+pub fn list_key(host: &Host, account: &str) -> String {
+    match host.user(account).is_some_and(|u| u.modules) {
+        true => format!("{}/{account}", host.name),
+        false => host.name.clone(),
+    }
+}
+
+/// [`list_key`] by the spec as checked out.
+fn local_key(paths: &Paths, spec_path: &Path, host: &str) -> Result<String> {
+    let spec = fspec_eval::evaluate(spec_path)?;
+    Ok(list_key(spec.host(host)?, &account(paths)?))
+}
+
+/// The packages the list `key` is checked against: the host's, and its user's for a user's list.
+fn pkgs<'a>(host: &'a Host, key: &str) -> impl Iterator<Item = &'a Pkg> {
+    let user = key.split_once('/').and_then(|(_, u)| host.user(u));
+    host.resources.iter().chain(user.into_iter().flat_map(|u| &u.resources)).filter_map(|r| match r {
         Resource::Pkg(p) => Some(p),
         _ => None,
     })
+}
+
+/// Whether this account can apply the system scope now: it is root, sudo needs no password,
+/// polkit can ask, or there is a terminal to ask in and the account is an administrator.
+pub fn can_change_system(runner: &dyn Runner, terminal: bool, has_pkexec: bool) -> Result<bool> {
+    let id = |arg: &str| runner.check(&Cmd::new("id").arg(arg)).map(|o| o.stdout);
+    if id("-u")?.trim() == "0" || has_pkexec || runner.run(&Cmd::new("sudo").args(["-n", "true"]))?.status == 0 {
+        return Ok(true);
+    }
+    Ok(terminal && id("-Gn")?.split_whitespace().any(|g| matches!(g, "admin" | "wheel" | "sudo")))
 }
 
 /// The day `secs` after the epoch falls on, `YYYY-MM-DD` in UTC.
@@ -565,7 +599,8 @@ pub fn run(paths: &Paths, spec_path: &Path, cmd: &AppCommand) -> Result<()> {
             let op_id = undo.id.clone();
             activity::run(undo, || {
                 activity::phase(Phase::Resolving, None);
-                let (edit, id) = last_change(spec_dir, &host, id.as_deref())?;
+                let key = local_key(paths, spec_path, &host)?;
+                let (edit, id) = last_change(spec_dir, &host, &key, id.as_deref())?;
                 eprintln!("fspec: undoing with `fspec app {} {id}`", edit.verb());
                 activity::retitle(title(edit, &entry(&id, &today())?, paths));
                 change(paths, spec_path, &id, Some(&host), edit, false, Some(op_id))
@@ -593,7 +628,7 @@ pub fn run(paths: &Paths, spec_path: &Path, cmd: &AppCommand) -> Result<()> {
             let text = std::fs::read_to_string(spec_dir.join(APPS))
                 .with_context(|| format!("no {APPS} beside {}; run `fspec app init`", spec_path.display()))?;
             let apps = parse(&text)?;
-            for e in apps.get(&host).into_iter().flatten() {
+            for e in apps.get(&local_key(paths, spec_path, &host)?).into_iter().flatten() {
                 match json {
                     true => println!("{}", serde_json::json!({"id": e.id(), "name": e.name, "added": e.added})),
                     false => println!("{}  {}  added {}", e.id(), e.name, e.added),
@@ -661,6 +696,7 @@ fn change(
     activity::run(op, || {
         let spec_dir = spec_path.parent().context("spec has no parent directory")?;
         let repo = Repo::find(spec_dir)?;
+        let me = account(paths)?;
         let queue = paths.user_state_dir().join("queue");
         // Unique, so another apply's run never counts as covering this one.
         let request = fspec_core::queue::Request {
@@ -672,9 +708,14 @@ fn change(
             let mut tries = 0;
             let mut applied: Option<String> = None;
             let mut over_ssh: Option<String> = None;
+            // Set when the change needs the system scope this account cannot apply.
+            let mut deferred = false;
             // The host the change landed on keeps the commit, so an apply from a checkout that
             // lacks it is refused there.
-            let mark = |over_ssh: &Option<String>, commit: &str| -> Result<()> {
+            let mark = |over_ssh: &Option<String>, deferred: bool, commit: &str| -> Result<()> {
+                if deferred {
+                    return Ok(());
+                }
                 let Some(alias) = over_ssh else { return record(paths, commit) };
                 let out = LiveRunner.run(&fspec_remote::cmd::mark_apps(alias, commit))?;
                 if out.status != 0 {
@@ -696,7 +737,7 @@ fn change(
                 }
                 let scratch = tempfile::tempdir()?;
                 let spec_name = spec_path.file_name().context("spec has no file name")?;
-                let made = prepare(paths, &repo, spec_name, &base, &host, &wanted, edit, scratch.path())?;
+                let made = prepare(paths, &repo, spec_name, &base, &host, &me, &wanted, edit, scratch.path())?;
                 if applied.is_none() {
                     activity::phase(Phase::Evaluating, None);
                     let pinned = Pinned::new(spec_path, Some(&made.commit))?;
@@ -710,6 +751,11 @@ fn change(
                             pinned.remote(false, true)?.apply(h, &alias, Some(crate::scope_name(made.scope)))?;
                             over_ssh = Some(alias);
                         }
+                        None if matches!(made.scope, ScopeArg::System)
+                            && !can_change_system(&LiveRunner, std::io::stdin().is_terminal(), has_pkexec())? =>
+                        {
+                            deferred = true;
+                        }
                         None => apply_local(paths, &pinned, h, Some(made.scope), true, false)?,
                     }
                     applied = Some(made.commit.clone());
@@ -719,9 +765,10 @@ fn change(
                 match repo.push(&made.commit)? {
                     Pushed::Done => {
                         let _ = LiveRunner.run(&git(&repo.top).args(["update-ref", "-d", &pending_ref(&host)]));
-                        mark(&over_ssh, &made.commit)?;
+                        mark(&over_ssh, deferred, &made.commit)?;
                         repo.catch_up(&made.commit);
                         println!("{} {}", made.message, &made.commit[..12]);
+                        later(deferred, &wanted, &made.key);
                         return Ok(());
                     }
                     Pushed::Rejected if tries < 4 => continue,
@@ -730,12 +777,13 @@ fn change(
                     }
                     Pushed::Offline(why) => {
                         LiveRunner.check(&git(&repo.top).args(["update-ref", &pending_ref(&host), &made.commit]))?;
-                        mark(&over_ssh, &made.commit)?;
+                        mark(&over_ssh, deferred, &made.commit)?;
                         eprintln!(
                             "fspec: pushing failed, so {} keeps the commit and the next `fspec app` pushes it: {why}",
                             pending_ref(&host)
                         );
                         println!("{} {}", made.message, &made.commit[..12]);
+                        later(deferred, &wanted, &made.key);
                         return Ok(());
                     }
                 }
@@ -745,7 +793,22 @@ fn change(
     })
 }
 
-/// What a `feat(apps): <verb> <name> on <host>` subject says.
+fn has_pkexec() -> bool {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| d.join("pkexec").is_file())
+}
+
+/// Says that a change committed without applying it waits for the next system apply.
+fn later(deferred: bool, e: &Entry, key: &str) {
+    if deferred {
+        println!(
+            "{} is recorded in {key}'s apps. It is machine-wide and this account cannot change the system, so it \
+             lands on the next system apply by an administrator.",
+            e.name
+        );
+    }
+}
+
+/// What a `feat(apps): <verb> <name> on <list>` subject says, `<list>` a host or `host/user`.
 pub fn subject(s: &str) -> Option<(Edit, &str, &str)> {
     let rest = s.strip_prefix("feat(apps): ")?;
     let (verb, rest) = rest.split_once(' ')?;
@@ -758,9 +821,9 @@ pub fn subject(s: &str) -> Option<(Edit, &str, &str)> {
     Some((edit, name, host))
 }
 
-/// The inverse of the newest `fspec app` commit for `host` on the upstream branch, of the package
-/// `id` names when given: the edit and the search id to run it with.
-fn last_change(spec_dir: &Path, host: &str, id: Option<&str>) -> Result<(Edit, String)> {
+/// The inverse of the newest `fspec app` commit to the list `key` of `host` on the upstream branch,
+/// of the package `id` names when given: the edit and the search id to run it with.
+fn last_change(spec_dir: &Path, host: &str, key: &str, id: Option<&str>) -> Result<(Edit, String)> {
     let repo = Repo::find(spec_dir)?;
     let base = repo.base(host)?;
     let want = id.map(|i| entry(i, "")).transpose()?;
@@ -769,7 +832,7 @@ fn last_change(spec_dir: &Path, host: &str, id: Option<&str>) -> Result<(Edit, S
     for line in log.lines() {
         let Some((commit, s)) = line.split_once(' ') else { continue };
         let Some((edit, name, on)) = subject(s) else { continue };
-        if on != host || want.as_ref().is_some_and(|w| w.name != name) {
+        if on != key || want.as_ref().is_some_and(|w| w.name != name) {
             continue;
         }
         // The entry as it stood where it was listed: after an install, before an uninstall.
@@ -779,7 +842,7 @@ fn last_change(spec_dir: &Path, host: &str, id: Option<&str>) -> Result<(Edit, S
         };
         let text = repo.show(&at, APPS)?.with_context(|| format!("{} has no {APPS}", &commit[..12]))?;
         let e = parse(&text)?
-            .remove(host)
+            .remove(key)
             .unwrap_or_default()
             .into_iter()
             .find(|e| e.name == name)
@@ -795,8 +858,8 @@ fn last_change(spec_dir: &Path, host: &str, id: Option<&str>) -> Result<(Edit, S
         return Ok((inverse, e.id()));
     }
     match id {
-        Some(id) => bail!("no `fspec app` change of {id} on {host} to undo"),
-        None => bail!("no `fspec app` change on {host} to undo"),
+        Some(id) => bail!("no `fspec app` change of {id} on {key} to undo"),
+        None => bail!("no `fspec app` change on {key} to undo"),
     }
 }
 
@@ -804,6 +867,8 @@ struct Made {
     commit: String,
     message: String,
     scope: ScopeArg,
+    /// The list it changed.
+    key: String,
 }
 
 /// The commit on `base` that makes the edit: `apps.star` rewritten and, for an install, the new
@@ -816,6 +881,7 @@ fn prepare(
     spec_name: &std::ffi::OsStr,
     base: &str,
     host: &str,
+    account: &str,
     e: &Entry,
     edit: Edit,
     scratch: &Path,
@@ -832,23 +898,28 @@ fn prepare(
     let dir = scratch.join("tree").join(&repo.rel);
     let spec_file = dir.join(spec_name);
     let before = fspec_eval::evaluate(&spec_file)?;
-    let declared: Vec<&Pkg> = pkgs(before.host(host)?).collect();
+    let key = list_key(before.host(host)?, account);
+    let declared: Vec<&Pkg> = pkgs(before.host(host)?, &key).collect();
     let scope_of = |p: &Pkg| match Resource::Pkg(p.clone()).scope() {
         Scope::System => ScopeArg::System,
         Scope::User => ScopeArg::User,
     };
     let old_scope = declared.iter().find(|p| same(p, &e.source, &e.reference)).map(|p| scope_of(p));
-    let new = edited(&apps, host, e, edit, &declared)?;
+    let new = edited(&apps, &key, e, edit, &declared)?;
     std::fs::write(dir.join(APPS), render(&new)?)?;
     let mut files: Vec<(&str, PathBuf)> = vec![(APPS, dir.join(APPS))];
     let scope = match edit {
         Edit::Install => {
             let after = fspec_eval::evaluate(&spec_file)?;
-            let p = pkgs(after.host(host)?).find(|p| p.name == e.name).cloned().with_context(|| {
-                format!("host {host} does not load {MODULE}; add `apps` to its modules so its {APPS} entries reach it")
+            let p = pkgs(after.host(host)?, &key).find(|p| p.name == e.name).cloned().with_context(|| {
+                let whose = match key.split_once('/') {
+                    Some((_, user)) => format!("user({user})"),
+                    None => format!("host {host}"),
+                };
+                format!("{whose} does not load {MODULE}; add `apps` to its modules so its {APPS} entries reach it")
             })?;
             activity::step(|s| s.item = Some(format!("{} into fspec.lock", p.name)));
-            resolve(paths, &dir, &spec_file, &p.name)?;
+            resolve(paths, &dir, &spec_file, std::slice::from_ref(&p.name))?;
             files.push(("fspec.lock", dir.join("fspec.lock")));
             scope_of(&p)
         }
@@ -856,23 +927,23 @@ fn prepare(
     };
     activity::phase(Phase::Committing, None);
     activity::step(|s| s.item = Some("spec".into()));
-    let message = format!("feat(apps): {} {} on {host}", edit.verb(), e.name);
+    let message = format!("feat(apps): {} {} on {key}", edit.verb(), e.name);
     let refs: Vec<(&str, &Path)> = files.iter().map(|(f, p)| (*f, p.as_path())).collect();
     let commit = repo.commit(base, &refs, &message, scratch)?;
-    Ok(Made { commit, message, scope })
+    Ok(Made { commit, message, scope, key })
 }
 
-/// `fspec update <name>` on the unpacked tree.
-fn resolve(paths: &Paths, dir: &Path, spec_file: &Path, name: &str) -> Result<()> {
+/// `fspec update <names>` on the unpacked tree.
+fn resolve(paths: &Paths, dir: &Path, spec_file: &Path, names: &[String]) -> Result<()> {
     let lock_path = dir.join("fspec.lock");
     let old = Lock::load(&lock_path)?;
     let (fetch, runner) = (fspec_core::fetch::LiveFetch::new(), LiveRunner);
     let spec = fspec_eval::evaluate_resolving(spec_file, &runner, &fetch, &old.loads, true)?;
     let sources =
         fspec_sources::Cx::new(&fetch, &runner).with_spec_dir(dir).with_catalog(crate::search::catalog(paths, true));
-    let result = fspec_sources::update::update(&spec.hosts, &old, &[name.to_string()], &sources)?;
+    let result = fspec_sources::update::update(&spec.hosts, &old, names, &sources)?;
     if !result.errors.is_empty() {
-        bail!("resolving {name}: {}", result.errors.join("; "));
+        bail!("resolving {}: {}", names.join(", "), result.errors.join("; "));
     }
     let mut lock = result.lock;
     lock.loads = old.loads.clone();
@@ -880,6 +951,117 @@ fn resolve(paths: &Paths, dir: &Path, spec_file: &Path, name: &str) -> Result<()
         lock.save_over(&old, &lock_path)?;
     }
     Ok(())
+}
+
+/// What Homebrew holds because someone asked for it: `brew leaves --installed-on-request`
+/// formulae, which leaves out what was pulled in as a dependency, and every cask.
+pub fn brew_installed(runner: &dyn Runner, today: &str) -> Result<Vec<Entry>> {
+    let mut found = Vec::new();
+    let lists: [(&str, &[&str]); 2] =
+        [("brew", &["leaves", "--installed-on-request"]), ("cask", &["list", "--cask", "-1"])];
+    for (source, args) in lists {
+        for name in runner.check(&Cmd::new("brew").args(args.iter().copied()))?.stdout.lines().map(str::trim) {
+            if !name.is_empty() {
+                found.push(entry(&format!("{source}:{name}"), today)?);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The `installed` entries that neither the spec's `declared` packages nor `listed` have yet.
+pub fn missing(installed: Vec<Entry>, declared: &[&Pkg], listed: &[Entry]) -> Vec<Entry> {
+    let mut out: Vec<Entry> = Vec::new();
+    for e in installed {
+        let spec = declared.iter().any(|p| p.name == e.name || same(p, &e.source, &e.reference));
+        if !spec && !listed.iter().chain(&out).any(|a| a.name == e.name) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// `fspec capture`: what Homebrew installed by hand on this Mac, added to the caller's list in
+/// apps.star, committed and pushed. Nothing on the machine changes; the next apply finds the
+/// packages already there.
+pub fn capture(paths: &Paths, spec_path: &Path, dry_run: bool) -> Result<()> {
+    let host = local_hostname();
+    let spec = fspec_eval::evaluate(spec_path)?;
+    let h = spec.host(&host)?;
+    if !h.platform.ends_with("-darwin") {
+        bail!("fspec capture reads what Homebrew installed, so it runs on macOS; host {host} is {}", h.platform);
+    }
+    let key = list_key(h, &account(paths)?);
+    let installed = brew_installed(&LiveRunner, &today())?;
+    let spec_dir = spec_path.parent().context("spec has no parent directory")?;
+    if dry_run {
+        let apps = match std::fs::read_to_string(spec_dir.join(APPS)) {
+            Ok(text) => parse(&text)?,
+            Err(_) => Apps::new(),
+        };
+        let declared: Vec<&Pkg> = pkgs(h, &key).collect();
+        let new = missing(installed, &declared, apps.get(&key).map(Vec::as_slice).unwrap_or_default());
+        for e in &new {
+            println!("{}  {}", e.id(), e.name);
+        }
+        println!("{} to capture into {key}'s apps", new.len());
+        return Ok(());
+    }
+    let repo = Repo::find(spec_dir)?;
+    let spec_name = spec_path.file_name().context("spec has no file name")?;
+    for tries in 1..=4 {
+        let base = repo.base(&host)?;
+        if tries == 1 {
+            repo.sync(&base)?;
+        }
+        let scratch = tempfile::tempdir()?;
+        let text = repo.show(&base, APPS)?.with_context(|| {
+            format!("{} has no {}; run `fspec app init` and commit what it writes", &base[..12], repo.path(APPS))
+        })?;
+        let mut apps = parse(&text)?;
+        repo.unpack(&base, scratch.path())?;
+        let dir = scratch.path().join("tree").join(&repo.rel);
+        let spec_file = dir.join(spec_name);
+        let before = fspec_eval::evaluate(&spec_file)?;
+        let declared: Vec<&Pkg> = pkgs(before.host(&host)?, &key).collect();
+        let list = apps.entry(key.clone()).or_default();
+        let new = missing(installed.clone(), &declared, list);
+        if new.is_empty() {
+            println!("nothing to capture: the spec already has everything Homebrew installed on request");
+            return Ok(());
+        }
+        let names: Vec<String> = new.iter().map(|e| e.name.clone()).collect();
+        list.extend(new);
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        std::fs::write(dir.join(APPS), render(&apps)?)?;
+        let after = fspec_eval::evaluate(&spec_file)?;
+        let reached: Vec<&str> = pkgs(after.host(&host)?, &key).map(|p| p.name.as_str()).collect();
+        if names.iter().any(|n| !reached.contains(&n.as_str())) {
+            bail!("{key}'s modules do not load {MODULE}; add `apps` to them so its {APPS} entries reach it");
+        }
+        resolve(paths, &dir, &spec_file, &names)?;
+        let message = format!("feat(apps): capture {} apps on {key}", names.len());
+        let files = [(APPS, dir.join(APPS)), ("fspec.lock", dir.join("fspec.lock"))];
+        let refs: Vec<(&str, &Path)> = files.iter().map(|(f, p)| (*f, p.as_path())).collect();
+        let commit = repo.commit(&base, &refs, &message, scratch.path())?;
+        match repo.push(&commit)? {
+            Pushed::Done => {
+                let _ = LiveRunner.run(&git(&repo.top).args(["update-ref", "-d", &pending_ref(&host)]));
+                repo.catch_up(&commit);
+            }
+            Pushed::Rejected => continue,
+            Pushed::Offline(why) => {
+                LiveRunner.check(&git(&repo.top).args(["update-ref", &pending_ref(&host), &commit]))?;
+                eprintln!(
+                    "fspec: pushing failed, so {} keeps the commit and the next `fspec app` pushes it: {why}",
+                    pending_ref(&host)
+                );
+            }
+        }
+        println!("{message} {}: {}", &commit[..12], names.join(", "));
+        return Ok(());
+    }
+    bail!("{}/{} kept moving; nothing was captured", repo.remote, repo.branch)
 }
 
 /// Start the change in a session of its own and return once it is on the operation stream. The
@@ -996,11 +1178,12 @@ pub fn owner(paths: &Paths, spec_path: &Path, target: &str) -> Result<Owner> {
         }
     };
     let host = local_hostname();
+    let mine = format!("{host}/{}", account(paths)?);
     let entries: Vec<Entry> = spec_path
         .parent()
         .and_then(|d| std::fs::read_to_string(d.join(APPS)).ok())
         .and_then(|t| parse(&t).ok())
-        .and_then(|mut apps| apps.remove(&host))
+        .map(|mut apps| [apps.remove(&host), apps.remove(&mine)].into_iter().flatten().flatten().collect())
         .unwrap_or_default();
     let mut o =
         Owner { path: path.display().to_string(), id: None, pkg: None, source: None, owner: None, removable: false };
@@ -1112,6 +1295,8 @@ pub fn pkexec_failure(status: i32) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use fspec_core::runner::{Output, RecordingRunner};
+
     use super::*;
 
     fn e(id: &str) -> Entry {
@@ -1167,7 +1352,7 @@ mod tests {
         .unwrap();
         let spec = fspec_eval::evaluate(&dir.path().join("spec.star")).unwrap();
         let names = |h: &str| {
-            pkgs(spec.host(h).unwrap())
+            pkgs(spec.host(h).unwrap(), h)
                 .map(|p| (p.name.clone(), p.source.to_string()))
                 .filter(|(n, _)| n != "fspec")
                 .collect::<Vec<_>>()
@@ -1175,12 +1360,89 @@ mod tests {
         let a = names("a");
         assert_eq!(a.len(), 3, "{a:?}");
         assert!(a.iter().any(|(n, s)| n == "org.mozilla.firefox" && s.starts_with("flatpak")), "{a:?}");
-        let a_pkgs: Vec<Pkg> = pkgs(spec.host("a").unwrap()).cloned().collect();
+        let a_pkgs: Vec<Pkg> = pkgs(spec.host("a").unwrap(), "a").cloned().collect();
         assert!(a_pkgs.iter().any(|p| same(p, "zypper", "btop")));
         assert!(a_pkgs.iter().any(|p| same(p, "npm", "cowsay")));
         assert!(a_pkgs.iter().any(|p| same(p, "flatpak", "org.mozilla.firefox")));
         assert_eq!(names("b").len(), 1);
         assert!(names("c").is_empty());
+    }
+
+    #[test]
+    fn each_user_with_modules_keeps_a_list_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut apps = Apps::new();
+        apps.insert("mac".into(), vec![e("brew:git")]);
+        apps.insert("mac/ana".into(), vec![e("cask:figma"), e("brew:lizardbyte/homebrew/sunshine")]);
+        std::fs::write(dir.path().join(APPS), render(&apps).unwrap()).unwrap();
+        std::fs::create_dir(dir.path().join("modules")).unwrap();
+        std::fs::write(dir.path().join(MODULE), MODULE_TEXT).unwrap();
+        std::fs::write(
+            dir.path().join("spec.star"),
+            "load(\"//modules/apps.star\", \"apps\")\n\
+             hosts = [host(name = \"mac\", platform = \"aarch64-darwin\", modules = [apps], users = [\
+             user(\"ana\", modules = [apps]), user(\"ben\", modules = []), user(\"brew\")])]\n",
+        )
+        .unwrap();
+        let spec = fspec_eval::evaluate(&dir.path().join("spec.star")).unwrap();
+        let mac = spec.host("mac").unwrap();
+        assert_eq!(list_key(mac, "ana"), "mac/ana");
+        assert_eq!(list_key(mac, "ben"), "mac/ben", "modules that declare nothing yet still make a list");
+        assert_eq!(list_key(mac, "brew"), "mac");
+        assert_eq!(list_key(mac, "kyan"), "mac");
+        let names = |key: &str| pkgs(mac, key).map(|p| p.name.clone()).filter(|n| n != "fspec").collect::<Vec<_>>();
+        assert_eq!(names("mac"), ["git"]);
+        assert_eq!(names("mac/ana"), ["git", "figma", "sunshine"], "a user's list is checked against the host's too");
+        let sunshine = pkgs(mac, "mac/ana").find(|p| p.name == "sunshine").unwrap();
+        assert!(same(sunshine, "brew", "lizardbyte/homebrew/sunshine") && !same(sunshine, "brew", "sunshine"));
+        assert_eq!(names("mac/ben"), ["git"]);
+        assert_eq!(subject("feat(apps): install figma on mac/ana"), Some((Edit::Install, "figma", "mac/ana")));
+    }
+
+    #[test]
+    fn capture_takes_what_homebrew_was_asked_for_and_the_spec_lacks() {
+        let runner = RecordingRunner::default();
+        runner.respond(
+            "brew leaves --installed-on-request",
+            Output { stdout: "git\nripgrep\nfspec\nlizardbyte/homebrew/sunshine\n".into(), ..Output::default() },
+        );
+        runner.respond("brew list --cask -1", Output { stdout: "figma\nslack\n".into(), ..Output::default() });
+        let installed = brew_installed(&runner, "2026-12-01").unwrap();
+        assert_eq!(runner.lines(), ["brew leaves --installed-on-request", "brew list --cask -1"]);
+        let ids: Vec<String> = installed.iter().map(Entry::id).collect();
+        assert_eq!(
+            ids,
+            ["brew:git", "brew:ripgrep", "brew:fspec", "brew:lizardbyte/homebrew/sunshine", "cask:figma", "cask:slack"]
+        );
+        assert_eq!(installed[3].name, "sunshine");
+        let brew = |name: &str| -> Pkg {
+            serde_json::from_value(serde_json::json!({"name": name, "source": {"kind": "brew"}})).unwrap()
+        };
+        let (git, fspec) = (brew("git"), brew("fspec"));
+        let listed = [e("cask:slack")];
+        let new = missing(installed, &[&git, &fspec], &listed);
+        assert_eq!(
+            new.iter().map(Entry::id).collect::<Vec<_>>(),
+            ["brew:ripgrep", "brew:lizardbyte/homebrew/sunshine", "cask:figma"]
+        );
+    }
+
+    #[test]
+    fn a_standard_account_cannot_change_the_system_without_a_password_or_admin_rights() {
+        let account = |sudo: i32, groups: &str| {
+            let runner = RecordingRunner::default();
+            runner.respond("id -u", Output { stdout: "503\n".into(), ..Output::default() });
+            runner.respond("sudo -n true", Output { status: sudo, ..Output::default() });
+            runner.respond("id -Gn", Output { stdout: groups.into(), ..Output::default() });
+            runner
+        };
+        let standard = account(1, "staff everyone localaccounts\n");
+        assert!(!can_change_system(&standard, true, false).unwrap());
+        assert!(can_change_system(&standard, false, true).unwrap(), "polkit asks on Linux");
+        let admin = account(1, "staff everyone admin\n");
+        assert!(can_change_system(&admin, true, false).unwrap());
+        assert!(!can_change_system(&admin, false, false).unwrap(), "no terminal to ask in");
+        assert!(can_change_system(&account(0, "staff\n"), false, false).unwrap());
     }
 
     #[test]

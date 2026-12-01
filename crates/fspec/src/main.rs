@@ -397,6 +397,13 @@ enum Command {
         #[command(subcommand)]
         cmd: app::AppCommand,
     },
+    /// Add what Homebrew installed on request on this Mac, formulae and casks, to your list in
+    /// apps.star, then commit and push it. Nothing on the machine changes. macOS only.
+    Capture {
+        /// Print what would be added and stop.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Print what the applies, updates and rollbacks running now are doing, and keep following
     /// them and any that start (see docs/activity.md).
     Activity {
@@ -1033,6 +1040,7 @@ fn main() -> Result<()> {
         Command::Search { query, json, limit, offline } => search::run(&paths, query, *json, *limit, *offline),
         Command::Info { id, json } => info::run(&paths, id, *json),
         Command::App { cmd } => app::run(&paths, &spec_path, cmd),
+        Command::Capture { dry_run } => app::capture(&paths, &spec_path, *dry_run),
         Command::Activity { json, once } => activity::print(&fspec_core::activity::dir(), *json, *once),
         Command::Vm { cmd } => vm::run(&fspec_eval::evaluate(&spec_path)?, cmd),
         Command::Try { target, host, keep, cpus, memory, disk, headless, print, list, delete } => {

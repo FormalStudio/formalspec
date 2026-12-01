@@ -49,7 +49,8 @@ A host with no entries has no key.
 
 `modules/apps.star`, plain Starlark written once, which the spec's author owns from then on: it
 loads `APPS` and defines `apps(host)`, returning `pkg(a["name"], source = <builtin>(a["ref"]))` for
-each of the host's entries. Each host that installs from the shell adds it once:
+each entry of the list it is called for: the host's own, or `<host>/<user>` while a user's modules
+expand (`host.user` is set). Each host that installs from the shell adds it once:
 
 ```python
 load("//modules/apps.star", "apps")
@@ -62,6 +63,33 @@ Entries are per host: an app installed on e1504g lands on e1504g. `--host h` wri
 host's list and applies that host over ssh. An install whose package does not reach the host
 once the edited spec is evaluated is refused before anything is committed (`host e1504g does not
 load modules/apps.star; add apps to its modules ...`).
+
+### One list per person
+
+On a Mac several people share, each person declared with `user(..., modules = [...])` keeps a
+list of their own under the key `<host>/<user>`, and `fspec app install`, `uninstall`, `undo` and
+`list` run by that account read and write it; anyone else, an undeclared account or a `user(...)`
+with no modules, uses the host's list. Adding `apps` to the user's modules makes the entries
+reach them. A `modules/apps.star` written before this change calls `APPS.get(host.name, [])`;
+make it pick the key the way the written one does:
+
+```python
+def apps(host):
+    key = host.name if host.user == None else host.name + "/" + host.user.name
+    return [pkg(a["name"], source = _source(a)) for a in APPS.get(key, [])]
+```
+
+A list with no user part reads as before, so an `apps.star` from a single-user spec needs no
+change. The commit subject names the list (`feat(apps): install figma on studio/ana`), and undo
+looks only at commits to the caller's list. An entry of a user's list is refused when the host or
+that user already declares the package.
+
+Most of what a person installs lands in their own account. A Homebrew package on a host with
+`brew_user` is machine-wide and needs the system scope. When the caller cannot apply the system
+scope (not root, `sudo -n` asks for a password, no polkit, and either no terminal or an account
+outside `admin`, `wheel` and `sudo`), fspec commits and pushes the change without applying it
+and says that it lands on the next system apply by an administrator. That change is not recorded
+in `apps.json`, since this machine does not have it yet.
 
 A package the host already declares is refused, matched by name and by what it installs (a
 `pkg("parsec", source = flatpak("com.parsecgaming.parsec"))` blocks
@@ -222,6 +250,22 @@ updates and rollback rows (Plan 5.3) read. The updates row counts the upstream c
 machine has not applied: `fspec facts --json`'s `applied` (the spec commit each scope's last
 apply converged to, see design.md's State), not the checkout's `HEAD`, which an apply over ssh
 from another machine never moves.
+
+## Capture
+
+```
+fspec capture [--dry-run]
+```
+
+Run on a Mac by someone who installed with Homebrew before the spec managed it: it reads `brew
+leaves --installed-on-request` (formulae asked for by name, not their dependencies) and `brew
+list --cask -1`, and adds each one that neither the spec nor the caller's list in `apps.star`
+already has, as `brew:<name>` or `cask:<name>`, to the caller's list (the same list `fspec app`
+uses). The edit is made, resolved into `fspec.lock`, committed (`feat(apps): capture 12 apps on
+studio/ana`) and pushed exactly as an install is, but nothing is applied: the packages are
+already on the machine, and the next apply finds them there. `--dry-run` prints what it would
+add and stops. On a Linux host it refuses, since it reads Homebrew. A formula from a tap is
+written `brew:owner/repo/name`, named `name`, and the written module installs it from that tap.
 
 ## Owner query
 

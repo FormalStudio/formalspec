@@ -332,8 +332,8 @@ user `defaults`, and packages. The first four belong to that account: `~` is its
 applies them as it (see [Several people on one Mac](../guides/users-and-macos.md#several-people-on-one-mac)).
 Packages are machine-wide and installed once, however many users declare them. Anything else
 system-wide (a file outside `~`, a system service, `setting`, `repo`, `sync`, another `user`) is an
-evaluation error naming the user. `fspec eval` lists what each user's modules returned under that
-user's `resources`.
+evaluation error naming the user. `fspec eval` marks such a user `"modules": true` and lists what
+its modules returned under its `resources`.
 
 On Linux a missing account is created with `useradd`, and an existing one gets the declared UID and shell with `usermod`. An account with no subordinate uid or gid range in `/etc/subuid` or `/etc/subgid` gets a free 65536-wide one. On macOS a missing account is created with `sysadminctl -addUser` and a random password nobody keeps; an existing one gets its login shell, its UID checked, and its `admin` membership when `admin` is set.
 

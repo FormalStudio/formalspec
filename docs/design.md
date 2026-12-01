@@ -2254,7 +2254,8 @@ self-signed chain are unverified.
 | `fspec activity [--json] [--once]` | Follow the operation stream of every running apply, update, rollback and run |
 | `fspec run <pkg> [--bin b] [--update] [--detach] [-- args]` | Run a store package once, outside the spec |
 | `fspec search <query> [--json] [--limit n] [--offline]` | Rank packages from every catalog this machine can read |
-| `fspec app install <id>`, `uninstall <id>`, `owner <path>`, `list`, `init` | Install and uninstall through a commit to the spec's `apps.star` |
+| `fspec app install <id>`, `uninstall <id>`, `owner <path>`, `list`, `init` | Install and uninstall through a commit to the spec's `apps.star`, in the caller's own list (`<host>/<user>`) when the host gives them modules |
+| `fspec capture [--dry-run]` | macOS: record what Homebrew installed on request in the caller's `apps.star` list, without changing the machine |
 | `fspec switch --distro d [--release r]` | Install another distro beside this one |
 | `fspec switch --adopt-boot` | Make the running root own boot, so the old one can be forgotten |
 | `fspec switch --reset-var` | Stage a reset of `/etc` and `/var` for the next boot of a bootc host |
@@ -2625,7 +2626,8 @@ in its own `~/.local/state/fspec`, so users never prune each other.
 The user scope of an account is the host's own user-scope resources plus what
 that account's `user(..., modules = [...])` declared when it is a declared
 user. A full `apply` or `plan` (no `--scope`) on macOS then runs a pass for
-every other declared user whose modules declare something: fspec again, as
+every other declared user given `modules`, even ones that declare nothing yet
+(so a user whose last resource went is pruned): fspec again, as
 `sudo launchctl asuser <uid> sudo -u <name> -H fspec apply --local --scope
 user` (or `plan --json`), over a copy of the spec in `/tmp` that every account
 can read, with the cached `gh:` loads and `--checkout` pointing `mode = "link"`
@@ -2638,7 +2640,11 @@ login, which is not drift. `plan` prints each user's changes under `user
 <name>`. On Linux the pass is not run, since a user manager reached through
 sudo has no session bus; `apply` names each such user, who applies their own
 with `fspec apply --scope user`. A remote apply or plan gets the passes from
-the remote's own `apply --local`. Every external command goes through a `Runner` and every
+the remote's own `apply --local`. `fspec app` keeps such a user's installs in a list of
+their own, `<host>/<user>` in `apps.star`, which `modules/apps.star` reads
+when `host.user` is set; `fspec capture` fills that list from Homebrew on a
+Mac. A change to a machine-wide package by an account that cannot apply the
+system scope is committed and pushed without being applied. Every external command goes through a `Runner` and every
 HTTP read through `Fetch`, so tests record them instead of touching the
 machine or the network. With `--root` set to anything but `/`, the CLI logs
 commands to `<root>/var/log/fspec-commands.log` instead of running them, and
