@@ -229,7 +229,8 @@ pub fn install_engine(alias: &str, token: &str) -> Cmd {
     // BSD install, on a Mac, has no -D.
     Cmd::new("ssh")
         .args(["-t", alias])
-        .arg(format!("sudo mkdir -p {dir} && sudo install -m 0755 {upload} {bin}; done=$?; rm -f {upload}; exit $done"))
+        // Only `&&`: the remote's login shell may be fish, which has no `var=value`.
+        .arg(format!("sudo mkdir -p {dir} && sudo install -m 0755 {upload} {bin} && rm -f {upload}"))
         .interactive()
 }
 
