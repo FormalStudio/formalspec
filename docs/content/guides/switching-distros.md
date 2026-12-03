@@ -304,7 +304,9 @@ until you run `fspec switch --adopt-boot` from CachyOS.
    included. Source builds go through the running system's Docker daemon, which resolves their
    volume paths outside the root, hence the cache at the same path on both sides. Flatpaks are
    deferred, since the kernel gives a chrooted process no user namespace for bwrap, and so are
-   secrets only a user's key opens: the first apply from the booted root installs both.
+   secrets only a user's key opens: the first apply from the booted root installs both. The
+   running system's `oras` is copied to `/run/fspec-switch/bin` on the apply's `PATH`, since on
+   CachyOS `oras` is a store package, and the store needs it to pull cached builds.
 5. The ESP sync writes the entries: `cachyos-<kernel>+3.conf`, titled from CachyOS's
    `PRETTY_NAME`, so `loader.conf`'s `preferred` can pick them by the `cachyos-` prefix.
 

@@ -31,6 +31,14 @@ BUG_REPORT_URL="https://github.com/cachyos"
 LOGO=cachyos
 "#;
 
+/// Where the first apply finds the running system's tools the store runs, under `/run`, which the
+/// booted root mounts over.
+const TOOLS_DIR: &str = "/run/fspec-switch/bin";
+
+/// The store pulls cached builds with oras, which on CachyOS is itself a store package, so the
+/// first apply borrows the running system's copy. Go links it against libc alone.
+const TOOLS: &str = r#"mkdir -p "$1"; if p=$(command -v oras); then cp "$p" "$1/oras"; fi"#;
+
 /// The base of the root beyond the keyring and mirrorlists. No kernel: the spec's apply installs
 /// the one it declares, so a CachyOS-signed kernel is never joined by an unsigned one.
 const PACKAGES: [&str; 14] = [
@@ -200,7 +208,9 @@ pub fn cachyos(paths: &Paths, m: &Machine, c: &Cachyos) -> Result<Plan> {
         bind(plan, &cache, &format!("{root}/root/.cache/fspec"));
         let sock = paths.system("/run/docker.sock").display().to_string();
         plan.run(Cmd::new("sh").args(["-c", DOCKER, "sh", &sock]).arg(format!("{root}/run/docker.sock")));
+        plan.run(Cmd::new("sh").args(["-c", TOOLS, "sh"]).arg(format!("{root}{TOOLS_DIR}")));
         c.target.before_apply.iter().for_each(|cmd| plan.run(cmd.clone()));
-        plan.run(in_root(root, apply_cmd(c.target)));
+        let path = format!("{TOOLS_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        plan.run(in_root(root, apply_cmd(c.target)).env("PATH", path));
     })
 }

@@ -1580,6 +1580,19 @@ fn cachyos_bootstraps_beside_tumbleweed_and_applies_the_spec_without_taking_boot
     let sock = lines.iter().position(|l| l.ends_with(&format!("/r/run/docker.sock {root}/run/docker.sock"))).unwrap();
     assert!(esp < cache && cache < apply && sock < apply, "{lines:#?}");
     assert!(lines[bootstrap].contains(" docker "), "{}", lines[bootstrap]);
+    let tools = lines.iter().position(|l| l.ends_with(&format!("sh {root}/run/fspec-switch/bin"))).unwrap();
+    assert!(tools < apply, "{lines:#?}");
+    let Some(crate::Step::Run(cmd)) = plan
+        .steps
+        .iter()
+        .find(|s| matches!(s, crate::Step::Run(c) if c.program == "chroot" && c.args.iter().any(|a| a == "apply")))
+    else {
+        panic!()
+    };
+    assert_eq!(
+        cmd.env.last().map(|(k, v)| (k.as_str(), v.starts_with("/run/fspec-switch/bin:"))),
+        Some(("PATH", true))
+    );
     assert!(lines.contains(&format!("cp /usr/bin/fspec {root}/usr/local/bin/fspec")));
     assert!(lines.contains(&format!("cp -a /work/spec/. {root}/var/lib/fspec/spec")));
     // The running root keeps boot until `switch --adopt-boot`.
