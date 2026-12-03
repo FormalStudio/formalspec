@@ -91,7 +91,15 @@ pub(crate) fn live_versions(cx: &Cx, fam: Family, names: &[String]) -> Result<BT
         None => Ok(vec![]),
     })?;
     for (n, v) in batches.into_iter().flatten().filter(|(n, _)| names.binary_search(n).is_ok()) {
-        found.entry(n).and_modify(|have| *have = format!("{have} {v}")).or_insert(v);
+        // pacman prints a package again for each name it provides, at the same version.
+        found
+            .entry(n)
+            .and_modify(|have| {
+                if !have.split(' ').any(|h| h == v) {
+                    *have = format!("{have} {v}");
+                }
+            })
+            .or_insert(v);
     }
     let missed: Vec<&String> = names.iter().filter(|n| !found.contains_key(*n)).collect();
     let one_by_one = par::try_map(&missed, |n| -> Result<Option<String>> {

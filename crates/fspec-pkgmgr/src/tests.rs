@@ -1764,6 +1764,8 @@ fn a_bang_name_on_pacman_goes_before_the_package_that_replaces_it() {
     w.take();
     w.apply(Scope::System, &[distro_res("arch", &["tuned-ppd", "!power-profiles-daemon"])]).unwrap();
     assert!(!w.take().iter().any(|l| l.starts_with("pacman -R")));
+    // The batched query prints tuned-ppd for both names.
+    w.answer("pacman -Q power-profiles-daemon tuned-ppd", 1, "tuned-ppd 2.29.0-1\ntuned-ppd 2.29.0-1\n");
     assert!(
         w.plan(Scope::System, &[distro_res("arch", &["tuned-ppd", "!power-profiles-daemon"])])
             .unwrap()
