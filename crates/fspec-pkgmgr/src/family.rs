@@ -54,7 +54,7 @@ impl Family {
     pub fn install_names(self, names: &[String]) -> Vec<Cmd> {
         vec![match self {
             Family::Dnf => dnf_install().args(names),
-            Family::Pacman => Cmd::new("pacman").args(["-S", "--noconfirm", "--needed"]).args(names),
+            Family::Pacman => pacman(&["-S"]).args(names),
             Family::Apt => apt("install").args(names),
             Family::Xbps => Cmd::new("xbps-install").arg("-y").args(names),
             Family::Moss => moss(["-y", "install"].into_iter().map(String::from).chain(names.iter().cloned())),
@@ -65,7 +65,7 @@ impl Family {
     /// pacman with its sync databases refreshed first. Arch-based distros support no partial
     /// upgrade, so the refresh upgrades the system in the same transaction.
     pub fn sync_install(names: &[String]) -> Cmd {
-        Cmd::new("pacman").args(["-Syu", "--noconfirm", "--needed"]).args(names)
+        pacman(&["-Syu"]).args(names)
     }
 
     /// zypper keeps an installed package's vendor unless the install names the repo, so
@@ -84,7 +84,7 @@ impl Family {
         let file = file.display().to_string();
         match self {
             Family::Dnf => vec![dnf_install().arg(file)],
-            Family::Pacman => vec![Cmd::new("pacman").args(["-U", "--noconfirm", "--needed"]).arg(file)],
+            Family::Pacman => vec![pacman(&["-U"]).arg(file)],
             Family::Apt => vec![apt("install").arg(file)],
             Family::Xbps => {
                 let dir = Path::new(&file).parent().map(|d| d.display().to_string()).unwrap_or_default();
@@ -225,4 +225,12 @@ fn dnf_install() -> Cmd {
 
 fn apt(verb: &str) -> Cmd {
     Cmd::new("apt-get").args([verb, "-y"]).env("DEBIAN_FRONTEND", "noninteractive")
+}
+
+/// The files phase runs before the distro's, so a file the spec declares under /etc can already
+/// be there when a package that ships it installs, which pacman refuses unless told to overwrite.
+/// A config file the package marks for backup is kept, its copy saved as `.pacnew`; any other is
+/// replaced, and the next apply puts the spec's back.
+fn pacman(op: &[&str]) -> Cmd {
+    Cmd::new("pacman").args(op.iter().copied()).args(["--noconfirm", "--needed", "--overwrite", "/etc/*"])
 }

@@ -858,7 +858,7 @@ const FAMS: [Fam; 5] = [
     Fam {
         distro: "arch",
         kind: "pacman",
-        install: "pacman -S --noconfirm --needed",
+        install: "pacman -S --noconfirm --needed --overwrite /etc/*",
         remove: "pacman -R --noconfirm",
         version: "pacman -Q",
         batch: "pacman -Q",
@@ -912,7 +912,7 @@ impl Fam {
         let path = dir.join(file);
         match self.kind {
             "dnf" => vec![format!("dnf install -y --setopt=max_parallel_downloads=10 {}", path.display())],
-            "pacman" => vec![format!("pacman -U --noconfirm --needed {}", path.display())],
+            "pacman" => vec![format!("pacman -U --noconfirm --needed --overwrite /etc/* {}", path.display())],
             "apt" => vec![format!("apt-get install -y {}", path.display())],
             "zypper" => vec![format!("{} {}", self.install, path.display())],
             _ => vec![
@@ -1735,7 +1735,7 @@ fn a_bang_name_swaps_out_a_conflicting_package_and_a_failed_apply_keeps_the_swap
 fn a_bang_name_on_pacman_goes_before_the_package_that_replaces_it() {
     let w = World::on("arch", &[]);
     w.answer("pacman -Q rust", 0, "rust 1:1.91.0-1");
-    w.answer("pacman -S --noconfirm --needed rustup", 1, "");
+    w.answer("pacman -S --noconfirm --needed --overwrite /etc/* rustup", 1, "");
     assert!(w.apply(Scope::System, &[distro_res("arch", &["rustup", "!rust"])]).is_err());
     let lines: Vec<String> =
         w.take().into_iter().filter(|l| l.starts_with("pacman -R") || l.starts_with("pacman -S")).collect();
@@ -1743,8 +1743,8 @@ fn a_bang_name_on_pacman_goes_before_the_package_that_replaces_it() {
         lines,
         [
             "pacman -Rdd --noconfirm rust",
-            "pacman -S --noconfirm --needed rustup",
-            "pacman -S --noconfirm --needed rust"
+            "pacman -S --noconfirm --needed --overwrite /etc/* rustup",
+            "pacman -S --noconfirm --needed --overwrite /etc/* rust"
         ]
     );
 
@@ -1792,7 +1792,7 @@ fn cachyos_owns_pacman_conf_and_the_key_and_refreshes_before_it_installs() {
         [
             "pacman-key --recv-keys F3B607488DB35A47 --keyserver hkps://keyserver.ubuntu.com",
             "pacman-key --lsign-key F3B607488DB35A47",
-            "pacman -Syu --noconfirm --needed linux-cachyos-eac cachyos-keyring cachyos-mirrorlist cachyos-v3-mirrorlist",
+            "pacman -Syu --noconfirm --needed --overwrite /etc/* linux-cachyos-eac cachyos-keyring cachyos-mirrorlist cachyos-v3-mirrorlist",
         ]
     );
     w.forget_answers();
@@ -1800,7 +1800,7 @@ fn cachyos_owns_pacman_conf_and_the_key_and_refreshes_before_it_installs() {
 
     // A pkg() installs with the same refresh.
     w.apply(Scope::System, &[want[0].clone(), FAMS[1].pkg("htop", &[])]).unwrap();
-    assert!(w.take().contains(&"pacman -Syu --noconfirm --needed htop".to_string()));
+    assert!(w.take().contains(&"pacman -Syu --noconfirm --needed --overwrite /etc/* htop".to_string()));
 
     // An edited pacman.conf is drift, and the apply puts it back and moves the system onto it.
     fs::write(w.paths.root.join("etc/pacman.conf"), "[core]\n").unwrap();
@@ -1808,7 +1808,7 @@ fn cachyos_owns_pacman_conf_and_the_key_and_refreshes_before_it_installs() {
     assert!(plan.to_string().contains("/etc/pacman.conf is not this fspec's"), "{plan}");
     w.apply(Scope::System, &want).unwrap();
     let lines = w.take();
-    assert!(lines.contains(&"pacman -Syu --noconfirm --needed".to_string()), "{lines:#?}");
+    assert!(lines.contains(&"pacman -Syu --noconfirm --needed --overwrite /etc/*".to_string()), "{lines:#?}");
     assert_eq!(fs::read_to_string(w.paths.root.join("etc/pacman.conf")).unwrap(), conf);
 }
 

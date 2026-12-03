@@ -372,6 +372,11 @@ Arch does not support partial upgrades, so every install by name runs `pacman -S
 --needed <names>`: the databases refresh and the system upgrades in the same transaction. A
 rewritten `pacman.conf`, a new `march` say, runs `pacman -Syu` even with nothing to install.
 
+Files are written before the distro's packages, so a file the spec declares under `/etc` can be
+there when the package that ships it installs. Every pacman install passes `--overwrite '/etc/*'`:
+a config file the package marks for backup keeps the spec's content and gets the package's as
+`.pacnew`, and any other is replaced until the next apply writes the spec's back.
+
 A `"!name"` entry removes that package. pacman has no removal inside an install, so apply runs
 `pacman -Rdd` right before the install of the package that replaces it (`"dracut",
 "!mkinitcpio"`), and the journal reinstalls it if the install fails. With nothing to install,

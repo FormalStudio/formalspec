@@ -1482,6 +1482,8 @@ CachyOS's repos move daily, so on CachyOS every install by name, base or `pkg`,
 is `pacman -Syu --noconfirm --needed <names>`; a rewritten `pacman.conf` or a
 newly trusted key runs `pacman -Syu` with nothing to install. `arch()` keeps
 `pacman -S --needed` and the databases the host last synced.
+Every pacman install passes `--overwrite '/etc/*'`, since the files phase has
+already written the spec's `/etc` files when a package that ships one installs.
 
 ## Switching distros
 
