@@ -33,7 +33,7 @@ LOGO=cachyos
 
 /// The base of the root beyond the keyring and mirrorlists. No kernel: the spec's apply installs
 /// the one it declares, so a CachyOS-signed kernel is never joined by an unsigned one.
-const PACKAGES: [&str; 13] = [
+const PACKAGES: [&str; 14] = [
     "base",
     "linux-firmware",
     "dracut",
@@ -48,7 +48,14 @@ const PACKAGES: [&str; 13] = [
     // `git(...)` sources, built here or for another host, are checked out with it.
     "git",
     "ca-certificates",
+    // The apply's container builds go through the running system's daemon; see [`DOCKER`].
+    "docker",
 ];
+
+/// Hands the running system's Docker socket to the new root, when it has one. The container builds
+/// the apply runs there name their volumes by path, which the daemon resolves outside the root, so
+/// the build cache is mounted at the same path on both sides.
+const DOCKER: &str = r#"if [ -S "$1" ]; then : >"$2"; mount --bind "$1" "$2"; fi"#;
 
 /// Runs in the CachyOS container with the new root at `/mnt`: `$1` is the `pacman.conf` to install
 /// with, the rest the packages. The packages' install scripts and hooks run chrooted in the root,
@@ -185,6 +192,11 @@ pub fn cachyos(paths: &Paths, m: &Machine, c: &Cachyos) -> Result<Plan> {
         let spec = format!("{root}/var/lib/fspec/spec");
         plan.run(Cmd::new("mkdir").arg("-p").arg(&spec));
         plan.run(Cmd::new("cp").arg("-a").arg(format!("{}/.", c.target.spec_dir.display())).arg(&spec));
+        let cache = paths.system("/root/.cache/fspec").display().to_string();
+        plan.run(Cmd::new("mkdir").arg("-p").arg(&cache));
+        bind(plan, &cache, &format!("{root}/root/.cache/fspec"));
+        let sock = paths.system("/run/docker.sock").display().to_string();
+        plan.run(Cmd::new("sh").args(["-c", DOCKER, "sh", &sock]).arg(format!("{root}/run/docker.sock")));
         c.target.before_apply.iter().for_each(|cmd| plan.run(cmd.clone()));
         plan.run(in_root(root, apply_cmd(c.target)));
     })

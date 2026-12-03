@@ -1551,7 +1551,8 @@ fn cachyos_bootstraps_beside_tumbleweed_and_applies_the_spec_without_taking_boot
     let bootstrap = position(&lines, &format!("podman run --rm --privileged --network host -v {root}:/mnt"));
     assert!(lines[bootstrap].contains("docker.io/cachyos/cachyos-v3:latest"), "{}", lines[bootstrap]);
     assert!(
-        lines[bootstrap].ends_with(" git ca-certificates cachyos-keyring cachyos-mirrorlist cachyos-v3-mirrorlist")
+        lines[bootstrap]
+            .ends_with(" git ca-certificates docker cachyos-keyring cachyos-mirrorlist cachyos-v3-mirrorlist")
     );
     assert!(!lines[bootstrap].contains("linux-cachyos"), "the spec picks the kernel: {}", lines[bootstrap]);
     assert!(position(&lines, &format!("tee {root}/etc/dracut.conf.d/50-fspec.conf")) < bootstrap);
@@ -1575,6 +1576,10 @@ fn cachyos_bootstraps_beside_tumbleweed_and_applies_the_spec_without_taking_boot
         position(&lines, &format!("chroot {root} /usr/local/bin/fspec --spec /var/lib/fspec/spec/spec.star apply"));
     let sync = position(&lines, &format!("sh {root}/etc/fspec/esp-sync.sh {root} /r/boot/efi cachyos"));
     assert!(configure < esp && esp < apply && apply < sync, "{lines:#?}");
+    let cache = position(&lines, &format!("mount --rbind /r/root/.cache/fspec {root}/root/.cache/fspec"));
+    let sock = lines.iter().position(|l| l.ends_with(&format!("/r/run/docker.sock {root}/run/docker.sock"))).unwrap();
+    assert!(esp < cache && cache < apply && sock < apply, "{lines:#?}");
+    assert!(lines[bootstrap].contains(" docker "), "{}", lines[bootstrap]);
     assert!(lines.contains(&format!("cp /usr/bin/fspec {root}/usr/local/bin/fspec")));
     assert!(lines.contains(&format!("cp -a /work/spec/. {root}/var/lib/fspec/spec")));
     // The running root keeps boot until `switch --adopt-boot`.
