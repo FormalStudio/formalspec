@@ -74,6 +74,9 @@ pacman-key --populate
 # Idle priority, so the machine stays usable while it downloads and unpacks.
 nice -n 19 ionice -c3 pacman -r /mnt --config /etc/fspec-pacman.conf --cachedir /mnt/var/cache/pacman/pkg \
 	-Sy --noconfirm --needed "$@"
+# pacman-mirrorlist ships every Arch server commented out; CachyOS's installer enables them, as
+# this image did.
+cp /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist
 "#;
 
 /// Runs chrooted in the new root, from the CachyOS container, once fspec's files are in.
