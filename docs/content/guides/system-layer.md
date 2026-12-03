@@ -300,7 +300,8 @@ remove everything that depends on it.
 
 `tumbleweed(kernel_args = [...])` keeps kernel options in `/etc/kernel/cmdline` and the boot
 entries. It works only on a root that `fspec switch --beside` installed
-([Switching distros](switching-distros.md)).
+([Switching distros](switching-distros.md)), and on CachyOS on one `fspec switch --distro cachyos`
+installed.
 
 ### Third-party zypper repositories
 
@@ -337,6 +338,51 @@ fspec: deferred repo:1password: its key https://downloads.1password.com/linux/ke
 
 A `pkg` tied to it with `zypper(repo = "1password")` waits with it, and so do the services,
 timers and files that package owns. The next apply tries again.
+
+## CachyOS
+
+`cachyos(...)` is Arch with CachyOS's repos in front, driven by pacman like `arch(...)`. `march`
+picks the optimized repos: `"v3"` for x86-64-v3 CPUs (Intel 12th gen and newer report v4 but have
+no AVX-512, so they take v3), `"v4"`, or `"znver4"` for Zen 4 and 5. Unset takes only the generic
+`[cachyos]` repo.
+
+```starlark
+host(
+    name = "desktop",
+    platform = "x86_64-linux",
+    system = cachyos(
+        march = "v3",
+        packages = ["linux-cachyos-eac", "linux-cachyos-eac-nvidia-open", "nvidia-utils", "!mkinitcpio"],
+        kernel_args = ["lockdown=integrity", "module.sig_enforce=1"],
+    ),
+    modules = [pkg("steam", source = pacman())],
+)
+```
+
+fspec owns `/etc/pacman.conf` on a CachyOS host. Apply writes it with `Architecture = auto` and
+the repos in CachyOS's own order: `[cachyos-v3]`, `[cachyos-core-v3]`, `[cachyos-extra-v3]`,
+`[cachyos]`, then `[core]`, `[extra]` and `[multilib]`. Every section includes the mirrorlist file
+its package ships, so apply stops before it writes the file when one is missing. Apply also
+trusts CachyOS's key with `pacman-key --recv-keys F3B607488DB35A47` and `--lsign-key`, and adds
+`cachyos-keyring`, `cachyos-mirrorlist` and `cachyos-v3-mirrorlist` to the packages. Write other
+pacman options with the distro's own drop-ins, not over `/etc/pacman.conf`: `fspec plan` reports
+an edited one as drift, and the next apply puts it back.
+
+Arch does not support partial upgrades, so every install by name runs `pacman -Syu --noconfirm
+--needed <names>`: the databases refresh and the system upgrades in the same transaction. A
+rewritten `pacman.conf`, a new `march` say, runs `pacman -Syu` even with nothing to install.
+
+A `"!name"` entry removes that package. pacman has no removal inside an install, so apply runs
+`pacman -Rdd` right before the install of the package that replaces it (`"dracut",
+"!mkinitcpio"`), and the journal reinstalls it if the install fails. With nothing to install,
+the removal is a plain `pacman -R` and keeps its dependency check.
+
+`pkg(..., source = pacman())` on a CachyOS host locks the file from the first of those repos that
+carries the package, also when `fspec update` runs on a machine that is not CachyOS: it reads the
+repos' databases from `mirror.cachyos.org` and Arch's mirror.
+
+`cachyos(kernel_args = [...])` works like Tumbleweed's on a root that
+`fspec switch --distro cachyos` installed ([Switching distros](switching-distros.md)).
 
 ## AerynOS
 
@@ -393,8 +439,13 @@ Set both, or neither.
 `repo(...)` works on Tumbleweed only. On other distros, add repositories with `file(...)` or, on
 image hosts, `image(repos = [...])`.
 
-**`kernel_args need a root that `fspec switch --beside` installed; this one has no /etc/systemd/system/fspec-esp-sync.service`**
+**`kernel_args need a root that `fspec switch --beside` or `fspec switch --distro cachyos` installed; this one has no /etc/systemd/system/fspec-esp-sync.service`**
 
-`tumbleweed(kernel_args = ...)` writes boot entries through the sync service that
-`fspec switch --beside` installs. On another Tumbleweed install, set kernel options with the
-distro's own tools.
+`tumbleweed(kernel_args = ...)` and `cachyos(kernel_args = ...)` write boot entries through the
+sync service that `fspec switch --beside` and `fspec switch --distro cachyos` install. On another
+install, set kernel options with the distro's own tools.
+
+**`[cachyos-v3] reads its servers from /etc/pacman.d/cachyos-v3-mirrorlist, which is missing; `pacman -S cachyos-v3-mirrorlist` installs it`**
+
+The `march` of `cachyos(...)` names repos whose mirrorlist package is not installed. Install it
+with the current `pacman.conf`, then apply.

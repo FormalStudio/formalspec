@@ -332,9 +332,13 @@ pub struct Distro {
     #[serde(default)]
     pub packages: Vec<String>,
     /// Kernel options added to `/etc/kernel/cmdline`, which the boot entries of a root that
-    /// `fspec switch --beside` installed are written from (Tumbleweed only).
+    /// `fspec switch` installed beside another are written from (Tumbleweed and CachyOS only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kernel_args: Vec<String>,
+    /// CachyOS's optimized repos, one of [`crate::cachyos::MARCHES`]; unset takes only the
+    /// generic `[cachyos]` repo. `cachyos()` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub march: Option<String>,
 }
 
 /// The host's `locale`, `keymap` and `timezone`, applied as one resource.

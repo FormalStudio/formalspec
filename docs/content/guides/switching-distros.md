@@ -132,7 +132,9 @@ sudo rm /var/lib/fspec/reset-var/pending
 
 `fspec switch --distro` installs a classic distro as a new root beside the running one. It takes
 `fedora`, `arch`, `debian`, `ubuntu`, `void` or `aerynos`. The disk must be on one of the
-[supported layouts](#disk-layouts); `fspec disk plan` gets it there.
+[supported layouts](#disk-layouts); `fspec disk plan` gets it there. `--distro cachyos` installs
+the way `--beside` does instead, on any EFI btrfs disk; see
+[Install beside the running root](#install-beside-the-running-root).
 
 1. Change the host's `system` to the target distro, with that distro's package names:
 
@@ -239,9 +241,10 @@ refuses a name that already exists.
 | --- | --- | --- |
 | `image(...)` | `fspec switch --to-image --beside <name>` | The locked image, with `bootc install to-filesystem` in podman |
 | `tumbleweed()` | `fspec switch --beside <name>` | openSUSE Tumbleweed at the snapshot `fspec.lock` pins, with zypper in the official Tumbleweed container |
+| `cachyos()` | `fspec switch --distro cachyos` | CachyOS in `@cachyos`, with pacman in the official CachyOS container, then the spec applied inside it |
 
 1. Lock what you install. An image host needs a digest (`fspec update --images`), a Tumbleweed
-   host a snapshot (`fspec update`).
+   host a snapshot (`fspec update`). A CachyOS host installs the repos' current packages.
 
 2. Install:
 
@@ -277,6 +280,36 @@ boots even after it has run out of tries.
 `--device <btrfs partition>` with `--inherit @<root>` installs Tumbleweed from a live system that
 does not run from that filesystem. `--pull-from <repository>` pulls an image from a plain-HTTP
 registry mirror; the new root still updates from the locked repository.
+
+### CachyOS beside the running root
+
+`sudo fspec switch --distro cachyos --host <host>` installs the host's `cachyos(...)` into
+`@cachyos` from any running root that has podman, Tumbleweed say. It inherits the running root's
+identity and users, takes no `--inherit` or `--device`, and leaves boot with the running root
+until you run `fspec switch --adopt-boot` from CachyOS.
+
+1. pacman runs in `docker.io/cachyos/cachyos-v3` (`cachyos-v4` for `"v4"` and `"znver4"`,
+   `cachyos` without `march`) with the new root at `/mnt`, and installs `base`, `dracut`,
+   `linux-firmware`, the network, ssh and tailscale packages, the keyring and the mirrorlists,
+   using the `pacman.conf` that apply keeps. No kernel: the spec's apply installs the one it
+   declares, so a signed kernel such as `linux-cachyos-eac` is not joined by an unsigned one.
+2. fspec's files go in: `/etc/pacman.conf`, the ESP sync, `/etc/fspec/initrd-sync.sh`, and the
+   pacman hook `/etc/pacman.d/hooks/95-fspec-esp-sync.hook`.
+3. Chrooted from the container, it populates the root's keyring, enables the services and
+   creates `/.snapshots` as a nested subvolume.
+4. fspec and the spec are copied in, the ESP is bound at the root's `/boot/efi`, and
+   `fspec apply --local --scope system` runs chrooted in the root. Its packages install there,
+   kernel included.
+5. The ESP sync writes the entries: `cachyos-<kernel>+3.conf`, titled from CachyOS's
+   `PRETTY_NAME`, so `loader.conf`'s `preferred` can pick them by the `cachyos-` prefix.
+
+CachyOS's kernels build their initramfs with mkinitcpio's pacman hook. A CachyOS root fspec
+installs builds `/boot/initrd-<kernel>` with dracut instead, so the dracut modules and config a
+spec ships work on Tumbleweed and CachyOS alike. The pacman hook runs after every transaction that
+touches `/usr/lib/modules`, dracut or firmware: it rebuilds every kernel's initrd, drops those of
+removed kernels, then runs the ESP sync. The sync copies each kernel to the ESP byte for byte, so
+a kernel CachyOS signed keeps its signature as the only one. Boot counting, the trial options and
+the blessing are the same as for Tumbleweed.
 
 ## Convert a classic machine to an image
 
@@ -627,7 +660,7 @@ On a bootc root, set the default entry by hand.
 **`--beside installs the host's image with --to-image, or a host that declares tumbleweed()`**
 
 `--beside` without `--to-image` installs Tumbleweed only. For another classic distro, use
-`--distro`.
+`--distro`; for CachyOS, `--distro cachyos` installs beside the running root.
 
 **`<device> is smaller than 16 GiB, too small for a 2 GiB ESP and a root`**
 

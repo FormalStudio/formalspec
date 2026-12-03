@@ -40,7 +40,7 @@ pub fn manager_of_os_release(text: &str) -> Option<&'static str> {
         "fedora" | "rhel" | "centos" => Some("dnf"),
         "suse" | "opensuse" | "sles" => Some("zypper"),
         i if i.starts_with("opensuse") => Some("zypper"),
-        "arch" => Some("pacman"),
+        "arch" | "cachyos" => Some("pacman"),
         "void" => Some("xbps"),
         "aerynos" => Some("moss"),
         _ => None,

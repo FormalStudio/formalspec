@@ -541,6 +541,15 @@ fn mac_<'v>(args: UnpackTuple<Value<'v>>, kwargs: Value<'v>) -> anyhow::Result<R
 
 fn distro_(distro: &str, default_init: &str, kwargs: Value) -> anyhow::Result<Resource_> {
     let mut map = fields(distro, &[], &[], kwargs)?;
+    match map.get("march") {
+        Some(_) if distro != "cachyos" => bail!("{distro}(): march is for cachyos()"),
+        Some(Json::String(m)) if fspec_core::cachyos::MARCHES.contains(&m.as_str()) => {}
+        Some(Json::Null) | None => {}
+        Some(other) => bail!(
+            "cachyos(): march takes one of {} or None, got {other}",
+            fspec_core::cachyos::MARCHES.map(|m| format!("\"{m}\"")).join(", ")
+        ),
+    }
     map.insert("kind".into(), "distro".into());
     map.insert("distro".into(), distro.into());
     map.entry("init").or_insert_with(|| default_init.into());
@@ -1024,6 +1033,10 @@ fn builtins(builder: &mut GlobalsBuilder) {
 
     fn tumbleweed<'v>(#[starlark(kwargs)] kwargs: Value<'v>) -> anyhow::Result<Resource_> {
         distro_("opensuse-tumbleweed", "systemd", kwargs)
+    }
+
+    fn cachyos<'v>(#[starlark(kwargs)] kwargs: Value<'v>) -> anyhow::Result<Resource_> {
+        distro_("cachyos", "systemd", kwargs)
     }
 
     fn repo<'v>(

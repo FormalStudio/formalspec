@@ -363,6 +363,31 @@ sh /etc/fspec/esp-sync.sh / /boot/efi {name}
     (files, script)
 }
 
+/// What one distro brings to a root [`beside_root`] installs.
+pub(crate) struct Distro<'a> {
+    /// The container its package manager runs from, with the new root at `/mnt`.
+    pub image: &'a str,
+    /// Written into the new root before the bootstrap.
+    pub before: Vec<(String, String)>,
+    /// Directories the bootstrap writes into.
+    pub dirs: Vec<&'a str>,
+    /// The `sh -c` script that installs the base system, and its arguments.
+    pub bootstrap: &'a str,
+    pub args: Vec<String>,
+    /// Written into the new root after the bootstrap, beside the boot files every such root gets.
+    pub files: Vec<(String, String, bool)>,
+    /// Runs chrooted in the new root once the files are in.
+    pub configure: &'a str,
+}
+
+/// A root [`beside_root`] installs, whichever distro it holds.
+pub(crate) struct Root<'a> {
+    pub name: &'a str,
+    pub inherit: &'a str,
+    pub users: &'a [String],
+    pub kernel_args: &'a [String],
+}
+
 /// Bootstrap openSUSE Tumbleweed into a new subvolume `@<name>` beside the other roots of the btrfs
 /// filesystem of `m`, from a live system or from one of those roots. zypper runs from the official
 /// container against the mounted subvolume, so Tumbleweed's own rpm writes the rpmdb. The root
@@ -370,7 +395,37 @@ sh /etc/fspec/esp-sync.sh / /boot/efi {name}
 /// three tries; a zypp plugin and a boot-time unit keep them current. `loader.conf`, the other
 /// roots' entries and the EFI variables stay as they are.
 pub fn tumbleweed(paths: &Paths, m: &Machine, t: &Tumbleweed) -> Result<Plan> {
-    let name = t.name;
+    if t.snapshot.len() != 8 || !t.snapshot.chars().all(|c| c.is_ascii_digit()) {
+        bail!("--snapshot takes a Tumbleweed snapshot date like 20261020, not `{}`", t.snapshot);
+    }
+    let distro = Distro {
+        image: TUMBLEWEED_IMAGE,
+        // The repos `fspec apply` keeps at the locked snapshot, so the root starts without drift.
+        before: SNAPSHOT_REPOS
+            .iter()
+            .map(|(alias, path)| (format!("etc/zypp/repos.d/{alias}.repo"), snapshot_repo(alias, path)))
+            .collect(),
+        dirs: vec!["etc/zypp/vars.d"],
+        bootstrap: BOOTSTRAP,
+        args: [t.snapshot, SNAPSHOT_VAR].into_iter().chain(PACKAGES).map(String::from).collect(),
+        files: vec![("usr/lib/zypp/plugins/commit/fspec-esp-sync".into(), zypp_plugin(t.name), true)],
+        configure: CONFIGURE,
+    };
+    let root = Root { name: t.name, inherit: t.inherit, users: &t.users, kernel_args: t.kernel_args };
+    beside_root(paths, m, &root, distro, |_, _, _| {})
+}
+
+/// Installs `d` into a new subvolume `@<name>` beside the other roots, with its kernels on the ESP
+/// under fspec's ESP sync. `after` adds steps once the root is configured, given the plan, the
+/// mounted root and the ESP, before the sync writes the entries.
+pub(crate) fn beside_root(
+    paths: &Paths,
+    m: &Machine,
+    r: &Root,
+    d: Distro,
+    after: impl FnOnce(&mut Plan, &str, &str),
+) -> Result<Plan> {
+    let name = r.name;
     valid_name(name)?;
     if m.firmware != Firmware::Efi {
         bail!("this machine booted through BIOS; --beside boots the new root through systemd-boot on the ESP");
@@ -378,10 +433,7 @@ pub fn tumbleweed(paths: &Paths, m: &Machine, t: &Tumbleweed) -> Result<Plan> {
     if m.fstype != "btrfs" {
         bail!("the filesystem is {}; --beside puts the new root in a btrfs subvolume", m.fstype);
     }
-    if t.snapshot.len() != 8 || !t.snapshot.chars().all(|c| c.is_ascii_digit()) {
-        bail!("--snapshot takes a Tumbleweed snapshot date like 20261020, not `{}`", t.snapshot);
-    }
-    let from = t.inherit;
+    let from = r.inherit;
     if !from.starts_with('@') || from.contains('/') || from.contains("..") {
         bail!("--inherit takes a top-level subvolume like @nixos, not `{from}`");
     }
@@ -425,7 +477,7 @@ pub fn tumbleweed(paths: &Paths, m: &Machine, t: &Tumbleweed) -> Result<Plan> {
         true,
         format!("{source} holds no root to inherit from"),
     );
-    for u in &t.users {
+    for u in r.users {
         plan.expect(
             Cmd::new("grep").args(["-q", &format!("^{u}:")]).arg(format!("{source}/etc/passwd")),
             true,
@@ -458,7 +510,7 @@ pub fn tumbleweed(paths: &Paths, m: &Machine, t: &Tumbleweed) -> Result<Plan> {
     // A boot that fails in the initrd reboots instead of waiting at a shell, so the next try or the
     // next entry gets its turn.
     options.extend(["panic=10", "rd.shell=0", "rd.emergency=reboot"].map(String::from));
-    options.extend(t.kernel_args.iter().cloned());
+    options.extend(r.kernel_args.iter().cloned());
     plan.run(Cmd::new("sh").args(["-c", CMDLINE, "sh", &esp_dir, from, &at("etc/kernel/cmdline")]).args(&options));
     write(
         &mut plan,
@@ -466,17 +518,18 @@ pub fn tumbleweed(paths: &Paths, m: &Machine, t: &Tumbleweed) -> Result<Plan> {
         // Built in a container, host-only detection would describe the wrong machine.
         "hostonly=\"no\"\nadd_dracutmodules+=\" btrfs \"\n".into(),
     );
-    // The repos `fspec apply` keeps at the locked snapshot, so the root starts without drift.
-    for (alias, path) in SNAPSHOT_REPOS {
-        write(&mut plan, &format!("etc/zypp/repos.d/{alias}.repo"), snapshot_repo(alias, path));
+    for (path, text) in d.before {
+        write(&mut plan, &path, text);
     }
-    plan.run(Cmd::new("mkdir").arg("-p").arg(at("etc/zypp/vars.d")));
+    for dir in d.dirs {
+        plan.run(Cmd::new("mkdir").arg("-p").arg(at(dir)));
+    }
     plan.run(
         Cmd::new("podman")
             .args(["run", "--rm", "--privileged", "--network", "host", "-v"])
             .arg(format!("{root}:/mnt"))
-            .args([TUMBLEWEED_IMAGE, "sh", "-c", BOOTSTRAP, "sh", t.snapshot, SNAPSHOT_VAR])
-            .args(PACKAGES),
+            .args([d.image, "sh", "-c", d.bootstrap, "sh"])
+            .args(&d.args),
     );
 
     let mut fstab = format!("UUID={uuid} / btrfs subvol={new},{BTRFS_OPTS} 0 0\n");
@@ -490,7 +543,6 @@ pub fn tumbleweed(paths: &Paths, m: &Machine, t: &Tumbleweed) -> Result<Plan> {
         ("etc/fstab", fstab, false),
         ("etc/fspec/esp-sync.sh", ESP_SYNC.to_string(), false),
         ("etc/fspec/boot-guard.sh", GUARD.to_string(), false),
-        ("usr/lib/zypp/plugins/commit/fspec-esp-sync", zypp_plugin(name), true),
         ("etc/systemd/system/fspec-esp-sync.service", sync_service(name), false),
         ("etc/systemd/system/fspec-esp-sync.path", ESP_SYNC_PATH.to_string(), false),
         ("etc/systemd/system/systemd-bless-boot.service.d/fspec.conf", bless_dropin(name), false),
@@ -499,13 +551,14 @@ pub fn tumbleweed(paths: &Paths, m: &Machine, t: &Tumbleweed) -> Result<Plan> {
         ("etc/systemd/system/fspec-boot-deadline.timer", deadline_timer(), false),
         ("etc/systemd/system/fspec-boot-deadline.service", DEADLINE_SERVICE.to_string(), false),
         ("etc/systemd/system.conf.d/fspec-watchdog.conf", WATCHDOG.to_string(), false),
-        // Not NixOS's swapfile: a Tumbleweed boot would overwrite a hibernated NixOS's image.
+        // Not NixOS's swapfile: this root's boot would overwrite a hibernated NixOS's image.
         ("etc/systemd/zram-generator.conf", "[zram0]\nzram-size = min(ram / 2, 4096)\n".into(), false),
-    ];
-    for (path, text, exec) in files {
-        write(&mut plan, path, text);
+    ]
+    .map(|(p, text, exec)| (p.to_string(), text, exec));
+    for (path, text, exec) in files.into_iter().chain(d.files) {
+        write(&mut plan, &path, text);
         if exec {
-            plan.run(Cmd::new("chmod").arg("755").arg(at(path)));
+            plan.run(Cmd::new("chmod").arg("755").arg(at(&path)));
         }
     }
     plan.run(Cmd::new("mkdir").arg("-p").arg(at("boot/efi")));
@@ -520,19 +573,20 @@ pub fn tumbleweed(paths: &Paths, m: &Machine, t: &Tumbleweed) -> Result<Plan> {
     plan.run(
         Cmd::new("sh")
             .args(["-c", WITH_HOME, "sh", INHERIT, &top, &home, &source, &root, &at("etc"), &at("var")])
-            .args(t.users.iter().map(String::as_str)),
+            .args(r.users.iter().map(String::as_str)),
     );
     plan.run(
         Cmd::new("podman")
             .args(["run", "--rm", "--privileged", "--network", "none", "-v"])
             .arg(format!("{root}:/mnt"))
-            .args([TUMBLEWEED_IMAGE, "sh", "-c"])
+            .args([d.image, "sh", "-c"])
             .arg(
                 "set -eu; mount --rbind /dev /mnt/dev; mount -t proc proc /mnt/proc; mount -t sysfs sysfs /mnt/sys; \
                  mount -t tmpfs tmpfs /mnt/run; exec chroot /mnt sh -c \"$1\"",
             )
-            .args(["sh", CONFIGURE]),
+            .args(["sh", d.configure]),
     );
+    after(&mut plan, &root, &esp_dir);
     plan.run(Cmd::new("sh").arg(at("etc/fspec/esp-sync.sh")).arg(&root).arg(&esp_dir).arg(name));
     Ok(plan.private(&s(&work)))
 }

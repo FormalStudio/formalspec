@@ -234,7 +234,7 @@ fn write(plan: &mut Plan, path: &str, text: String, exec: bool) {
 }
 
 /// `cmd` run inside `root` with chroot.
-fn in_root(root: &str, cmd: Cmd) -> Cmd {
+pub(crate) fn in_root(root: &str, cmd: Cmd) -> Cmd {
     Cmd::new("chroot")
         .arg(root)
         .arg(&cmd.program)
@@ -274,10 +274,7 @@ pub(crate) fn install_root(
         write(plan, &format!("{root}{}", cmdline_file(d)), format!("{options}\n"), false);
     }
     bootstrap.into_iter().for_each(|c| plan.run(c));
-    let resolv = r#"src=$1; stub=; if [ -r "$src" ]; then while read -r k v _; do [ "$k" = nameserver ] && [ "$v" = 127.0.0.53 ] && stub=1; done <"$src"; fi; if [ -n "$stub" ] && [ -s "$2" ]; then src=$2; fi; rm -f "$3"; cp -L "$src" "$3""#;
-    plan.run(
-        Cmd::new("sh").args(["-c", resolv, "sh", &src.resolv, &src.resolved]).arg(format!("{root}/etc/resolv.conf")),
-    );
+    copy_resolv(plan, src, root);
     write(plan, &format!("{root}/etc/fstab"), fstab(layout, d), false);
     if let Some(luks) = layout.btrfs().and_then(|b| b.luks.as_ref()) {
         let opts = if matches!(d, "debian" | "ubuntu") { "luks,discard,initramfs" } else { "luks,discard" };
@@ -330,11 +327,7 @@ pub(crate) fn install_root(
     let place = r#"mkdir -p "$(readlink -f /usr/local)/bin" && mv /fspec.new /usr/local/bin/fspec"#;
     plan.run(in_root(root, Cmd::new("sh").args(["-c", place])));
     plan.run(Cmd::new("cp").arg("-a").arg(format!("{}/.", s(t.spec_dir))).arg(&spec_copy));
-    let apply = Cmd::new("/usr/local/bin/fspec")
-        .arg("--spec")
-        .arg(format!("/var/lib/fspec/spec/{}", t.spec_file))
-        .args(["apply", "--local", "--scope", "system", "--host", t.host])
-        .args(t.skip_undecryptable_secrets.then_some("--skip-undecryptable-secrets"));
+    let apply = apply_cmd(t);
     if let Some(sh) = upgrade(d, t.arch, boot, luks) {
         plan.run(in_root(root, Cmd::new("sh").args(["-c", &sh])));
     }
@@ -344,7 +337,25 @@ pub(crate) fn install_root(
     Ok(())
 }
 
-fn bind(plan: &mut Plan, from: &str, to: &str) {
+/// The new root's resolver config: the running system's, or the upstream servers behind its
+/// systemd-resolved stub, which the new root does not run while it is being installed.
+pub(crate) fn copy_resolv(plan: &mut Plan, src: &Sources, root: &str) {
+    let resolv = r#"src=$1; stub=; if [ -r "$src" ]; then while read -r k v _; do [ "$k" = nameserver ] && [ "$v" = 127.0.0.53 ] && stub=1; done <"$src"; fi; if [ -n "$stub" ] && [ -s "$2" ]; then src=$2; fi; rm -f "$3"; cp -L "$src" "$3""#;
+    plan.run(
+        Cmd::new("sh").args(["-c", resolv, "sh", &src.resolv, &src.resolved]).arg(format!("{root}/etc/resolv.conf")),
+    );
+}
+
+/// The first apply of the spec inside the new root, with fspec and the spec copied in.
+pub(crate) fn apply_cmd(t: &Target) -> Cmd {
+    Cmd::new("/usr/local/bin/fspec")
+        .arg("--spec")
+        .arg(format!("/var/lib/fspec/spec/{}", t.spec_file))
+        .args(["apply", "--local", "--scope", "system", "--host", t.host])
+        .args(t.skip_undecryptable_secrets.then_some("--skip-undecryptable-secrets"))
+}
+
+pub(crate) fn bind(plan: &mut Plan, from: &str, to: &str) {
     plan.run(Cmd::new("mkdir").arg("-p").arg(to));
     plan.run(Cmd::new("mount").arg("--rbind").arg(from).arg(to));
     plan.run(Cmd::new("mount").arg("--make-rslave").arg(to));

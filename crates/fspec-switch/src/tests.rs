@@ -5,8 +5,9 @@ use fspec_core::runner::{Output, RecordingRunner};
 use serde_json::json;
 
 use crate::{
-    Beside, Btrfs, Facts, Firmware, Ids, Init, Kind, Layout, Leftovers, Machine, Part, Target, Tumbleweed, adopt_boot,
-    assumed, beside, classify, forget, init, migrate, reset_var, switch_distro, to_image, tumbleweed,
+    Beside, Btrfs, Cachyos, Facts, Firmware, Ids, Init, Kind, Layout, Leftovers, Machine, Part, Target, Tumbleweed,
+    adopt_boot, assumed, beside, cachyos, classify, forget, init, migrate, reset_var, switch_distro, to_image,
+    tumbleweed,
 };
 
 const UUID: &str = "1111-aaaa";
@@ -1526,6 +1527,64 @@ fn tumbleweed_uses_the_mounted_esp_and_checks_its_input() {
     let err = |t: &Tumbleweed| tumbleweed(&paths(), &nixos(), t).unwrap_err().to_string();
     assert!(err(&tw("2026-10-20")).contains("snapshot date like 20261020"));
     assert!(err(&Tumbleweed { inherit: "nixos", ..tw("20261020") }).contains("top-level subvolume"));
+}
+
+#[test]
+fn cachyos_bootstraps_beside_tumbleweed_and_applies_the_spec_without_taking_boot() {
+    let m = tumbleweed_beside_nixos();
+    let args = ["lockdown=integrity".to_string()];
+    let t = target("cachyos");
+    let c = Cachyos {
+        name: "cachyos",
+        march: Some("v3"),
+        inherit: "@tumbleweed",
+        users: vec!["kyan".into()],
+        kernel_args: &args,
+        target: &t,
+    };
+    let plan = cachyos(&paths(), &m, &c).unwrap();
+    let lines = plan.lines();
+    let root = "/r/run/fspec/switch/cachyos";
+    assert!(lines.contains(&format!("mount -o subvol=@cachyos,noatime,compress=zstd:1 UUID={UUID} {root}")));
+    let cmdline = lines.iter().find(|l| l.contains(&format!("{root}/etc/kernel/cmdline root="))).unwrap();
+    assert!(cmdline.ends_with("rd.emergency=reboot lockdown=integrity"), "{cmdline}");
+    let bootstrap = position(&lines, &format!("podman run --rm --privileged --network host -v {root}:/mnt"));
+    assert!(lines[bootstrap].contains("docker.io/cachyos/cachyos-v3:latest"), "{}", lines[bootstrap]);
+    assert!(
+        lines[bootstrap].ends_with(" git ca-certificates cachyos-keyring cachyos-mirrorlist cachyos-v3-mirrorlist")
+    );
+    assert!(!lines[bootstrap].contains("linux-cachyos"), "the spec picks the kernel: {}", lines[bootstrap]);
+    assert!(position(&lines, &format!("tee {root}/etc/dracut.conf.d/50-fspec.conf")) < bootstrap);
+    let conf = position(&lines, &format!("tee {root}/etc/pacman.conf"));
+    assert!(bootstrap < conf);
+    assert_eq!(stdin_of(&plan, &format!("tee {root}/etc/pacman.conf")), fspec_core::cachyos::pacman_conf(Some("v3")));
+    assert_eq!(stdin_of(&plan, &format!("tee {root}/etc/fspec/initrd-sync.sh")), crate::CACHYOS_INITRD_SYNC);
+    let hook = stdin_of(&plan, &format!("tee {root}/etc/pacman.d/hooks/95-fspec-esp-sync.hook"));
+    assert!(hook.contains("Exec = /bin/sh /etc/fspec/initrd-sync.sh / /boot/efi cachyos\n"), "{hook}");
+    assert!(hook.contains("Target = usr/lib/modules/*\n"), "{hook}");
+    assert!(!lines.iter().any(|l| l.contains("zypp")));
+
+    let configure = position(&lines, &format!("podman run --rm --privileged --network none -v {root}:/mnt"));
+    assert!(lines[configure].contains("docker.io/cachyos/cachyos-v3:latest"));
+    let esp = position(&lines, &format!("mount --rbind /r/boot/efi {root}/boot/efi"));
+    let apply =
+        position(&lines, &format!("chroot {root} /usr/local/bin/fspec --spec /var/lib/fspec/spec/spec.star apply"));
+    let sync = position(&lines, &format!("sh {root}/etc/fspec/esp-sync.sh {root} /r/boot/efi cachyos"));
+    assert!(configure < esp && esp < apply && apply < sync, "{lines:#?}");
+    assert!(lines.contains(&format!("cp /usr/bin/fspec {root}/usr/local/bin/fspec")));
+    assert!(lines.contains(&format!("cp -a /work/spec/. {root}/var/lib/fspec/spec")));
+    // The running root keeps boot until `switch --adopt-boot`.
+    assert!(!lines.iter().any(|l| l.contains("loader.conf") || l.contains("bootctl") || l.contains("efibootmgr")));
+
+    for script in [crate::cachyos::BOOTSTRAP, crate::cachyos::CONFIGURE, crate::CACHYOS_INITRD_SYNC] {
+        let out = std::process::Command::new("sh").args(["-n", "-c", script]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    let generic = cachyos(&paths(), &m, &Cachyos { march: None, ..c }).unwrap().lines();
+    assert!(generic.iter().any(|l| l.contains("docker.io/cachyos/cachyos:latest")));
+    let err = cachyos(&paths(), &m, &Cachyos { march: Some("v2"), users: vec![], ..c }).unwrap_err();
+    assert!(err.to_string().contains("march takes one of v3, v4, znver4"), "{err}");
 }
 
 fn tw_kernel(root: &Path, k: &str) {

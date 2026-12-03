@@ -1,14 +1,14 @@
 //! Pins for `dnf`, `pacman`, `apt` and `xbps` packages: the exact package file per platform.
 //! The machine running `fspec update` asks its own package manager when it is the right distro
-//! and arch. Otherwise Arch and Void repo metadata is read over HTTP; Fedora and Debian have no
-//! metadata simple enough to parse here, so those platforms stay name-only.
+//! and arch. Otherwise Arch, CachyOS and Void repo metadata is read over HTTP; Fedora and Debian
+//! have no metadata simple enough to parse here, so those platforms stay name-only.
 
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 
 use anyhow::{Context, Result, anyhow, bail};
 use fspec_core::lock::{Artifact, LockedPkg};
-use fspec_core::resource::{DistroPkgs, Source};
+use fspec_core::resource::{DistroPkgs, Host, Source, System};
 use fspec_core::runner::Cmd;
 
 use crate::Cx;
@@ -17,6 +17,32 @@ use crate::hash::{sri, sri_from_digest};
 const ARCH_MIRROR: &str = "https://geo.mirror.pkgbuild.com";
 const ARCH_REPOS: [&str; 2] = ["core", "extra"];
 const VOID_MIRROR: &str = "https://repo-default.voidlinux.org/current";
+
+/// The pacman repos a host installs from: Arch's, or CachyOS's ahead of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PacmanRepos {
+    #[default]
+    Arch,
+    Cachyos {
+        march: Option<String>,
+    },
+}
+
+impl PacmanRepos {
+    pub fn of(host: &Host) -> PacmanRepos {
+        match &host.system {
+            Some(System::Distro(d)) if d.distro == "cachyos" => PacmanRepos::Cachyos { march: d.march.clone() },
+            _ => PacmanRepos::Arch,
+        }
+    }
+
+    fn distro(&self) -> &'static str {
+        match self {
+            PacmanRepos::Arch => "arch",
+            PacmanRepos::Cachyos { .. } => "cachyos",
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Family {
@@ -37,10 +63,10 @@ impl Family {
         }
     }
 
-    fn runs_on(self, distro: &str) -> bool {
+    fn runs_on(self, distro: &str, repos: &PacmanRepos) -> bool {
         match self {
             Family::Dnf => distro == "fedora",
-            Family::Pacman => distro == "arch",
+            Family::Pacman => distro == repos.distro(),
             Family::Apt => matches!(distro, "debian" | "ubuntu"),
             Family::Xbps => distro == "void",
         }
@@ -55,20 +81,28 @@ struct Found {
     hash: Option<String>,
 }
 
-pub fn resolve(source: &Source, name: &str, platforms: &[String], cx: &Cx, out: &mut LockedPkg) -> Result<()> {
+pub fn resolve(
+    source: &Source,
+    name: &str,
+    platforms: &[String],
+    repos: &PacmanRepos,
+    cx: &Cx,
+    out: &mut LockedPkg,
+) -> Result<()> {
     let Some((fam, d)) = Family::of(source) else { bail!("{source} is not a distro source") };
     let names = if d.names.is_empty() { vec![name.to_string()] } else { d.names.clone() };
     // The lock holds one artifact per package, so a multi-name package installs by name.
     let [pkg] = names.as_slice() else { return Ok(()) };
     for platform in platforms {
         let Some((arch, "linux")) = platform.split_once('-') else { continue };
-        let found = if cx.local.0 == *platform && fam.runs_on(&cx.local.1) {
+        let found = if cx.local.0 == *platform && fam.runs_on(&cx.local.1, repos) {
             Some(query(fam, pkg, cx)?)
         } else {
-            match fam {
-                Family::Pacman => arch_db(pkg, arch, cx)?,
-                Family::Xbps => void_index(pkg, arch, cx)?,
-                Family::Dnf | Family::Apt => None,
+            match (fam, repos) {
+                (Family::Pacman, PacmanRepos::Arch) => arch_db(pkg, arch, cx)?,
+                (Family::Pacman, PacmanRepos::Cachyos { march }) => cachyos_db(pkg, arch, march.as_deref(), cx)?,
+                (Family::Xbps, _) => void_index(pkg, arch, cx)?,
+                (Family::Dnf | Family::Apt, _) => None,
             }
         };
         let Some(f) = found else { continue };
@@ -181,14 +215,46 @@ fn tar_files(bytes: Vec<u8>, keep: impl Fn(&str) -> bool) -> Result<BTreeMap<Str
     Ok(files)
 }
 
-/// The sync database of an Arch repo: one `<name>-<version>/desc` per package.
+/// The package in Arch's repos.
 fn arch_db(name: &str, arch: &str, cx: &Cx) -> Result<Option<Found>> {
     // Official mirrors carry x86_64 only; Arch Linux ARM has its own mirrors and keys.
     if arch != "x86_64" {
         return Ok(None);
     }
-    for repo in ARCH_REPOS {
-        let dir = format!("{ARCH_MIRROR}/{repo}/os/{arch}");
+    let repos: Vec<(String, &str)> = ARCH_REPOS.iter().map(|r| (format!("{ARCH_MIRROR}/{r}/os/{arch}"), *r)).collect();
+    match pacman_db(name, &repos, cx)? {
+        Some(f) => Ok(Some(f)),
+        None => bail!("{name} is in neither the core nor the extra repo of {ARCH_MIRROR}"),
+    }
+}
+
+/// The package in the first of a `cachyos()` host's repos that has it, in `pacman.conf`'s order:
+/// CachyOS's builds of a package win over Arch's.
+fn cachyos_db(name: &str, arch: &str, march: Option<&str>, cx: &Cx) -> Result<Option<Found>> {
+    if arch != "x86_64" {
+        return Ok(None);
+    }
+    let all = fspec_core::cachyos::repos(march);
+    let repos: Vec<(String, &str)> = all
+        .iter()
+        .map(|r| match &r.dir {
+            Some(dir) => (format!("{}/{dir}", fspec_core::cachyos::MIRROR), r.name.as_str()),
+            None => (format!("{ARCH_MIRROR}/{}/os/{arch}", r.name), r.name.as_str()),
+        })
+        .collect();
+    match pacman_db(name, &repos, cx)? {
+        Some(f) => Ok(Some(f)),
+        None => {
+            let names: Vec<&str> = repos.iter().map(|(_, r)| *r).collect();
+            bail!("{name} is in none of the repos of a cachyos() host: {}", names.join(", "))
+        }
+    }
+}
+
+/// The package in the first of `repos` (directory, repo name) whose sync database lists it: one
+/// `<name>-<version>/desc` per package.
+fn pacman_db(name: &str, repos: &[(String, &str)], cx: &Cx) -> Result<Option<Found>> {
+    for (dir, repo) in repos {
         let url = format!("{dir}/{repo}.db");
         let descs =
             tar_files(cx.fetch.get(&url)?, |p| p.ends_with("/desc")).with_context(|| format!("reading {url}"))?;
@@ -205,7 +271,7 @@ fn arch_db(name: &str, arch: &str, cx: &Cx) -> Result<Option<Found>> {
             return Ok(Some(Found { version: version.into(), url: format!("{dir}/{file}"), hash }));
         }
     }
-    bail!("{name} is in neither the core nor the extra repo of {ARCH_MIRROR}")
+    Ok(None)
 }
 
 /// `%KEY%` headers followed by their first value line.

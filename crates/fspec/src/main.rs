@@ -195,7 +195,7 @@ enum Command {
     Switch {
         /// Bootstrap this distro into a new btrfs root subvolume. The host's `system` must already
         /// declare it.
-        #[arg(long, value_parser = fspec_switch::DISTROS, conflicts_with_all = ["reset_var", "to_image", "adopt_boot"])]
+        #[arg(long, value_parser = fspec_switch::SWITCH_DISTROS, conflicts_with_all = ["reset_var", "to_image", "adopt_boot"])]
         distro: Option<String>,
         /// Make this root own boot: its entry becomes the default, or under GRUB it installs its
         /// own GRUB with the previous owner as a fallback. `forget` needs it.
@@ -1209,6 +1209,30 @@ fn switch(paths: &Paths, spec_path: &Path, host: &Host, opts: &Switch, release: 
         let spec_file = file_name(spec_path)?;
         let exe = std::env::current_exe()?;
         let target = fspec_switch::target(host, distro, release, spec_dir, &spec_file, &exe)?;
+        if distro == "cachyos" {
+            let Some(System::Distro(d)) = &host.system else { unreachable!("target checked the system") };
+            let m =
+                if live { fspec_switch::detect(runner.as_ref(), paths)? } else { fspec_switch::assumed(&host.name) };
+            let inherit = m.root.trim_start_matches('/').to_string();
+            let c = fspec_switch::Cachyos {
+                name: distro,
+                march: d.march.as_deref(),
+                inherit: &inherit,
+                users: host.users.iter().map(|u| u.name.clone()).collect(),
+                kernel_args: &d.kernel_args,
+                target: &target,
+            };
+            run_plan(paths, runner.as_ref(), &fspec_switch::cachyos(paths, &m, &c)?)?;
+            if live {
+                println!(
+                    "CachyOS is installed in @{distro} beside {inherit}, which keeps boot. Boot it once with \
+                     `bootctl set-oneshot {distro}-<kernel>.conf` (`bootctl list` shows the entry); it is blessed \
+                     only once sshd, and tailscale when it has state, are up, and otherwise the next boot is the \
+                     default again"
+                );
+            }
+            return Ok(());
+        }
         let m = machine(paths, runner.as_ref(), host)?;
         let plan = fspec_switch::switch_distro(paths, &m, owner(paths, runner.as_ref(), &m)?.as_deref(), &target)?;
         run_plan(paths, runner.as_ref(), &plan)?;

@@ -60,8 +60,13 @@ impl World {
     fn on(distro: &str, packages: &[&str]) -> World {
         let packages = packages.iter().map(ToString::to_string).collect();
         let tumbleweed = distro == TW;
-        let distro =
-            Distro { distro: distro.into(), init: fspec_core::facts::Init::Systemd, packages, kernel_args: vec![] };
+        let distro = Distro {
+            distro: distro.into(),
+            init: fspec_core::facts::Init::Systemd,
+            packages,
+            kernel_args: vec![],
+            march: None,
+        };
         let mut w = World::new("x86_64-linux", Some(System::Distro(distro)));
         if tumbleweed {
             w.lock.zypper.insert("h".into(), LockedZypper { snapshot: "20261018".into() });
@@ -791,6 +796,7 @@ fn dnf_is_left_to_the_image_on_image_hosts() {
             init: fspec_core::facts::Init::Systemd,
             packages: vec![],
             kernel_args: vec![],
+            march: None,
         })),
     );
     assert!(!DnfBackend.handles(&arch.cx(Scope::System), &dnf("htop", &[], "pinned").resource));
@@ -1092,6 +1098,7 @@ fn distro_res(distro: &str, packages: &[&str]) -> Desired {
             init: fspec_core::facts::Init::Systemd,
             packages,
             kernel_args: vec![],
+            march: None,
         }),
         owner: None,
     }
@@ -1452,8 +1459,13 @@ fn tumbleweed_without_a_pin_asks_for_fspec_update() {
 
 #[test]
 fn aarch64_tumbleweed_keeps_the_rolling_ports_repos() {
-    let distro =
-        Distro { distro: TW.into(), init: fspec_core::facts::Init::Systemd, packages: vec![], kernel_args: vec![] };
+    let distro = Distro {
+        distro: TW.into(),
+        init: fspec_core::facts::Init::Systemd,
+        packages: vec![],
+        kernel_args: vec![],
+        march: None,
+    };
     let w = World::new("aarch64-linux", Some(System::Distro(distro)));
     w.apply(Scope::System, &[distro_res(TW, &[])]).unwrap();
     assert!(!w.take().iter().any(|l| l.contains("dist-upgrade") || l.contains("modifyrepo")));
@@ -1715,8 +1727,124 @@ fn a_bang_name_swaps_out_a_conflicting_package_and_a_failed_apply_keeps_the_swap
         "{lines:#?}"
     );
 
-    let err = World::on("arch", &[]).apply(Scope::System, &[distro_res("arch", &["!x"])]).unwrap_err();
-    assert!(format!("{err:#}").contains("zypper syntax"), "{err:#}");
+    let err = World::on("fedora", &[]).apply(Scope::System, &[distro_res("fedora", &["!x"])]).unwrap_err();
+    assert!(format!("{err:#}").contains("for zypper and pacman distros"), "{err:#}");
+}
+
+#[test]
+fn a_bang_name_on_pacman_goes_before_the_package_that_replaces_it() {
+    let w = World::on("arch", &[]);
+    w.answer("pacman -Q rust", 0, "rust 1:1.91.0-1");
+    w.answer("pacman -S --noconfirm --needed rustup", 1, "");
+    assert!(w.apply(Scope::System, &[distro_res("arch", &["rustup", "!rust"])]).is_err());
+    let lines: Vec<String> =
+        w.take().into_iter().filter(|l| l.starts_with("pacman -R") || l.starts_with("pacman -S")).collect();
+    assert_eq!(
+        lines,
+        [
+            "pacman -Rdd --noconfirm rust",
+            "pacman -S --noconfirm --needed rustup",
+            "pacman -S --noconfirm --needed rust"
+        ]
+    );
+
+    // With nothing to add, the removal keeps pacman's dependency check.
+    let w = World::on("arch", &["rustup"]);
+    w.apply(Scope::System, &[distro_res("arch", &["rustup"])]).unwrap();
+    w.answer("pacman -Q rust", 0, "rust 1:1.91.0-1");
+    w.take();
+    w.apply(Scope::System, &[distro_res("arch", &["rustup", "!rust"])]).unwrap();
+    assert!(w.take().contains(&"pacman -R --noconfirm rust".to_string()));
+}
+
+fn cachyos_res(packages: &[&str], march: Option<&str>) -> Desired {
+    let mut d = distro_res("cachyos", packages);
+    let Resource::Distro(distro) = &mut d.resource else { unreachable!() };
+    distro.march = march.map(String::from);
+    d
+}
+
+/// A CachyOS host with the mirrorlists its repos include.
+fn cachyos() -> World {
+    let w = World::on("cachyos", &[]);
+    for list in ["mirrorlist", "cachyos-mirrorlist", "cachyos-v3-mirrorlist"] {
+        let path = w.paths.root.join("etc/pacman.d").join(list);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "Server = https://mirror/$repo\n").unwrap();
+    }
+    w
+}
+
+#[test]
+fn cachyos_owns_pacman_conf_and_the_key_and_refreshes_before_it_installs() {
+    let w = cachyos();
+    w.answer("gpg --homedir", 2, "");
+    let want = [cachyos_res(&["linux-cachyos-eac"], Some("v3"))];
+    w.apply(Scope::System, &want).unwrap();
+    let conf = fs::read_to_string(w.paths.root.join("etc/pacman.conf")).unwrap();
+    assert_eq!(conf, fspec_core::cachyos::pacman_conf(Some("v3")));
+    let at = conf.find("[cachyos-v3]").unwrap();
+    assert!(at < conf.find("[cachyos]").unwrap() && conf.find("[cachyos]").unwrap() < conf.find("[core]").unwrap());
+    assert!(conf.contains("Architecture = auto\n") && conf.contains("[multilib]\n"));
+    let lines: Vec<String> = w.take().into_iter().filter(|l| l.starts_with("pacman")).collect();
+    assert_eq!(
+        lines[..3],
+        [
+            "pacman-key --recv-keys F3B607488DB35A47 --keyserver hkps://keyserver.ubuntu.com",
+            "pacman-key --lsign-key F3B607488DB35A47",
+            "pacman -Syu --noconfirm --needed linux-cachyos-eac cachyos-keyring cachyos-mirrorlist cachyos-v3-mirrorlist",
+        ]
+    );
+    w.forget_answers();
+    assert!(w.plan(Scope::System, &want).unwrap().changes.is_empty());
+
+    // A pkg() installs with the same refresh.
+    w.apply(Scope::System, &[want[0].clone(), FAMS[1].pkg("htop", &[])]).unwrap();
+    assert!(w.take().contains(&"pacman -Syu --noconfirm --needed htop".to_string()));
+
+    // An edited pacman.conf is drift, and the apply puts it back and moves the system onto it.
+    fs::write(w.paths.root.join("etc/pacman.conf"), "[core]\n").unwrap();
+    let plan = w.plan(Scope::System, &want).unwrap();
+    assert!(plan.to_string().contains("/etc/pacman.conf is not this fspec's"), "{plan}");
+    w.apply(Scope::System, &want).unwrap();
+    let lines = w.take();
+    assert!(lines.contains(&"pacman -Syu --noconfirm --needed".to_string()), "{lines:#?}");
+    assert_eq!(fs::read_to_string(w.paths.root.join("etc/pacman.conf")).unwrap(), conf);
+}
+
+#[test]
+fn cachyos_refuses_a_pacman_conf_whose_mirrorlist_is_missing() {
+    let w = cachyos();
+    let err = w.apply(Scope::System, &[cachyos_res(&[], Some("v4"))]).unwrap_err();
+    assert!(format!("{err:#}").contains("`pacman -S cachyos-v4-mirrorlist` installs it"), "{err:#}");
+    assert!(!w.paths.root.join("etc/pacman.conf").exists());
+}
+
+#[test]
+fn cachyos_kernel_args_rewrite_the_entries_of_a_root_switch_installed() {
+    let w = cachyos();
+    let cmdline = w.paths.root.join("etc/kernel/cmdline");
+    fs::create_dir_all(cmdline.parent().unwrap()).unwrap();
+    fs::write(&cmdline, "root=UUID=u rootflags=subvol=@cachyos rw\n").unwrap();
+    let eac = ["lockdown=integrity", "module.sig_enforce=1"];
+    let want = [with_args(cachyos_res(&[], Some("v3")), &eac)];
+    let err = w.apply(Scope::System, &want).unwrap_err();
+    assert!(format!("{err:#}").contains("fspec switch --beside"), "{err:#}");
+
+    switched(&w, fspec_switch::TUMBLEWEED_ESP_SYNC);
+    w.take();
+    w.apply(Scope::System, &want).unwrap();
+    assert_eq!(
+        fs::read_to_string(&cmdline).unwrap(),
+        "root=UUID=u rootflags=subvol=@cachyos rw lockdown=integrity module.sig_enforce=1\n"
+    );
+    let initrds = fs::read_to_string(w.paths.root.join("etc/fspec/initrd-sync.sh")).unwrap();
+    assert_eq!(initrds, fspec_switch::CACHYOS_INITRD_SYNC);
+    assert!(w.take().contains(&"systemctl start fspec-esp-sync.service".to_string()));
+    assert!(w.plan(Scope::System, &want).unwrap().changes.is_empty());
+
+    let err = World::on("arch", &[]).apply(Scope::System, &[with_args(distro_res("arch", &[]), &eac)]).unwrap_err();
+    assert!(format!("{err:#}").contains("kernel_args are for tumbleweed() and cachyos()"), "{err:#}");
 }
 
 #[test]

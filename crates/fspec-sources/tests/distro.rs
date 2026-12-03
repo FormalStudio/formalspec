@@ -2,7 +2,7 @@ use fspec_core::fetch::MapFetch;
 use fspec_core::lock::LockedPkg;
 use fspec_core::resource::Pkg;
 use fspec_core::runner::{Output, RecordingRunner};
-use fspec_sources::{Cx, resolve};
+use fspec_sources::{Cx, PacmanRepos, resolve, resolve_from};
 use serde_json::json;
 
 const HELLO_HEX: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
@@ -131,6 +131,49 @@ fn pacman_falls_back_to_the_mirror_database_off_arch() {
 
     let err = resolve_on(&pkg("pacman", "nothere", &[]), &["x86_64-linux"], &cx).unwrap_err().to_string();
     assert!(err.contains("neither the core nor the extra repo"), "{err}");
+}
+
+#[test]
+fn a_cachyos_host_takes_cachyos_builds_ahead_of_arch_ones() {
+    let m = "https://mirror.cachyos.org/repo";
+    let eac = arch_db(&[("linux-cachyos-eac-7.3.7-2", &desc("linux-cachyos-eac", "7.3.7-2"))]);
+    let empty = arch_db(&[]);
+    let extra = arch_db(&[("htop-3.4.1-1", &desc("htop", "3.4.1-1"))]);
+    let fetch = MapFetch::default()
+        .with(&format!("{m}/x86_64_v3/cachyos-v3/cachyos-v3.db"), empty.clone())
+        .with(&format!("{m}/x86_64_v3/cachyos-core-v3/cachyos-core-v3.db"), empty.clone())
+        .with(&format!("{m}/x86_64_v3/cachyos-extra-v3/cachyos-extra-v3.db"), eac)
+        .with(&format!("{m}/x86_64/cachyos/cachyos.db"), empty.clone())
+        .with("https://geo.mirror.pkgbuild.com/core/os/x86_64/core.db", empty)
+        .with("https://geo.mirror.pkgbuild.com/extra/os/x86_64/extra.db", extra);
+    let file = format!("{m}/x86_64_v3/cachyos-extra-v3/linux-cachyos-eac-7.3.7-2-x86_64.pkg.tar.zst");
+    let fetch = fetch.with(&file, "hello");
+    let runner = RecordingRunner::default();
+    answer(&runner, "pacman -Sddp", &format!("linux-cachyos-eac|7.3.7-2|{file}\n"));
+    let cx = on(&fetch, &runner, "x86_64-linux", "cachyos");
+    let cachyos = PacmanRepos::Cachyos { march: Some("v3".into()) };
+    let from = |name: &str, repos: &PacmanRepos| {
+        resolve_from(&pkg("pacman", name, &[]), &platforms(&["x86_64-linux"]), None, repos, &cx)
+    };
+
+    let locked = from("linux-cachyos-eac", &cachyos).unwrap();
+    assert_eq!(runner.lines(), ["pacman -Sddp --print-format %n|%v|%l linux-cachyos-eac"]);
+    // An Arch host never takes a CachyOS build, even from a CachyOS machine.
+    let err = from("linux-cachyos-eac", &PacmanRepos::Arch).unwrap_err().to_string();
+    assert!(err.contains("neither the core nor the extra repo"), "{err}");
+    let cx = on(&fetch, &runner, "aarch64-darwin", "macos");
+    let from = |name: &str, repos: &PacmanRepos| {
+        resolve_from(&pkg("pacman", name, &[]), &platforms(&["x86_64-linux"]), None, repos, &cx)
+    };
+    let locked_remote = from("linux-cachyos-eac", &cachyos).unwrap();
+    assert_eq!(locked_remote.version.as_deref(), Some("7.3.7-2"));
+    assert_eq!(locked_remote.artifacts["x86_64-linux"], locked.artifacts["x86_64-linux"]);
+    assert_eq!(locked_remote.artifacts["x86_64-linux"].url.as_deref(), Some(file.as_str()));
+    let htop = from("htop", &cachyos).unwrap();
+    assert_eq!(
+        htop.artifacts["x86_64-linux"].url.as_deref(),
+        Some("https://geo.mirror.pkgbuild.com/extra/os/x86_64/htop-3.4.1-1-x86_64.pkg.tar.zst")
+    );
 }
 
 #[test]

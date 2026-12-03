@@ -267,6 +267,32 @@ hosts = [host(
 }
 
 #[test]
+fn cachyos_takes_a_march_and_kernel_args() {
+    let spec = eval_str(
+        r#"
+hosts = [host(
+    name = "g815",
+    platform = "x86_64-linux",
+    system = cachyos(march = "v3", packages = ["linux-cachyos-eac", "!mkinitcpio"], kernel_args = ["lockdown=integrity"]),
+    modules = [pkg("steam", source = pacman())],
+)]
+"#,
+        &[],
+    )
+    .unwrap();
+    let Some(fspec_core::resource::System::Distro(d)) = &spec.host("g815").unwrap().system else { panic!() };
+    assert_eq!((d.distro.as_str(), d.march.as_deref()), ("cachyos", Some("v3")));
+    assert_eq!(d.packages, ["linux-cachyos-eac", "!mkinitcpio"]);
+    assert_eq!(d.kernel_args, ["lockdown=integrity"]);
+    let generic = eval_str("x = cachyos()\nhosts = []\n", &[]);
+    assert!(generic.is_ok(), "{generic:?}");
+    let err = eval_str("x = cachyos(march = \"v2\")\nhosts = []\n", &[]).unwrap_err();
+    assert!(format!("{err:#}").contains("march takes one of \"v3\", \"v4\", \"znver4\""), "{err:#}");
+    let err = eval_str("x = arch(march = \"v3\")\nhosts = []\n", &[]).unwrap_err();
+    assert!(format!("{err:#}").contains("march is for cachyos()"), "{err:#}");
+}
+
+#[test]
 fn locale_keymap_and_timezone_become_one_system_resource() {
     let spec = eval_str(
         r#"

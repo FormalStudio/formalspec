@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::family::Family;
 use crate::pkgs::{drift_names, install, live_versions, record_names, recorded_names, remove};
-use crate::{text, zypper};
+use crate::{pacman, text, zypper};
 
 /// The `packages` list of `fedora(...)`, `arch(...)`, `tumbleweed(...)` and the other classic
 /// distros, installed with that distro's package manager, and the `repo(...)` resources it
@@ -32,8 +32,18 @@ fn family(cx: &Cx) -> Result<Family> {
         .with_context(|| format!("{} has no package manager FormalSpec drives", cx.facts.distro))
 }
 
+/// The declared packages, and on CachyOS the ones its repos need: the keyring and mirrorlists.
+fn wanted(d: &Distro) -> Vec<String> {
+    let mut names = d.packages.clone();
+    if d.distro == "cachyos" {
+        let base = fspec_core::cachyos::packages(d.march.as_deref());
+        names.extend(base.into_iter().filter(|n| !d.packages.contains(n) && !d.packages.contains(&format!("!{n}"))));
+    }
+    names
+}
+
 fn recorded(e: &Entry) -> Vec<String> {
-    recorded_names(&e.record).unwrap_or_else(|| distro(&e.resource).map(|d| d.packages.clone()).unwrap_or_default())
+    recorded_names(&e.record).unwrap_or_else(|| distro(&e.resource).map(wanted).unwrap_or_default())
 }
 
 fn snapshot_path(cx: &Cx) -> String {
@@ -64,15 +74,26 @@ const REPO_SNAPSHOT: &str = "repo_snapshot";
 /// The record key for the kernel options the last apply added to `/etc/kernel/cmdline`.
 const KERNEL_ARGS: &str = "kernel_args";
 const CMDLINE: &str = "/etc/kernel/cmdline";
-/// Installed by `switch --beside`: it writes the boot entries on the ESP from `/etc/kernel/cmdline`.
+/// Installed by `switch --beside` and `switch --distro cachyos`: it writes the boot entries on the
+/// ESP from `/etc/kernel/cmdline`.
 const ESP_SYNC_UNIT: &str = "/etc/systemd/system/fspec-esp-sync.service";
 /// What that unit needs beside it. Switch wrote them once; apply keeps them at this fspec's
 /// version so a root an older fspec installed gets newer entry generation (Limine's kernel
-/// list) and reruns the sync when `/etc/fspec/limine.conf` changes.
-const ESP_SYNC_FILES: [(&str, &str); 2] = [
-    ("/etc/fspec/esp-sync.sh", fspec_switch::TUMBLEWEED_ESP_SYNC),
-    ("/etc/systemd/system/fspec-esp-sync.path", fspec_switch::TUMBLEWEED_ESP_SYNC_PATH),
-];
+/// list) and reruns the sync when `/etc/fspec/limine.conf` changes. CachyOS builds its initrds
+/// with fspec's script too.
+fn esp_sync_files(distro: &str) -> Vec<(&'static str, &'static str)> {
+    let mut files = vec![
+        ("/etc/fspec/esp-sync.sh", fspec_switch::TUMBLEWEED_ESP_SYNC),
+        ("/etc/systemd/system/fspec-esp-sync.path", fspec_switch::TUMBLEWEED_ESP_SYNC_PATH),
+    ];
+    if distro == "cachyos" {
+        files.push(("/etc/fspec/initrd-sync.sh", fspec_switch::CACHYOS_INITRD_SYNC));
+    }
+    files
+}
+
+/// The distros whose roots `fspec switch` installs with fspec's ESP sync.
+const ESP_SYNCED: [&str; 2] = ["opensuse-tumbleweed", "cachyos"];
 /// Written by the sync from `/etc/fspec/limine.conf`, so a `file` that wrote it is handed over.
 const LIMINE_CONF: &str = "/boot/efi/EFI/limine/limine.conf";
 
@@ -105,7 +126,10 @@ fn set_kernel_args(cx: &Cx, journal: &mut Journal, had: &[String], want: &[Strin
     }
     let path = cx.paths.system(CMDLINE);
     if !cx.paths.system(ESP_SYNC_UNIT).exists() {
-        bail!("kernel_args need a root that `fspec switch --beside` installed; this one has no {ESP_SYNC_UNIT}");
+        bail!(
+            "kernel_args need a root that `fspec switch --beside` or `fspec switch --distro cachyos` installed; this \
+             one has no {ESP_SYNC_UNIT}"
+        );
     }
     let line = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let next = merge_cmdline(line.trim(), had, want);
@@ -121,7 +145,7 @@ fn set_kernel_args(cx: &Cx, journal: &mut Journal, had: &[String], want: &[Strin
 }
 
 fn switched(cx: &Cx) -> bool {
-    cx.facts.distro == "opensuse-tumbleweed" && cx.paths.system(ESP_SYNC_UNIT).exists()
+    ESP_SYNCED.contains(&cx.facts.distro.as_str()) && cx.paths.system(ESP_SYNC_UNIT).exists()
 }
 
 /// The files beside fspec's ESP sync that differ from this fspec's.
@@ -129,10 +153,10 @@ fn stale_esp_sync(cx: &Cx) -> Vec<&'static str> {
     if !switched(cx) {
         return vec![];
     }
-    ESP_SYNC_FILES
-        .iter()
+    esp_sync_files(&cx.facts.distro)
+        .into_iter()
         .filter(|(path, want)| fs::read_to_string(cx.paths.system(path)).ok().as_deref() != Some(*want))
-        .map(|(path, _)| *path)
+        .map(|(path, _)| path)
         .collect()
 }
 
@@ -144,7 +168,7 @@ fn refresh_esp_sync(cx: &Cx, journal: &mut Journal) -> Result<()> {
         return Ok(());
     }
     journal.record(Undo::Run { cmd: esp_sync() })?;
-    for (path, text) in ESP_SYNC_FILES.iter().filter(|(p, _)| stale.contains(p)) {
+    for (path, text) in esp_sync_files(&cx.facts.distro).into_iter().filter(|(p, _)| stale.contains(p)) {
         let path = cx.paths.system(path);
         journal.backup(&path)?;
         if let Some(dir) = path.parent() {
@@ -171,7 +195,7 @@ fn distro_adds(ops: &[Op]) -> Result<Vec<String>> {
     for op in ops.iter().filter(|o| repo(o).is_none()) {
         let Some(d) = &op.desired else { continue };
         let had = op.current.as_ref().map(recorded).unwrap_or_default();
-        adds.extend(distro(&d.resource)?.packages.iter().filter(|n| !had.contains(n)).cloned());
+        adds.extend(wanted(distro(&d.resource)?).into_iter().filter(|n| !had.contains(n)));
     }
     Ok(adds)
 }
@@ -180,7 +204,7 @@ fn distro_adds(ops: &[Op]) -> Result<Vec<String>> {
 fn drops_names(ops: &[Op]) -> Result<bool> {
     for op in ops.iter().filter(|o| repo(o).is_none()) {
         let (Some(d), Some(c)) = (&op.desired, &op.current) else { continue };
-        let want = &distro(&d.resource)?.packages;
+        let want = wanted(distro(&d.resource)?);
         if recorded(c).iter().any(|n| !want.contains(n) && !n.starts_with('!')) {
             return Ok(true);
         }
@@ -234,6 +258,9 @@ impl Backend for DistroBackend {
         if switched(cx) {
             paths.push(cx.paths.system(LIMINE_CONF));
         }
+        if d.distro == "cachyos" {
+            paths.push(cx.paths.system(fspec_core::cachyos::PACMAN_CONF));
+        }
         paths
     }
 
@@ -244,11 +271,13 @@ impl Backend for DistroBackend {
                 bail!("repo:{}: repo(...) is for zypper distros, {} is not one", repo.name, cx.facts.distro)
             }
             Resource::Repo(repo) => zypper::check_repo(repo),
-            Resource::Distro(d) if fam != Family::Zypper && d.packages.iter().any(|n| n.starts_with('!')) => {
-                bail!("distro: `!name` packages are zypper syntax, {} is not a zypper distro", cx.facts.distro)
+            Resource::Distro(d)
+                if !matches!(fam, Family::Zypper | Family::Pacman) && d.packages.iter().any(|n| n.starts_with('!')) =>
+            {
+                bail!("distro: `!name` packages are for zypper and pacman distros, {} is neither", cx.facts.distro)
             }
-            Resource::Distro(d) if !d.kernel_args.is_empty() && d.distro != "opensuse-tumbleweed" => {
-                bail!("distro: kernel_args are for tumbleweed(), whose boot entries fspec writes")
+            Resource::Distro(d) if !d.kernel_args.is_empty() && !ESP_SYNCED.contains(&d.distro.as_str()) => {
+                bail!("distro: kernel_args are for tumbleweed() and cachyos(), whose boot entries fspec writes")
             }
             Resource::Distro(d) if d.kernel_args.iter().any(|a| a.is_empty() || a.contains(char::is_whitespace)) => {
                 bail!("distro: each of kernel_args is one option without spaces")
@@ -270,6 +299,12 @@ impl Backend for DistroBackend {
             notes.extend(zypper::snapshot_drift(cx, s));
         }
         notes.extend(drift_names(cx, fam, &recorded(entry), &entry.record)?);
+        if let Resource::Distro(d) = &entry.resource
+            && d.distro == "cachyos"
+            && !pacman::conf_current(cx, d.march.as_deref())
+        {
+            notes.push(format!("{} is not this fspec's", fspec_core::cachyos::PACMAN_CONF));
+        }
         for path in stale_esp_sync(cx) {
             notes.push(format!("{path} is not this fspec's"));
         }
@@ -337,9 +372,11 @@ impl Backend for DistroBackend {
         }
         for op in ops.iter().filter(|o| repo(o).is_none()) {
             let Some(d) = &op.desired else { continue };
-            let want = &distro(&d.resource)?.packages;
+            let declared = distro(&d.resource)?;
+            let want = &wanted(declared);
             let had = op.current.as_ref().map(recorded).unwrap_or_default();
             let rec = op.record();
+            let refresh = declared.distro == "cachyos" && pacman::configure(cx, journal, declared.march.as_deref())?;
             let pinned = match fam {
                 Family::Zypper => zypper::pin(cx)?,
                 _ => None,
@@ -373,7 +410,11 @@ impl Backend for DistroBackend {
             // same transaction (rustup with `!rust-src`). One already installed must go even
             // when every positive package is live.
             let negative: Vec<String> = want.iter().filter(|n| n.starts_with('!')).cloned().collect();
-            if added.is_empty() && !negative.is_empty() {
+            if fam == Family::Pacman {
+                added.retain(|n| !n.starts_with('!'));
+                let gone: Vec<String> = negative.iter().map(|n| n[1..].to_string()).collect();
+                pacman::remove_negated(cx, journal, &gone, !added.is_empty())?;
+            } else if added.is_empty() && !negative.is_empty() {
                 let live = live_versions(cx, fam, &negative.iter().map(|n| n[1..].to_string()).collect::<Vec<_>>())?;
                 added.extend(negative.into_iter().filter(|n| live.contains_key(&n[1..])));
             } else {
@@ -382,6 +423,8 @@ impl Backend for DistroBackend {
             }
             if !added.is_empty() {
                 install(cx, fam, &added, None)?;
+            } else if refresh {
+                cx.runner.check(&Family::sync_install(&[]))?;
             }
             refresh_esp_sync(cx, journal)?;
             let args = &distro(&d.resource)?.kernel_args;

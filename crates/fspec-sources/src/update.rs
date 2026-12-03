@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, bail};
 use fspec_core::activity::{self, Unit};
 use fspec_core::lock::{Lock, LockedPkg};
-use fspec_core::resource::{Channel, Host, Pkg, Resource};
+use fspec_core::resource::{Channel, Host, Pkg, Resource, Source};
 
-use crate::{Cx, parse_age, resolve};
+use crate::distro::PacmanRepos;
+use crate::{Cx, parse_age, resolve_from};
 
 pub struct Update {
     pub lock: Lock,
@@ -17,10 +18,11 @@ pub struct Update {
     pub errors: Vec<String>,
 }
 
-/// One lock entry. Hosts may declare it differently (a github `asset` glob per OS), so each
-/// distinct declaration resolves for its own platforms and the results merge.
+/// One lock entry. Hosts may declare it differently (a github `asset` glob per OS), or take a
+/// pacman package from other repos (CachyOS's), so each distinct declaration resolves for its own
+/// platforms and the results merge.
 struct Decl {
-    variants: Vec<(Pkg, BTreeSet<String>)>,
+    variants: Vec<(Pkg, PacmanRepos, BTreeSet<String>)>,
     age: Option<i64>,
 }
 
@@ -46,20 +48,28 @@ pub fn update(hosts: &[Host], old: &Lock, only: &[String], cx: &Cx) -> Result<Up
             .map_err(|e| anyhow::anyhow!("host {}: {e}", host.name))?;
         for r in host.declared() {
             let Resource::Pkg(p) = r else { continue };
+            let repos = match p.source {
+                Source::Pacman(_) => PacmanRepos::of(host),
+                _ => PacmanRepos::Arch,
+            };
             let d = decls
                 .entry((p.name.clone(), p.source.to_string()))
                 .or_insert_with(|| Decl { variants: vec![], age: None });
-            let i = match d.variants.iter().position(|(v, _)| v.source == p.source && v.version == p.version) {
+            let i = match d
+                .variants
+                .iter()
+                .position(|(v, r, _)| v.source == p.source && v.version == p.version && *r == repos)
+            {
                 Some(i) => i,
                 None => {
-                    d.variants.push((p.clone(), BTreeSet::new()));
+                    d.variants.push((p.clone(), repos, BTreeSet::new()));
                     d.variants.len() - 1
                 }
             };
             if p.channel == Channel::Bleeding {
                 d.variants[i].0.channel = Channel::Bleeding;
             }
-            d.variants[i].1.insert(host.platform.clone());
+            d.variants[i].2.insert(host.platform.clone());
             d.age = d.age.max(age);
         }
     }
@@ -112,15 +122,15 @@ pub fn update(hosts: &[Host], old: &Lock, only: &[String], cx: &Cx) -> Result<Up
 }
 
 fn resolve_decl(d: &Decl, cx: &Cx) -> Result<LockedPkg> {
-    let bleeding = d.variants.iter().any(|(p, _)| p.channel == Channel::Bleeding);
+    let bleeding = d.variants.iter().any(|(p, _, _)| p.channel == Channel::Bleeding);
     let mut merged: Option<LockedPkg> = None;
-    for (pkg, platforms) in &d.variants {
+    for (pkg, repos, platforms) in &d.variants {
         let mut pkg = pkg.clone();
         if bleeding {
             pkg.channel = Channel::Bleeding;
         }
         let platforms: Vec<String> = platforms.iter().cloned().collect();
-        let new = resolve(&pkg, &platforms, d.age, cx)?;
+        let new = resolve_from(&pkg, &platforms, d.age, repos, cx)?;
         match &mut merged {
             None => merged = Some(new),
             Some(m) if m.version != new.version || m.rev != new.rev => bail!(

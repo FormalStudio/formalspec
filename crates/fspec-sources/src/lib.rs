@@ -7,6 +7,7 @@ mod aqua;
 mod cargo;
 pub mod catalog;
 mod distro;
+pub use distro::PacmanRepos;
 mod git;
 mod github;
 mod hash;
@@ -72,6 +73,17 @@ impl<'a> Cx<'a> {
 /// Resolve `pkg` for every platform in `platforms` (`x86_64-linux`, ...). `min_age` is the
 /// longest release-age delay among the hosts declaring the package; a bleeding package ignores it.
 pub fn resolve(pkg: &Pkg, platforms: &[String], min_age: Option<i64>, cx: &Cx) -> Result<LockedPkg> {
+    resolve_from(pkg, platforms, min_age, &PacmanRepos::Arch, cx)
+}
+
+/// [`resolve`] for hosts whose pacman packages come from `repos`.
+pub fn resolve_from(
+    pkg: &Pkg,
+    platforms: &[String],
+    min_age: Option<i64>,
+    repos: &PacmanRepos,
+    cx: &Cx,
+) -> Result<LockedPkg> {
     let version = pkg.version.as_deref();
     let min_age = if pkg.channel == Channel::Bleeding || version.is_some() { None } else { min_age };
     let cutoff = min_age.map(|a| cx.now - a);
@@ -116,7 +128,7 @@ pub fn resolve(pkg: &Pkg, platforms: &[String], min_age: Option<i64>, cx: &Cx) -
         Source::Git { url, rev, paths, .. } => git::resolve(url, rev, paths, cx, &mut locked),
         Source::Nix { attr } => service::nix(attr, cx, &mut locked),
         Source::Dnf(_) | Source::Pacman(_) | Source::Apt(_) | Source::Xbps(_) => {
-            distro::resolve(&pkg.source, &pkg.name, platforms, cx, &mut locked)
+            distro::resolve(&pkg.source, &pkg.name, platforms, repos, cx, &mut locked)
         }
         // moss installs from a repository stream, not from package files, and rolls back through
         // its own states, so its packages lock by name only. zypper packages do too: the

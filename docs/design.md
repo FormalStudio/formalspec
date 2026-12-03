@@ -468,11 +468,16 @@ hosts declare. Hosts that declare it with their own `asset` glob each resolve it
 own platforms; they must agree on `version`, or the update reports the package and keeps its
 old entry. A distro source (`dnf`, `pacman`, `apt`, `xbps`) records the
 version plus the exact package file URL and hash per platform, found two ways.
-When the machine running `fspec update` is that distro on that arch, it asks its
+When the machine running `fspec update` is that distro on that arch (CachyOS
+for a `cachyos()` host's pacman packages, Arch for an `arch()` host's), it asks its
 own package manager: `dnf repoquery --location`, `pacman -Sddp`,
 `apt-get download --print-uris`, `xbps-query -R --property=...`. Otherwise
 Arch reads the `core.db` and `extra.db` tarballs from `geo.mirror.pkgbuild.com`
-(x86_64 only; Arch Linux ARM has its own mirrors) and Void reads
+(x86_64 only; Arch Linux ARM has its own mirrors), a `cachyos()` host's pacman
+packages come from the first of its `pacman.conf` repos that lists them (the
+optimized repos of its `march` and `[cachyos]` from `mirror.cachyos.org`, then
+`core`, `extra` and `multilib`), so a CachyOS build wins as it does on the host,
+and Void reads
 `<arch>-repodata` from `repo-default.voidlinux.org`. Fedora and Debian have no
 repo metadata simple enough to parse here, so on any other machine those
 platforms stay name-only: the host installs the newest version by name and
@@ -1301,7 +1306,11 @@ whole `fedora(...)` declaration leaves its packages installed. On zypper
 distros a `!name` entry, zypper's own syntax, removes that package in the same
 transaction, including when every positive package is already installed, for one that conflicts with a wanted one
 (`"tuned-ppd", "!power-profiles-daemon"`); drift reports it when it comes
-back. zypper removes a dropped name with `--clean-deps`, so the packages only it
+back. pacman has no removal inside an install, so on Arch and CachyOS a
+`!name` that is installed goes with `pacman -Rdd` right before the install
+(what replaces it, rustup for rust or dracut for mkinitcpio, is in that
+install) and the journal reinstalls it if the install fails; with nothing to
+install it is a plain `pacman -R` that keeps the dependency check. zypper removes a dropped name with `--clean-deps`, so the packages only it
 pulled in go too, and an apply that drops a name skips the solver dry run, which
 cannot see a removal that commits before the adds. A failed apply keeps the packages it installed and writes no state, so
 the next apply plans the same installs and finds them done; it reverses
@@ -1448,9 +1457,31 @@ macOS has no equivalent of either; the system layer there is `defaults`,
 
 Stick with distros whose kernels carry well-known signing keys when a game's
 anti-cheat requires it. Epic's EAC Linux v2 trust list (October 2026) includes
-Fedora, Universal Blue, Canonical, Debian, openSUSE and Rocky, but not Arch,
-CachyOS or NixOS. `image(...)` sets the required kernel arguments; firmware
-settings (Secure Boot, TPM) stay manual.
+Fedora, Universal Blue, Canonical, Debian, openSUSE and Rocky, but not Arch or
+NixOS. CachyOS ships `linux-cachyos-eac`, signed with a key Epic trusts and booted
+by CachyOS's signed systemd-boot, since November 2026. `image(...)` and
+`cachyos(kernel_args = ...)` set the required kernel arguments, and the ESP sync
+copies a signed kernel byte for byte so its signature stays the only one;
+firmware settings (Secure Boot, TPM, key enrollment) stay manual.
+
+### CachyOS
+
+`cachyos(march, packages, kernel_args)` is a pacman distro whose
+`/etc/pacman.conf` fspec owns, written from `fspec_core::cachyos` by both apply
+and the bootstrap: `Architecture = auto` (CachyOS's pacman takes the
+`x86_64_v3` and `x86_64_v4` packages), the optimized repos of `march` (`v3`,
+`v4`, `znver4`; the Zen 4 ones use the v4 mirrorlist), `[cachyos]`, then
+`[core]`, `[extra]` and `[multilib]`, each with the `Include` of the mirrorlist
+its package ships. Apply refuses to write it while one of those files is
+missing, since pacman would then read no servers for that repo. It trusts key
+`F3B607488DB35A47` (`pacman-key --recv-keys` and `--lsign-key`, journaled as
+`pacman-key --delete`) when gpg does not show it with full or ultimate
+validity, and adds `cachyos-keyring`, `cachyos-mirrorlist` and the `march`
+mirrorlist to the base packages. Arch supports no partial upgrade, and
+CachyOS's repos move daily, so on CachyOS every install by name, base or `pkg`,
+is `pacman -Syu --noconfirm --needed <names>`; a rewritten `pacman.conf` or a
+newly trusted key runs `pacman -Syu` with nothing to install. `arch()` keeps
+`pacman -S --needed` and the databases the host last synced.
 
 ## Switching distros
 
@@ -1886,6 +1917,36 @@ Making the new root the default is a separate step. Use `preferred
 which skip an entry with no tries left. `default` does not skip it, so a bad
 entry there boots again and again.
 
+For a host that declares `cachyos()`, `fspec switch --distro cachyos`
+installs `@cachyos` the same way as the Tumbleweed install below, from any
+running root with podman and EFI, btrfs and systemd-boot on its ESP; both
+share `beside_root` and differ only in the container, the bootstrap, a few
+files and the configure script. pacman runs from `docker.io/cachyos/cachyos-v3`
+(`cachyos-v4` for v4 and znver4, `cachyos` without `march`), whose own
+repos carry the mirrorlists the new root's `pacman.conf` includes, as `pacman -r
+/mnt --config <that pacman.conf> -Sy --needed` with the container's keyring
+checking the packages. The base is `base`, `linux-firmware`, dracut,
+btrfs-progs, NetworkManager, openssh, sudo, iproute2, zram-generator,
+tailscale, power-profiles-daemon, git and ca-certificates, plus the keyring and
+mirrorlists, and no kernel: unlike the Tumbleweed install, the spec is applied
+inside the root (fspec and the spec copied in, the ESP bound at its `/boot/efi`,
+`fspec apply --local --scope system` chrooted), which installs the kernel the
+spec declares, so a CachyOS-signed `linux-cachyos-eac` is never joined by an
+unsigned one. The configure step populates the root's pacman keyring, enables
+the same services and makes `/.snapshots` a nested subvolume. CachyOS's kernels
+leave the initramfs to mkinitcpio's pacman hook; this root builds
+`/boot/initrd-<kernel>` with dracut instead, the name the ESP sync reads, so a
+spec's dracut modules work on both distros. `/etc/fspec/initrd-sync.sh`
+rebuilds every kernel's initrd, deletes those of kernels that are gone and
+runs the ESP sync, from the pacman hook
+`/etc/pacman.d/hooks/95-fspec-esp-sync.hook` (PostTransaction, on any path
+under `usr/lib/modules`, `usr/lib/dracut`, `usr/lib/firmware` or
+`usr/bin/dracut`), which takes the zypp plugin's place. Entries are
+`cachyos-<kernel>+3.conf`, so `loader.conf` can prefer the `cachyos-` prefix;
+nothing touches `loader.conf`, so the running root keeps boot until `fspec
+switch --adopt-boot`. Apply keeps `initrd-sync.sh` at its version beside
+`esp-sync.sh`, and `cachyos(kernel_args = ...)` works as Tumbleweed's does.
+
 For a host that declares `tumbleweed()`, `fspec switch --beside <name>`
 without `--to-image` bootstraps openSUSE Tumbleweed into `@<name>` the same
 way, at the snapshot `fspec.lock` pins (`[zypper.<host>]`). From a live
@@ -2265,7 +2326,7 @@ self-signed chain are unverified.
 | `fspec search <query> [--json] [--limit n] [--offline]` | Rank packages from every catalog this machine can read |
 | `fspec app install <id>`, `uninstall <id>`, `owner <path>`, `list`, `init` | Install and uninstall through a commit to the spec's `apps.star`, in the caller's own list (`<host>/<user>`) when the host gives them modules |
 | `fspec capture [--dry-run]` | macOS: record what Homebrew installed on request in the caller's `apps.star` list, without changing the machine |
-| `fspec switch --distro d [--release r]` | Install another distro beside this one |
+| `fspec switch --distro d [--release r]` | Install another distro beside this one; `cachyos` installs into `@cachyos` beside the running root without taking boot |
 | `fspec switch --adopt-boot` | Make the running root own boot, so the old one can be forgotten |
 | `fspec switch --reset-var` | Stage a reset of `/etc` and `/var` for the next boot of a bootc host |
 | `fspec switch --to-image --yes` | Convert a classic machine to the host's bootc image |

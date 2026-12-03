@@ -4,6 +4,7 @@
 mod adopt;
 mod beside;
 mod bootc;
+mod cachyos;
 mod classic;
 mod disk;
 mod forget;
@@ -21,6 +22,7 @@ use fspec_core::runner::{Cmd, Runner};
 pub use adopt::adopt_boot;
 pub use beside::{Beside, beside};
 pub use bootc::{ResetVar, has_staged, is_bootc, reset_var, to_image};
+pub use cachyos::{Cachyos, INITRD_SYNC as CACHYOS_INITRD_SYNC, cachyos};
 pub use classic::{Target, switch_distro, title};
 pub use disk::*;
 pub use forget::forget;
@@ -38,8 +40,12 @@ pub use windows::{
     read_windows, shrink_min, space,
 };
 
-/// The distros `fspec switch --distro` can bootstrap.
+/// The distros `fspec switch --distro` and `fspec disk init` bootstrap onto fspec's disk layouts.
 pub const DISTROS: [&str; 6] = ["fedora", "arch", "debian", "ubuntu", "void", "aerynos"];
+
+/// What `fspec switch --distro` takes: [`DISTROS`], and the distros it installs beside the running
+/// root the way `--beside` installs Tumbleweed, on any EFI btrfs disk with systemd-boot.
+pub const SWITCH_DISTROS: [&str; 7] = ["fedora", "arch", "debian", "ubuntu", "void", "aerynos", "cachyos"];
 
 /// The runner could not start the program because it is not installed.
 pub(crate) fn not_installed(e: &anyhow::Error) -> bool {

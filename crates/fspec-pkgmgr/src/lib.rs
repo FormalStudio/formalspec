@@ -9,6 +9,7 @@ mod distro;
 mod family;
 mod flatpak;
 mod managers;
+mod pacman;
 mod pkgs;
 #[cfg(test)]
 mod tests;

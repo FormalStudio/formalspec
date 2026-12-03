@@ -19,7 +19,7 @@ impl Family {
     pub fn of_distro(distro: &str) -> Option<Family> {
         match distro {
             "fedora" => Some(Family::Dnf),
-            "arch" => Some(Family::Pacman),
+            "arch" | "cachyos" => Some(Family::Pacman),
             "debian" | "ubuntu" => Some(Family::Apt),
             "void" => Some(Family::Xbps),
             "aerynos" => Some(Family::Moss),
@@ -60,6 +60,12 @@ impl Family {
             Family::Moss => moss(["-y", "install"].into_iter().map(String::from).chain(names.iter().cloned())),
             Family::Zypper => zypper_install().args(names),
         }]
+    }
+
+    /// pacman with its sync databases refreshed first. Arch-based distros support no partial
+    /// upgrade, so the refresh upgrades the system in the same transaction.
+    pub fn sync_install(names: &[String]) -> Cmd {
+        Cmd::new("pacman").args(["-Syu", "--noconfirm", "--needed"]).args(names)
     }
 
     /// zypper keeps an installed package's vendor unless the install names the repo, so

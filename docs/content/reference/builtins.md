@@ -95,14 +95,15 @@ A bootc image, built by CI and switched to with `bootc switch`. See
 
 An image host runs systemd.
 
-### fedora, arch, debian, ubuntu, void, aerynos, tumbleweed
+### fedora, arch, debian, ubuntu, void, aerynos, tumbleweed, cachyos
 
 ```starlark
 fedora(packages = [], init = "systemd")
 tumbleweed(packages = [], kernel_args = [])
+cachyos(march = "v3", packages = [], kernel_args = [])
 ```
 
-A classic distro. All seven take keywords only.
+A classic distro. All eight take keywords only.
 
 | Builtin | Distro | Package manager | Default init |
 | --- | --- | --- | --- |
@@ -113,12 +114,20 @@ A classic distro. All seven take keywords only.
 | `void()` | Void Linux | xbps | runit |
 | `aerynos()` | AerynOS | moss | systemd |
 | `tumbleweed()` | openSUSE Tumbleweed | zypper | systemd |
+| `cachyos()` | CachyOS | pacman | systemd |
 
 | Argument | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `packages` | list of strings | `[]` | Base packages, named the way the distro names them. Removing a name removes the package. On Tumbleweed, `"!name"` removes a conflicting package in the same transaction, even when the positive packages are already installed |
+| `packages` | list of strings | `[]` | Base packages, named the way the distro names them. Removing a name removes the package. On Tumbleweed and pacman distros, `"!name"` removes that package even when the positive packages are already installed: zypper in the same transaction, pacman right before the install, without its dependency check while something is being installed in its place |
 | `init` | string | per distro | `systemd`, `runit`, `openrc`, `dinit` or `s6` |
-| `kernel_args` | list of strings | `[]` | Tumbleweed only: options kept in `/etc/kernel/cmdline`, one option each, no spaces |
+| `kernel_args` | list of strings | `[]` | Tumbleweed and CachyOS only: options kept in `/etc/kernel/cmdline`, one option each, no spaces |
+| `march` | string | none | CachyOS only: `"v3"`, `"v4"` or `"znver4"`, CachyOS's optimized repos ahead of the generic `[cachyos]` one. Unset takes only `[cachyos]` |
+
+On a `cachyos()` host fspec owns `/etc/pacman.conf`: `Architecture = auto`, the optimized repos
+of `march`, then `[cachyos]`, `[core]`, `[extra]` and `[multilib]`. It trusts CachyOS's key
+(`F3B607488DB35A47`) and adds `cachyos-keyring`, `cachyos-mirrorlist` and the mirrorlist of `march`
+to the packages. Installs by name run `pacman -Syu`, so the databases are fresh and nothing is
+upgraded partially; a rewritten `pacman.conf` runs `pacman -Syu` on its own.
 
 ### repo
 

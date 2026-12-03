@@ -202,7 +202,7 @@ before you run any of them. All need root.
 
 | Command | Does |
 | --- | --- |
-| `fspec switch --distro <d> --host <h> [--release <r>]` | Bootstraps the distro the host declares into a new btrfs root beside this one. `<d>` is `fedora`, `arch`, `debian`, `ubuntu`, `void` or `aerynos`. `--release` is the Fedora release or Debian/Ubuntu suite |
+| `fspec switch --distro <d> --host <h> [--release <r>]` | Bootstraps the distro the host declares into a new btrfs root beside this one. `<d>` is `fedora`, `arch`, `debian`, `ubuntu`, `void`, `aerynos` or `cachyos`. `--release` is the Fedora release or Debian/Ubuntu suite. `cachyos` installs into `@cachyos` the way `--beside` does, from any running root with podman, and applies the spec inside it; the running root keeps boot |
 | `fspec switch --beside <name> [--inherit @<root>] [--device <part>]` | Installs the host's `tumbleweed()` into `@<name>`, beside the other roots |
 | `fspec switch --to-image --yes` | Converts this classic system to the host's bootc image. Reinitialises `/boot` |
 | `fspec switch --to-image --beside <name> [--inherit @<root>] [--pull-from <repo>]` | Installs the host's bootc image into `@<name>` beside this root |

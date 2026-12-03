@@ -49,7 +49,7 @@ fn builtin(locale: &str) -> bool {
 fn generated_in(distro: &str, locale: &str) -> Option<(&'static str, String)> {
     let charset = locale.split_once('.')?.1.split('@').next()?;
     let file = match distro {
-        "arch" | "debian" => "/etc/locale.gen",
+        "arch" | "cachyos" | "debian" => "/etc/locale.gen",
         "void" => "/etc/default/libc-locales",
         _ => return None,
     };
@@ -63,7 +63,7 @@ pub(crate) fn generate(distro: &str, locale: &str) -> Option<Cmd> {
         return None;
     }
     match distro {
-        "arch" | "debian" => Some(Cmd::new("locale-gen")),
+        "arch" | "cachyos" | "debian" => Some(Cmd::new("locale-gen")),
         "ubuntu" => Some(Cmd::new("locale-gen").arg(locale)),
         "void" => Some(Cmd::new("xbps-reconfigure").args(["-f", "glibc-locales"])),
         "fedora" => {

@@ -223,9 +223,16 @@ fn journal_undo(cx: &Cx, journal: &mut Journal, fam: Family, cmds: impl FnOnce()
     }
 }
 
+/// Whether installs by name refresh the package databases first: on CachyOS, whose repos move
+/// daily and whose `pacman.conf` fspec writes.
+pub(crate) fn syncs(cx: &Cx, fam: Family) -> bool {
+    fam == Family::Pacman && cx.facts.distro == "cachyos"
+}
+
 fn install_cmds(cx: &Cx, fam: Family, names: &[String], cached: Option<&Cached>, repo: Option<&str>) -> Vec<Cmd> {
     match cached {
         Some(c) => fam.install_file(&cache_dir(cx).join(&c.file), names),
+        None if syncs(cx, fam) => vec![Family::sync_install(names)],
         None => fam.install_names_from(names, repo),
     }
 }
