@@ -539,6 +539,10 @@ pub(crate) fn beside_root(
         format!("PARTUUID={}", esp_part.partuuid)
     };
     fstab.push_str(&format!("{what} /boot/efi vfat umask=0077,shortname=winnt,nofail 0 2\n"));
+    // The shared store, which the new root's boot units and links run from.
+    if m.facts.volumes.iter().any(|v| v == "@fspec") {
+        fstab.push_str(&format!("UUID={uuid} /opt/fspec btrfs subvol=@fspec,{BTRFS_OPTS} 0 0\n"));
+    }
     let files = [
         ("etc/fstab", fstab, false),
         ("etc/fspec/esp-sync.sh", ESP_SYNC.to_string(), false),

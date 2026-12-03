@@ -1558,6 +1558,10 @@ fn cachyos_bootstraps_beside_tumbleweed_and_applies_the_spec_without_taking_boot
     assert!(position(&lines, &format!("tee {root}/etc/dracut.conf.d/50-fspec.conf")) < bootstrap);
     let conf = position(&lines, &format!("tee {root}/etc/pacman.conf"));
     assert!(bootstrap < conf);
+    assert!(
+        stdin_of(&plan, &format!("tee {root}/etc/fstab"))
+            .ends_with(&format!("UUID={UUID} /opt/fspec btrfs subvol=@fspec,noatime,compress=zstd:1 0 0\n"))
+    );
     assert_eq!(stdin_of(&plan, &format!("tee {root}/etc/pacman.conf")), fspec_core::cachyos::pacman_conf(Some("v3")));
     assert_eq!(stdin_of(&plan, &format!("tee {root}/etc/fspec/initrd-sync.sh")), crate::CACHYOS_INITRD_SYNC);
     assert!(stdin_of(&plan, &format!("tee {root}/etc/os-release")).contains("\nID=cachyos\n"));

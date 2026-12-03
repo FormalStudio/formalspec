@@ -1962,7 +1962,9 @@ the mounted subvolume, so Tumbleweed's own rpm writes the rpmdb; the live
 system needs only podman and the network; zypper runs at idle CPU and I/O
 priority. The root gets the same
 `fspec-oss` and `fspec-non-oss` repos and `fspec_snapshot` variable that
-`fspec apply` keeps, so its first apply sees no drift. It gets the minimal
+`fspec apply` keeps, so its first apply sees no drift. Its `fstab` mounts
+`/opt/fspec` from `@fspec` when the disk has it, since its boot units run from
+the shared store. It gets the minimal
 base pattern with zypper itself (the pattern leaves it to recommends, which
 the bootstrap skips), `kernel-default`, `kernel-firmware-all`, NetworkManager,
 openssh, sudo, the `wheel` group, tailscale, power-profiles-daemon, snapper
