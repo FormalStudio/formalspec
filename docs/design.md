@@ -1892,7 +1892,10 @@ The new root keeps the machine's identity from the root `--inherit
 @<subvolume>` names, by default the running one: its ssh host keys,
 NetworkManager connections (mode 0600) and `/var/lib/tailscale` (0700), and
 the host's declared users with the source's uid, gid, gecos, home and
-password hash. A user's shell is looked up by name in the new root
+password hash. The primary group keeps the source's gid, which the shared
+home's files carry, renumbering the new root's group of that name; when the
+new root already gave that gid to another group (systemd-oom on CachyOS), the
+user takes the new root's gid for the name, or a free one from 1000. A user's shell is looked up by name in the new root
 (`/run/current-system/sw/bin/fish` becomes `/usr/bin/fish`), and the user
 joins the source's supplementary groups that the new root has, copying a
 group such as `wheel` from `/usr/lib/group` to `/etc/group` first. The

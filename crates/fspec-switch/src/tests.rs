@@ -1290,6 +1290,43 @@ fn inherit_copies_the_identity_without_printing_it() {
 }
 
 #[test]
+fn inherit_keeps_the_primary_groups_gid_unless_the_new_root_gave_it_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = |rel: &str, text: &str| {
+        let p = dir.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    // Tumbleweed's users is 100 and the rig's fstest 976; CachyOS has users at 984 and
+    // systemd-oom at 976.
+    w(
+        "src/etc/passwd",
+        "kyan:x:1000:100::/home/kyan:/bin/sh
+fstest0:x:1001:976::/home/fstest0:/bin/sh
+",
+    );
+    w("src/etc/group", "users:x:100:\nfstest:x:976:fstest0\nfstest1:x:1000:\n");
+    w("root/etc/passwd", "root:x:0:0::/root:/bin/sh\n");
+    w("root/etc/group", "users:x:984:\nsystemd-oom:x:976:\n");
+    let out = std::process::Command::new("sh")
+        .args(["-c", crate::beside::INHERIT, "sh"])
+        .arg(dir.path().join("src"))
+        .arg(dir.path().join("root"))
+        .arg(dir.path().join("root/etc"))
+        .arg(dir.path().join("root/var"))
+        .args(["", "kyan", "fstest0"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let read = |rel: &str| std::fs::read_to_string(dir.path().join(rel)).unwrap();
+    assert_eq!(
+        read("root/etc/passwd"),
+        "root:x:0:0::/root:/bin/sh\nkyan:x:1000:100::/home/kyan:/bin/bash\nfstest0:x:1001:1001::/home/fstest0:/bin/bash\n"
+    );
+    assert_eq!(read("root/etc/group"), "systemd-oom:x:976:\nusers:x:100:\nfstest:x:1001:fstest0\n");
+}
+
+#[test]
 fn upgrade_adds_the_update_and_security_pockets() {
     let dir = tempfile::tempdir().unwrap();
     let list = dir.path().join("sources.list");

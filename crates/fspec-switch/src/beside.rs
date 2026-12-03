@@ -316,6 +316,25 @@ put() {
 	cat "$2.fspec" >"$2"
 	rm -f "$2.fspec"
 }
+# The name of the group with gid $1 in $2, or nothing.
+owner() {
+	[ -f "$2" ] || return 0
+	while IFS=: read -r g _ id _; do
+		if [ "$id" = "$1" ]; then printf '%s\n' "$g"; return 0; fi
+	done <"$2"
+}
+# The gid of the group line $1.
+gid_of() {
+	printf '%s\n' "$1" | cut -d: -f3
+}
+# The first gid from 1000 that no group in either root has.
+free_gid() {
+	n=1000
+	while [ -n "$(owner "$n" "$etc/group")$(owner "$n" "$root/usr/lib/group")$(owner "$n" "$src/etc/group")" ]; do
+		n=$((n + 1))
+	done
+	printf '%s\n' "$n"
+}
 # The group line $2 with user $1 among its members.
 member() {
 	IFS=: read -r g pw id members <<-EOF
@@ -338,19 +357,38 @@ for u in "$@"; do
 	for d in /usr/bin /usr/sbin /bin; do
 		if [ -x "$root$d/${shell##*/}" ]; then login=$d/${shell##*/}; break; fi
 	done
+	# The shared home's files carry the source's gid, so the primary group keeps it unless the
+	# new root gave that gid to another group (systemd-oom on CachyOS); then it keeps the new
+	# root's own gid for that name, or gets a free one.
+	sgid=$gid
+	pg=$(owner "$sgid" "$src/etc/group")
+	if [ -n "$pg" ]; then
+		have=$(line "$pg" "$etc/group")
+		[ -n "$have" ] || have=$(line "$pg" "$root/usr/lib/group")
+		taken=$(owner "$sgid" "$etc/group")
+		[ -n "$taken" ] || taken=$(owner "$sgid" "$root/usr/lib/group")
+		if [ "$taken" = "$pg" ]; then
+			:
+		elif [ -z "$taken" ]; then
+			if [ -n "$have" ]; then
+				put "$pg" "$etc/group" "$(printf '%s\n' "$have" | cut -d: -f1-2):$sgid:$(printf '%s\n' "$have" | cut -d: -f4)"
+			else
+				put "$pg" "$etc/group" "$pg:x:$sgid:"
+			fi
+		elif [ -n "$have" ]; then
+			gid=$(gid_of "$have")
+		else
+			gid=$(free_gid)
+			put "$pg" "$etc/group" "$pg:x:$gid:"
+		fi
+	fi
 	put "$u" "$etc/passwd" "$name:x:$uid:$gid:$gecos:$dir:$login"
 	sh=$(line "$u" "$src/etc/shadow")
 	[ -z "$sh" ] || put "$u" "$etc/shadow" "$sh"
 	while IFS=: read -r g _ id members; do
-		if [ "$id" = "$gid" ]; then primary=$g; else primary=; fi
-		case ",$members," in *",$u,"*) ;; *) [ -n "$primary" ] || continue ;; esac
+		case ",$members," in *",$u,"*) ;; *) continue ;; esac
 		have=$(line "$g" "$etc/group")
 		[ -n "$have" ] || have=$(line "$g" "$root/usr/lib/group")
-		if [ -n "$primary" ]; then
-			# The primary group only has to exist, under the source's gid.
-			[ -n "$have" ] || put "$g" "$etc/group" "$g:x:$gid:"
-			continue
-		fi
 		[ -n "$have" ] || continue
 		put "$g" "$etc/group" "$(member "$u" "$have")"
 		if [ -f "$etc/gshadow" ]; then
