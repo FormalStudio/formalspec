@@ -163,8 +163,9 @@ impl Backend for FlatpakBackend {
     }
 
     fn commit(&self, cx: &Cx, ops: &[Op], _staging: &Path, journal: &mut Journal) -> Result<Records> {
+        let chrooted = in_chroot();
         // A driver newer than Flathub's extensions fails here and stays drift until they ship.
-        for id in missing_driver_gl(cx)? {
+        for id in if chrooted { vec![] } else { missing_driver_gl(cx)? } {
             cx.runner.run(&install_cmd(&App { id, remote: "flathub".into(), repo: None }))?;
         }
         let mut records = Records::new();
@@ -179,6 +180,10 @@ impl Backend for FlatpakBackend {
                 }
                 continue;
             };
+            if chrooted {
+                records.insert(op.key.clone(), fspec_core::apply::deferred("flatpak cannot sandbox in a chroot"));
+                continue;
+            }
             let w = want(cx, pkg(&d.resource)?)?;
             let commit = match had {
                 None => install(cx, &w)?,
@@ -196,5 +201,16 @@ impl Backend for FlatpakBackend {
             records.insert(op.key.clone(), rec);
         }
         Ok(records)
+    }
+}
+
+/// The root an apply runs in is not the one init sees, as in `fspec switch`'s first apply. The
+/// kernel refuses a chrooted process new user namespaces, which bwrap needs for an app's
+/// extra-data script, so its installs wait for an apply from the booted root.
+fn in_chroot() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata("/proc/1/root"), std::fs::metadata("/")) {
+        (Ok(init), Ok(here)) => (init.dev(), init.ino()) != (here.dev(), here.ino()),
+        _ => false,
     }
 }

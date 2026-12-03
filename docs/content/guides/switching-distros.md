@@ -297,9 +297,14 @@ until you run `fspec switch --adopt-boot` from CachyOS.
    pacman hook `/etc/pacman.d/hooks/95-fspec-esp-sync.hook`.
 3. Chrooted from the container, it populates the root's keyring, enables the services and
    creates `/.snapshots` as a nested subvolume.
-4. fspec and the spec are copied in, the ESP is bound at the root's `/boot/efi`, and
-   `fspec apply --local --scope system` runs chrooted in the root. Its packages install there,
-   kernel included.
+4. fspec and the spec are copied in. The shared `/home` and `/opt/fspec`, the ESP at
+   `/boot/efi`, root's build cache `/root/.cache/fspec` and the running system's Docker socket
+   are bound into the root, and `fspec apply --local --scope system
+   --skip-undecryptable-secrets` runs chrooted in it. Its packages install there, kernel
+   included. Source builds go through the running system's Docker daemon, which resolves their
+   volume paths outside the root, hence the cache at the same path on both sides. Flatpaks are
+   deferred, since the kernel gives a chrooted process no user namespace for bwrap, and so are
+   secrets only a user's key opens: the first apply from the booted root installs both.
 5. The ESP sync writes the entries: `cachyos-<kernel>+3.conf`, titled from CachyOS's
    `PRETTY_NAME`, so `loader.conf`'s `preferred` can pick them by the `cachyos-` prefix.
 
