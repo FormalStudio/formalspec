@@ -1208,8 +1208,11 @@ fn switch(paths: &Paths, spec_path: &Path, host: &Host, opts: &Switch, release: 
     if let Some(distro) = opts.distro {
         let spec_file = file_name(spec_path)?;
         let exe = std::env::current_exe()?;
-        let target = fspec_switch::target(host, distro, release, spec_dir, &spec_file, &exe)?;
+        let mut target = fspec_switch::target(host, distro, release, spec_dir, &spec_file, &exe)?;
         if distro == "cachyos" {
+            // The apply runs as root, and secrets encrypted only to the user's key wait for the
+            // first apply from the booted root.
+            target.skip_undecryptable_secrets = true;
             let Some(System::Distro(d)) = &host.system else { unreachable!("target checked the system") };
             let m =
                 if live { fspec_switch::detect(runner.as_ref(), paths)? } else { fspec_switch::assumed(&host.name) };
