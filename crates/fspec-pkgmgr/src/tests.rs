@@ -1752,6 +1752,7 @@ fn a_bang_name_on_pacman_goes_before_the_package_that_replaces_it() {
     let w = World::on("arch", &["rustup"]);
     w.apply(Scope::System, &[distro_res("arch", &["rustup"])]).unwrap();
     w.answer("pacman -Q rust", 0, "rust 1:1.91.0-1");
+    w.answer("pacman -Q rustup", 0, "rustup 1.28.2-1");
     w.take();
     w.apply(Scope::System, &[distro_res("arch", &["rustup", "!rust"])]).unwrap();
     assert!(w.take().contains(&"pacman -R --noconfirm rust".to_string()));
@@ -1763,6 +1764,12 @@ fn a_bang_name_on_pacman_goes_before_the_package_that_replaces_it() {
     w.take();
     w.apply(Scope::System, &[distro_res("arch", &["tuned-ppd", "!power-profiles-daemon"])]).unwrap();
     assert!(!w.take().iter().any(|l| l.starts_with("pacman -R")));
+    assert!(
+        w.plan(Scope::System, &[distro_res("arch", &["tuned-ppd", "!power-profiles-daemon"])])
+            .unwrap()
+            .changes
+            .is_empty()
+    );
 }
 
 fn cachyos_res(packages: &[&str], march: Option<&str>) -> Desired {

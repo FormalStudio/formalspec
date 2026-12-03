@@ -97,7 +97,10 @@ pub(crate) fn live_versions(cx: &Cx, fam: Family, names: &[String]) -> Result<BT
     let one_by_one = par::try_map(&missed, |n| -> Result<Option<String>> {
         let out = cx.runner.run(&fam.version(n))?;
         let v = fam.parse_version(n, &out.stdout);
-        Ok((out.status == 0).then_some(v))
+        // `pacman -Q` answers a name with the package that provides it (`tuned-ppd` for
+        // `power-profiles-daemon`), which is not that package installed.
+        let other = fam == Family::Pacman && out.stdout.split_whitespace().next().is_some_and(|p| p != n.as_str());
+        Ok((out.status == 0 && !other).then_some(v))
     })?;
     found.extend(missed.into_iter().zip(one_by_one).filter_map(|(n, v)| Some((n.clone(), v?))));
     Ok(found)
