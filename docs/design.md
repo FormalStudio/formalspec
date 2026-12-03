@@ -1307,7 +1307,8 @@ distros a `!name` entry, zypper's own syntax, removes that package in the same
 transaction, including when every positive package is already installed, for one that conflicts with a wanted one
 (`"tuned-ppd", "!power-profiles-daemon"`); drift reports it when it comes
 back. pacman has no removal inside an install, so on Arch and CachyOS a
-`!name` that is installed goes with `pacman -Rdd` right before the install
+`!name` that is installed under that name (not only provided by another
+package, as tuned-ppd provides power-profiles-daemon) goes with `pacman -Rdd` right before the install
 (what replaces it, rustup for rust or dracut for mkinitcpio, is in that
 install) and the journal reinstalls it if the install fails; with nothing to
 install it is a plain `pacman -R` that keeps the dependency check. zypper removes a dropped name with `--clean-deps`, so the packages only it

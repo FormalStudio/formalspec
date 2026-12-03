@@ -382,7 +382,8 @@ A `"!name"` entry removes that package. pacman has no removal inside an install,
 "!mkinitcpio"`), and reinstalls it if that install fails. Once the install succeeds the removal
 stands even if a later part of the apply fails, as zypper's single transaction does, since the
 replacement stays and would conflict. With nothing to install, the removal is a plain
-`pacman -R`, keeps its dependency check, and a failed apply undoes it.
+`pacman -R`, keeps its dependency check, and a failed apply undoes it. A name that another
+installed package only provides (tuned-ppd provides power-profiles-daemon) is not installed.
 
 `pkg(..., source = pacman())` on a CachyOS host locks the file from the first of those repos that
 carries the package, also when `fspec update` runs on a machine that is not CachyOS: it reads the

@@ -1755,6 +1755,14 @@ fn a_bang_name_on_pacman_goes_before_the_package_that_replaces_it() {
     w.take();
     w.apply(Scope::System, &[distro_res("arch", &["rustup", "!rust"])]).unwrap();
     assert!(w.take().contains(&"pacman -R --noconfirm rust".to_string()));
+
+    // A name answered by the package that provides it is not installed.
+    let w = World::on("arch", &["tuned-ppd"]);
+    w.apply(Scope::System, &[distro_res("arch", &["tuned-ppd"])]).unwrap();
+    w.answer("pacman -Q power-profiles-daemon", 0, "tuned-ppd 2.29.0-1");
+    w.take();
+    w.apply(Scope::System, &[distro_res("arch", &["tuned-ppd", "!power-profiles-daemon"])]).unwrap();
+    assert!(!w.take().iter().any(|l| l.starts_with("pacman -R")));
 }
 
 fn cachyos_res(packages: &[&str], march: Option<&str>) -> Desired {

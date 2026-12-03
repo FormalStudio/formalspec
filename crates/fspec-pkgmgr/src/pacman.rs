@@ -10,7 +10,7 @@ use fspec_core::journal::{Journal, Undo};
 use fspec_core::runner::Cmd;
 
 use crate::family::Family;
-use crate::pkgs::{install, live_versions};
+use crate::pkgs::install;
 
 /// Whether `/etc/pacman.conf` is the one `cachyos(march = ...)` writes.
 pub(crate) fn conf_current(cx: &Cx, march: Option<&str>) -> bool {
@@ -60,14 +60,25 @@ pub(crate) fn configure(cx: &Cx, journal: &mut Journal, march: Option<&str>) -> 
     Ok(changed)
 }
 
+/// Which of `names` are installed under that name. `pacman -Q` answers a name with the package
+/// that provides it (`tuned-ppd` for `power-profiles-daemon`), so only a line naming the package
+/// itself counts.
+fn installed(cx: &Cx, names: &[String]) -> Result<Vec<String>> {
+    if names.is_empty() {
+        return Ok(vec![]);
+    }
+    let out = cx.runner.run(&Cmd::new("pacman").arg("-Q").args(names))?;
+    let live: Vec<&str> = out.stdout.lines().filter_map(|l| l.split_whitespace().next()).collect();
+    Ok(names.iter().filter(|n| live.contains(&n.as_str())).cloned().collect())
+}
+
 /// Remove the installed `gone` packages ahead of `adds`, the install that replaces them, as
 /// zypper does in one transaction. A failed install puts them back before the error goes up; once
 /// it succeeds they stay removed even when a later part of the apply fails, since a failed apply
 /// keeps the distro packages it installed and the removed ones would conflict with them. A plain
 /// removal keeps pacman's dependency check and is undone with the rest of the apply.
 pub(crate) fn remove_negated(cx: &Cx, journal: &mut Journal, gone: &[String], adds: &[String]) -> Result<()> {
-    let live = live_versions(cx, Family::Pacman, gone)?;
-    let installed: Vec<String> = gone.iter().filter(|n| live.contains_key(*n)).cloned().collect();
+    let installed = installed(cx, gone)?;
     if adds.is_empty() {
         if installed.is_empty() {
             return Ok(());
