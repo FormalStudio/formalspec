@@ -379,8 +379,10 @@ a config file the package marks for backup keeps the spec's content and gets the
 
 A `"!name"` entry removes that package. pacman has no removal inside an install, so apply runs
 `pacman -Rdd` right before the install of the package that replaces it (`"dracut",
-"!mkinitcpio"`), and the journal reinstalls it if the install fails. With nothing to install,
-the removal is a plain `pacman -R` and keeps its dependency check.
+"!mkinitcpio"`), and reinstalls it if that install fails. Once the install succeeds the removal
+stands even if a later part of the apply fails, as zypper's single transaction does, since the
+replacement stays and would conflict. With nothing to install, the removal is a plain
+`pacman -R`, keeps its dependency check, and a failed apply undoes it.
 
 `pkg(..., source = pacman())` on a CachyOS host locks the file from the first of those repos that
 carries the package, also when `fspec update` runs on a machine that is not CachyOS: it reads the

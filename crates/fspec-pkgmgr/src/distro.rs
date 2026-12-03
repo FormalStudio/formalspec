@@ -413,7 +413,7 @@ impl Backend for DistroBackend {
             if fam == Family::Pacman {
                 added.retain(|n| !n.starts_with('!'));
                 let gone: Vec<String> = negative.iter().map(|n| n[1..].to_string()).collect();
-                pacman::remove_negated(cx, journal, &gone, !added.is_empty())?;
+                pacman::remove_negated(cx, journal, &gone, &added)?;
             } else if added.is_empty() && !negative.is_empty() {
                 let live = live_versions(cx, fam, &negative.iter().map(|n| n[1..].to_string()).collect::<Vec<_>>())?;
                 added.extend(negative.into_iter().filter(|n| live.contains_key(&n[1..])));
@@ -422,7 +422,10 @@ impl Backend for DistroBackend {
                 added.extend(gone);
             }
             if !added.is_empty() {
-                install(cx, fam, &added, None)?;
+                // pacman's went in with its removals.
+                if fam != Family::Pacman {
+                    install(cx, fam, &added, None)?;
+                }
             } else if refresh {
                 cx.runner.check(&Family::sync_install(&[]))?;
             }
