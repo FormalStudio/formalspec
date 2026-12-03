@@ -1568,6 +1568,9 @@ fn cachyos_bootstraps_beside_tumbleweed_and_applies_the_spec_without_taking_boot
     let configure = position(&lines, &format!("podman run --rm --privileged --network none -v {root}:/mnt"));
     assert!(lines[configure].contains("docker.io/cachyos/cachyos-v3:latest"));
     let esp = position(&lines, &format!("mount --rbind /r/boot/efi {root}/boot/efi"));
+    for (from, to) in [("/r/home", "home"), ("/r/opt/fspec", "opt/fspec")] {
+        assert!(position(&lines, &format!("mount --rbind {from} {root}/{to}")) < esp, "{lines:#?}");
+    }
     let apply =
         position(&lines, &format!("chroot {root} /usr/local/bin/fspec --spec /var/lib/fspec/spec/spec.star apply"));
     let sync = position(&lines, &format!("sh {root}/etc/fspec/esp-sync.sh {root} /r/boot/efi cachyos"));

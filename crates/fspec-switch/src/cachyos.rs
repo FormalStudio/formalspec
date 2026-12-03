@@ -174,7 +174,9 @@ pub fn cachyos(paths: &Paths, m: &Machine, c: &Cachyos) -> Result<Plan> {
     let src = Sources::running(paths);
     beside_root(paths, m, &root, distro, |plan, root, esp| {
         copy_resolv(plan, &src, root);
-        for (from, to) in [("/dev", "dev"), ("/sys", "sys"), (esp, "boot/efi")] {
+        // The apply decrypts with the identity in the shared home and fills the shared store.
+        let shared = [(src.home.as_str(), "home"), (src.fspec.as_str(), "opt/fspec")];
+        for (from, to) in shared.into_iter().chain([("/dev", "dev"), ("/sys", "sys"), (esp, "boot/efi")]) {
             bind(plan, from, &format!("{root}/{to}"));
         }
         plan.run(Cmd::new("mount").args(["-t", "proc", "proc"]).arg(format!("{root}/proc")));
