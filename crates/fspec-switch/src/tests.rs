@@ -1559,6 +1559,7 @@ fn cachyos_bootstraps_beside_tumbleweed_and_applies_the_spec_without_taking_boot
     assert!(bootstrap < conf);
     assert_eq!(stdin_of(&plan, &format!("tee {root}/etc/pacman.conf")), fspec_core::cachyos::pacman_conf(Some("v3")));
     assert_eq!(stdin_of(&plan, &format!("tee {root}/etc/fspec/initrd-sync.sh")), crate::CACHYOS_INITRD_SYNC);
+    assert!(stdin_of(&plan, &format!("tee {root}/etc/os-release")).contains("\nID=cachyos\n"));
     let hook = stdin_of(&plan, &format!("tee {root}/etc/pacman.d/hooks/95-fspec-esp-sync.hook"));
     assert!(hook.contains("Exec = /bin/sh /etc/fspec/initrd-sync.sh / /boot/efi cachyos\n"), "{hook}");
     assert!(hook.contains("Target = usr/lib/modules/*\n"), "{hook}");

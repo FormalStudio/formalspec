@@ -18,6 +18,19 @@ fn image(march: Option<&str>) -> &'static str {
     }
 }
 
+pub(crate) const OS_RELEASE: &str = r#"NAME="CachyOS Linux"
+PRETTY_NAME="CachyOS"
+ID=cachyos
+ID_LIKE=arch
+BUILD_ID=rolling
+ANSI_COLOR="38;2;23;147;209"
+HOME_URL="https://cachyos.org/"
+DOCUMENTATION_URL="https://wiki.cachyos.org/"
+SUPPORT_URL="https://discuss.cachyos.org/"
+BUG_REPORT_URL="https://github.com/cachyos"
+LOGO=cachyos
+"#;
+
 /// The base of the root beyond the keyring and mirrorlists. No kernel: the spec's apply installs
 /// the one it declares, so a CachyOS-signed kernel is never joined by an unsigned one.
 const PACKAGES: [&str; 13] = [
@@ -150,6 +163,8 @@ pub fn cachyos(paths: &Paths, m: &Machine, c: &Cachyos) -> Result<Plan> {
         files: vec![
             // Over the one the pacman package installed.
             ("etc/pacman.conf".into(), conf, false),
+            // CachyOS's installer writes this; no package does, so without it the root is Arch's.
+            ("etc/os-release".into(), OS_RELEASE.to_string(), false),
             ("etc/fspec/initrd-sync.sh".into(), INITRD_SYNC.to_string(), false),
             ("etc/pacman.d/hooks/95-fspec-esp-sync.hook".into(), alpm_hook(c.name), false),
         ],
