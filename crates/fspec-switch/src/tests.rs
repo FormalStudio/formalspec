@@ -1228,6 +1228,7 @@ fn inherit_copies_the_identity_without_printing_it() {
     w("src/etc/ssh/ssh_host_ed25519_key.pub", "PUBLIC");
     w("src/etc/NetworkManager/system-connections/home.nmconnection", "[wifi]");
     w("src/var/lib/tailscale/tailscaled.state", "node");
+    w("src/var/lib/bluetooth/B8:F7:75:77:5F:D7/2C:BE:EE:65:A0:21/info", "[LinkKey]");
     w("src/nix/store/x-etc/etc/hostname", "e1504g\n");
     w(
         "src/nix/store/x-etc/etc/sudoers",
@@ -1278,6 +1279,9 @@ fn inherit_copies_the_identity_without_printing_it() {
     assert_eq!(mode(&format!("{deploy}/etc/ssh/ssh_host_ed25519_key.pub")), 0o644);
     assert_eq!(mode(&format!("{deploy}/etc/NetworkManager/system-connections/home.nmconnection")), 0o600);
     assert_eq!(mode("sys/ostree/deploy/default/var/lib/tailscale"), 0o700);
+    assert_eq!(mode("sys/ostree/deploy/default/var/lib/bluetooth"), 0o700);
+    let pairing = "sys/ostree/deploy/default/var/lib/bluetooth/B8:F7:75:77:5F:D7/2C:BE:EE:65:A0:21/info";
+    assert_eq!(std::fs::read_to_string(dir.path().join(pairing)).unwrap(), "[LinkKey]");
     assert_eq!(read("etc/passwd"), "root:x:0:0:root:/root:/bin/bash\nkyan:x:1000:100:Kyan:/home/kyan:/usr/bin/fish\n");
     assert_eq!(read("etc/shadow"), "root:!locked::0:99999:7:::\nkyan:$y$hash:20000::::::\n");
     // users exists in /usr/lib/group; wheel is copied over from there; docker and kvm are left out.

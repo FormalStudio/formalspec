@@ -237,10 +237,10 @@ RuntimeWatchdogSec=60s
 ";
 
 /// Gives the new root the identity of the root at `$1`: its hostname, ssh host keys,
-/// NetworkManager connections and tailscale state, the sudo rules of its wheel group (so the first
-/// `fspec apply` runs as it did there), and the users named after `$6` with their uid, gid, gecos,
-/// home and password hash, their shell found again in the new root, and their memberships of the
-/// groups the new root has. `$2` is the new root's `/usr` parent, `$3` and `$4` its `/etc` and
+/// NetworkManager connections, tailscale state and Bluetooth pairings, the sudo rules of its wheel
+/// group (so the first `fspec apply` runs as it did there), and the users named after `$6` with
+/// their uid, gid, gecos, home and password hash, their shell found again in the new root, and
+/// their memberships of the groups the new root has. `$2` is the new root's `/usr` parent, `$3` and `$4` its `/etc` and
 /// `/var`, `$5` an fstab line for the shared home or empty. Nothing it copies is printed.
 pub(crate) const INHERIT: &str = r#"set -eu
 umask 077
@@ -259,12 +259,13 @@ if [ -d "$src/etc/NetworkManager/system-connections" ]; then
 		install -m 600 -o root -g root "$c" "$etc/NetworkManager/system-connections/"
 	done
 fi
-if [ -d "$src/var/lib/tailscale" ]; then
+for d in tailscale bluetooth; do
+	[ -d "$src/var/lib/$d" ] || continue
 	mkdir -p "$var/lib"
-	rm -rf "$var/lib/tailscale"
-	cp -a "$src/var/lib/tailscale" "$var/lib/"
-	chmod 700 "$var/lib/tailscale"
-fi
+	rm -rf "$var/lib/$d"
+	cp -a "$src/var/lib/$d" "$var/lib/"
+	chmod 700 "$var/lib/$d"
+done
 # The path $2 inside the root $1, with its symlinks resolved against $1 rather than /: NixOS
 # links /etc/hostname to /etc/static, itself a link into /nix/store.
 inside() {

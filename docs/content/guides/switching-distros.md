@@ -264,7 +264,8 @@ refuses a name that already exists.
    `<name>-ostree-1.conf`.
 
 The new root keeps the identity of the root `--inherit @<subvolume>` names, by default the running
-one: its ssh host keys, NetworkManager connections, `/var/lib/tailscale`, and the host's declared
+one: its ssh host keys, NetworkManager connections, `/var/lib/tailscale`, the Bluetooth pairings in
+`/var/lib/bluetooth`, and the host's declared
 users with their UID, groups, home and password hash. The running root's home subvolume is
 mounted in the new root as `/var/home`.
 
