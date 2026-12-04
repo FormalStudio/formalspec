@@ -27,6 +27,12 @@ Without `--spec`, fspec picks the config in this order:
 `--host <name>` appears on most commands. Without it, the command acts on the host whose name
 matches this machine.
 
+`plan`, `apply`, `update`, `rollback`, `run` and `app` show a status bar on the last row of the
+terminal while they work: what they are doing, how far they are and the time so far. They leave
+one line when done, such as `✓ Applying g815 · 12 changes · 4.2s`. The bar is only drawn when
+stderr is a terminal, so pipes, logs and CI see the same output as before. `NO_COLOR` turns the
+colour off.
+
 ## Everyday
 
 ### fspec update

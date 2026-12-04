@@ -91,6 +91,7 @@ fn installed(runner: &dyn Runner, rev: &str) -> Result<bool> {
 }
 
 fn hand_over(exe: &Path, args: &[String]) -> Result<i32> {
+    crate::progress::yield_terminal();
     let status = Command::new(exe)
         .args(args)
         .env(HANDED_OVER, "1")

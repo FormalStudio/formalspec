@@ -2589,6 +2589,14 @@ cuts off a reader that does not keep up, so nobody listening, or somebody stuck,
 nothing. The system scope's `sudo fspec` child relays its steps to its parent's socket. The
 protocol is [activity.md](activity.md).
 
+The terminal that started the operation shows the same thing as a status bar: one line on the
+last row with the title, the phase, a bar for the progress, the current item and the time so far,
+and one line once it ends (`✓ Applying g815 · 12 changes · 4.2s`). The bar is drawn outside the
+terminal's scroll region, so the operation's own output, a sudo prompt and a command handed the
+terminal scroll above it. `plan` gets one too, as an operation no socket publishes. Nothing is
+drawn when stderr is not a terminal or `TERM` is `dumb`, colour follows `NO_COLOR`, and a remote
+apply leaves the bar to the fspec it runs over `ssh -t`.
+
 ## Run once
 
 `fspec run ripgrep` (or `github:sharkdp/bat`, `npm:cowsay`, `cargo:xh`) runs a package without

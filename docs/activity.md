@@ -84,7 +84,7 @@ Readers never write. Lines with a `v` the reader does not know are skipped.
 | Field | Meaning |
 | --- | --- |
 | `id` | Opaque and unique, stable for the operation's life; the socket's file name |
-| `kind` | `apply`, `update`, `rollback`, `run`, `install`, `uninstall` or `undo` |
+| `kind` | `apply`, `update`, `rollback`, `run`, `install`, `uninstall` or `undo`. A `plan` is an operation too, but only for the status bar of the terminal that ran it: it is never published |
 | `source` | Opaque. Operations with equal sources are one row: applies of one host, updates of one spec. `fspec:<kind>:<host>`, `fspec:update:<spec dir>`, `fspec:apply:all`, `fspec:run:<package>`, `fspec:install:<search id>`, `fspec:uninstall:<search id>`, `fspec:undo:<host>` |
 | `title` | A sentence for people: `Applying g815`, `Updating fspec.lock`, `Rolling back e1504g`, `Running ripgrep`, `Installing Firefox`, `Uninstalling Firefox`; an undo starts as `Undoing the last change on g815` and takes the install's or uninstall's title once it has found the change |
 | `host` | The host being changed (an install's included), `null` for an update, a run and `apply --all` |

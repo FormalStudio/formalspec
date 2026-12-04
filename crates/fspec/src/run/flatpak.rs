@@ -6,7 +6,7 @@
 //! the app. Each run touches `used/<id>`, and `fspec gc --older-than` uninstalls the apps not run
 //! within the age.
 
-use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::SystemTime;
@@ -112,7 +112,6 @@ fn download(root: &Path, verb: &[&str], name: &str) -> Result<()> {
         let _ = stderr.read_to_string(&mut s);
         s
     });
-    let tty = std::io::stderr().is_terminal();
     let mut last = None;
     for line in BufReader::new(child.stdout.take().expect("piped")).lines() {
         let Some(pct) = percent(&line?) else { continue };
@@ -123,13 +122,6 @@ fn download(root: &Path, verb: &[&str], name: &str) -> Result<()> {
         }
         last = Some(pct);
         activity::progress(pct, 100, Unit::Percent, Some(name.to_string()), vec![]);
-        if tty {
-            eprint!("\r\x1b[K{name}: downloading {pct}%");
-            let _ = std::io::stderr().flush();
-        }
-    }
-    if tty && last.is_some() {
-        eprintln!();
     }
     let status = child.wait().context("waiting for flatpak")?;
     let errors = errors.join().unwrap_or_default();

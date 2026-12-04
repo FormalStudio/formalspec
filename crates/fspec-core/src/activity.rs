@@ -17,7 +17,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -34,6 +34,8 @@ pub const VERSION: u32 = 1;
 pub const INTERVAL: Duration = Duration::from_millis(50);
 /// How long the end of an operation waits for a relay's last lines.
 const RELAY_DRAIN: Duration = Duration::from_secs(2);
+/// How often an [`Observer`] is called while nothing changes, so what it draws can keep moving.
+const TICK: Duration = Duration::from_millis(80);
 /// `keys` is cut to this many.
 pub const MAX_KEYS: usize = 32;
 
@@ -47,6 +49,8 @@ pub enum Kind {
     Install,
     Uninstall,
     Undo,
+    /// Never published: a plan changes nothing a shell would show. See [`run_local`].
+    Plan,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,6 +158,7 @@ impl Operation {
             Kind::Install => "install",
             Kind::Uninstall => "uninstall",
             Kind::Undo => "undo",
+            Kind::Plan => "plan",
         };
         Operation {
             id: format!("{started:x}-{pid}"),
@@ -336,10 +341,23 @@ fn readable(stream: &UnixStream) -> bool {
     }
 }
 
+/// What this process draws its own operation with. It runs on the broadcaster thread: handed
+/// the operation after every change, every [`TICK`] in between, and a last time once it ended.
+pub type Observer = Box<dyn FnMut(&Operation) + Send>;
+
+static OBSERVER: OnceLock<fn() -> Option<Observer>> = OnceLock::new();
+
+/// Draw every operation this process starts with what `make` returns. A relay draws nothing:
+/// its parent does.
+pub fn observe(make: fn() -> Option<Observer>) {
+    let _ = OBSERVER.set(make);
+}
+
 /// The listening end of one operation, for as long as it runs.
 pub struct Publisher {
     shared: Arc<Shared>,
-    path: PathBuf,
+    /// `None` for an operation only this process sees.
+    path: Option<PathBuf>,
     broadcaster: Option<JoinHandle<()>>,
     acceptor: Option<JoinHandle<()>>,
 }
@@ -347,11 +365,22 @@ pub struct Publisher {
 impl Publisher {
     /// Listen for `op` in `dir`.
     pub fn start(dir: &Path, op: Operation) -> Result<Publisher> {
-        ready(dir)?;
-        sweep(dir);
-        let path = dir.join(format!("{}.sock", op.id));
-        let listener = UnixListener::bind(&path).with_context(|| format!("listening on {}", path.display()))?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        Publisher::start_with(Some(dir), op, None)
+    }
+
+    /// Without a `dir` nothing listens, and `observer` is all that sees `op`.
+    fn start_with(dir: Option<&Path>, op: Operation, observer: Option<Observer>) -> Result<Publisher> {
+        let listening = match dir {
+            Some(dir) => {
+                ready(dir)?;
+                sweep(dir);
+                let path = dir.join(format!("{}.sock", op.id));
+                let listener = UnixListener::bind(&path).with_context(|| format!("listening on {}", path.display()))?;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+                Some((path, listener))
+            }
+            None => None,
+        };
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner {
                 op,
@@ -364,26 +393,33 @@ impl Publisher {
             }),
             changed: Condvar::new(),
         });
-        let acceptor = {
-            let shared = shared.clone();
-            std::thread::Builder::new().name("activity-accept".into()).spawn(move || accept(&shared, &listener))?
+        let (path, acceptor) = match listening {
+            Some((path, listener)) => {
+                let shared = shared.clone();
+                let acceptor = std::thread::Builder::new()
+                    .name("activity-accept".into())
+                    .spawn(move || accept(&shared, &listener))?;
+                (Some(path), Some(acceptor))
+            }
+            None => (None, None),
         };
         let broadcaster = {
             let shared = shared.clone();
-            std::thread::Builder::new().name("activity-send".into()).spawn(move || broadcast(&shared))?
+            std::thread::Builder::new().name("activity-send".into()).spawn(move || broadcast(&shared, observer))?
         };
-        Ok(Publisher { shared, path, broadcaster: Some(broadcaster), acceptor: Some(acceptor) })
+        Ok(Publisher { shared, path, broadcaster: Some(broadcaster), acceptor })
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     /// The socket, for a child about to relay into it. The end of the operation waits (a short
     /// while) until that child's connection has closed, so its last changes are counted.
-    pub fn relay_for_child(&self) -> PathBuf {
+    pub fn relay_for_child(&self) -> Option<PathBuf> {
+        let path = self.path.clone()?;
         self.shared.lock().relays += 1;
-        self.path.clone()
+        Some(path)
     }
 
     pub fn step(&self, f: impl FnOnce(&mut Step)) {
@@ -426,9 +462,10 @@ impl Publisher {
         if let Some(b) = self.broadcaster.take() {
             let _ = b.join();
         }
+        let Some(path) = &self.path else { return };
         // The acceptor is blocked in accept: one more connection lets it see `closed`.
-        let woke = UnixStream::connect(&self.path).is_ok();
-        let _ = std::fs::remove_file(&self.path);
+        let woke = UnixStream::connect(path).is_ok();
+        let _ = std::fs::remove_file(path);
         if let Some(a) = self.acceptor.take().filter(|_| woke) {
             let _ = a.join();
         }
@@ -508,13 +545,22 @@ fn read(shared: &Shared, id: u64, mut stream: UnixStream) {
     }
 }
 
-fn broadcast(shared: &Shared) {
+fn broadcast(shared: &Shared, mut observer: Option<Observer>) {
     let mut sent = 0;
     loop {
         let mut g = shared.lock();
         while g.seq == sent && !g.closed {
-            g = shared.changed.wait(g).unwrap_or_else(|e| e.into_inner());
+            if observer.is_none() {
+                g = shared.changed.wait(g).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            let (woken, wait) = shared.changed.wait_timeout(g, TICK).unwrap_or_else(|e| e.into_inner());
+            g = woken;
+            if wait.timed_out() {
+                break;
+            }
         }
+        let seen = observer.is_some().then(|| g.op.clone());
         if g.seq != sent {
             sent = g.seq;
             let line = encode(Message::Update { op: g.op.clone() });
@@ -526,13 +572,20 @@ fn broadcast(shared: &Shared) {
                 kept
             });
         }
-        if g.closed && g.seq == sent {
+        let ended = g.closed && g.seq == sent;
+        if ended {
             for (_, s) in g.clients.drain(..) {
                 let _ = s.shutdown(Shutdown::Both);
             }
-            return;
         }
         drop(g);
+        // Outside the lock: a terminal that blocks the draw must not hold a step up.
+        if let (Some(observer), Some(op)) = (&mut observer, &seen) {
+            observer(op);
+        }
+        if ended {
+            return;
+        }
         std::thread::sleep(INTERVAL);
     }
 }
@@ -576,11 +629,25 @@ fn sink() -> MutexGuard<'static, Option<Sink>> {
 /// Run `body` as `op`, published in [`dir`] unless this process relays for a parent. A stream
 /// that cannot start costs the operation nothing but a warning.
 pub fn run<T>(op: Operation, body: impl FnOnce() -> Result<T>) -> Result<T> {
+    run_in(Some(&dir()), op, body)
+}
+
+/// Run `body` as `op` for this process's [`Observer`] alone: nothing listens, so no shell sees it.
+pub fn run_local<T>(op: Operation, body: impl FnOnce() -> Result<T>) -> Result<T> {
+    run_in(None, op, body)
+}
+
+fn run_in<T>(dir: Option<&Path>, op: Operation, body: impl FnOnce() -> Result<T>) -> Result<T> {
     let started = {
         let mut s = sink();
+        let observer = match &*s {
+            Some(_) => None,
+            None => OBSERVER.get().and_then(|make| make()),
+        };
         match &*s {
             Some(_) => false,
-            None => match Publisher::start(&dir(), op) {
+            None if dir.is_none() && observer.is_none() => false,
+            None => match Publisher::start_with(dir, op, observer) {
                 Ok(p) => {
                     *s = Some(Sink::Publisher(p));
                     true
@@ -609,7 +676,7 @@ pub fn relay(path: &Path) {
 /// operation.
 pub fn relay_path() -> Option<PathBuf> {
     match &*sink() {
-        Some(Sink::Publisher(p)) => Some(p.relay_for_child()),
+        Some(Sink::Publisher(p)) => p.relay_for_child(),
         _ => None,
     }
 }

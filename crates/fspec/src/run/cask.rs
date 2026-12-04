@@ -3,7 +3,6 @@
 //! there. Nothing goes in /Applications or Homebrew's records, and no privilege is needed. A cask
 //! whose app comes in a `.pkg` installer needs root and is refused, as are formulae.
 
-use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::SystemTime;
@@ -142,7 +141,6 @@ fn fetch(root: &Path, token: &str, cask: &Cask) -> Result<PathBuf> {
     std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
     activity::phase(Phase::Preparing, None);
     let part = root.join("download.part");
-    let tty = std::io::stderr().is_terminal();
     let mut last = None;
     let sha = LiveFetch::new().download(&cask.url, &part, &mut |done, total| {
         let Some(total) = total.filter(|t| *t > 0) else { return };
@@ -150,15 +148,8 @@ fn fetch(root: &Path, token: &str, cask: &Cask) -> Result<PathBuf> {
         if last != Some(pct) {
             last = Some(pct);
             activity::progress(pct, 100, Unit::Percent, Some(token.to_string()), vec![]);
-            if tty {
-                eprint!("\r\x1b[K{token}: downloading {pct}%");
-                let _ = std::io::stderr().flush();
-            }
         }
     })?;
-    if tty && last.is_some() {
-        eprintln!();
-    }
     if let Some(want) = &cask.sha256
         && !want.eq_ignore_ascii_case(&sha)
     {

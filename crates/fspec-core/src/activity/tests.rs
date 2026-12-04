@@ -42,7 +42,7 @@ fn a_client_joining_mid_operation_reads_where_it_is() {
             inner: None,
         }
     });
-    let first = client(p.path()).next().unwrap();
+    let first = client(p.path().unwrap()).next().unwrap();
     assert_eq!(first.v, VERSION);
     let Message::Snapshot { op } = &first.message else { panic!("{first:?}") };
     assert_eq!(op.step.phase, Phase::Committing);
@@ -69,7 +69,7 @@ fn every_line_is_flat_versioned_json() {
 fn the_last_line_is_the_result_and_the_socket_goes() {
     let (_tmp, dir) = stream_dir();
     let p = Publisher::start(&dir, op()).unwrap();
-    let path = p.path().to_path_buf();
+    let path = p.path().unwrap().to_path_buf();
     let lines = client(&path);
     for done in 1..=5 {
         p.step(|s| s.progress = Some(Progress { done, total: 5, unit: Unit::Resources }));
@@ -89,7 +89,7 @@ fn the_last_line_is_the_result_and_the_socket_goes() {
 fn a_failure_carries_its_error_and_no_result() {
     let (_tmp, dir) = stream_dir();
     let p = Publisher::start(&dir, op()).unwrap();
-    let lines = client(p.path());
+    let lines = client(p.path().unwrap());
     p.changed(1);
     p.finish(Some("zypper: exit 104".into()));
     let lines: Vec<Line> = lines.collect();
@@ -103,7 +103,7 @@ fn a_failure_carries_its_error_and_no_result() {
 fn a_dropped_publisher_ends_as_failed() {
     let (_tmp, dir) = stream_dir();
     let p = Publisher::start(&dir, op()).unwrap();
-    let lines = client(p.path());
+    let lines = client(p.path().unwrap());
     drop(p);
     let lines: Vec<Line> = lines.collect();
     assert_eq!(op_of(lines.last().unwrap()).state, State::Failed);
@@ -115,7 +115,7 @@ fn a_dropped_publisher_ends_as_failed() {
 fn a_burst_of_steps_is_sent_as_its_latest_state() {
     let (_tmp, dir) = stream_dir();
     let p = Publisher::start(&dir, op()).unwrap();
-    let lines = client(p.path());
+    let lines = client(p.path().unwrap());
     for done in 1..=10_000 {
         p.step(|s| s.progress = Some(Progress { done, total: 10_000, unit: Unit::Packages }));
     }
@@ -145,7 +145,7 @@ fn a_full_client_socket_never_blocks_a_send() {
 fn a_client_that_never_reads_is_cut_off_not_waited_on() {
     let (_tmp, dir) = stream_dir();
     let p = Publisher::start(&dir, op()).unwrap();
-    let stuck = UnixStream::connect(p.path()).unwrap();
+    let stuck = UnixStream::connect(p.path().unwrap()).unwrap();
     let big = "x".repeat(4000);
     let deadline = Instant::now() + Duration::from_secs(20);
     let (mut n, mut slowest) = (0u64, Duration::ZERO);
@@ -166,8 +166,8 @@ fn a_client_that_never_reads_is_cut_off_not_waited_on() {
 fn a_relay_sets_the_parent_step_and_nothing_else() {
     let (_tmp, dir) = stream_dir();
     let p = Publisher::start(&dir, op()).unwrap();
-    let lines = client(p.path());
-    let mut relay = Relay::connect(&p.relay_for_child()).unwrap();
+    let lines = client(p.path().unwrap());
+    let mut relay = Relay::connect(&p.relay_for_child().unwrap()).unwrap();
     assert!(relay.step(|s| {
         s.phase = Phase::Committing;
         s.scope = Some(Scope::System);
@@ -198,7 +198,7 @@ fn a_dead_operation_socket_is_swept() {
     assert!(dead.exists());
     let p = Publisher::start(&dir, op()).unwrap();
     assert!(!dead.exists());
-    assert_eq!(running(&dir), vec![p.path().to_path_buf()]);
+    assert_eq!(running(&dir), vec![p.path().unwrap().to_path_buf()]);
     p.finish(None);
 }
 
@@ -225,12 +225,32 @@ fn a_relay_that_exits_at_the_end_still_counts() {
     for _ in 0..20 {
         let (_tmp, dir) = stream_dir();
         let p = Publisher::start(&dir, op()).unwrap();
-        let lines = client(p.path());
-        let relay = Relay::connect(&p.relay_for_child()).unwrap();
+        let lines = client(p.path().unwrap());
+        let relay = Relay::connect(&p.relay_for_child().unwrap()).unwrap();
         assert!(send(&relay.stream, &encode(Message::Changed { changes: 3 })));
         drop(relay);
         p.finish(None);
         let lines: Vec<Line> = lines.collect();
         assert_eq!(op_of(lines.last().unwrap()).result.as_ref().unwrap().changes, 3);
     }
+}
+
+#[test]
+fn an_observer_sees_an_unpublished_operation_through_to_its_end() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let observer: Observer =
+        Box::new(move |op| sink.lock().unwrap().push((op.state, op.step.phase, op.result.clone())));
+    let p = Publisher::start_with(None, op(), Some(observer)).unwrap();
+    assert_eq!((p.path(), p.relay_for_child()), (None, None));
+    p.step(|s| s.phase = Phase::Planning);
+    // Longer than a tick: the observer is called while nothing changes too.
+    std::thread::sleep(TICK * 3);
+    p.changed(2);
+    p.finish(None);
+    let seen = seen.lock().unwrap();
+    assert!(seen.len() >= 3, "{seen:?}");
+    assert!(seen[..seen.len() - 1].iter().all(|(state, ..)| *state == State::Running));
+    let end = Some(Outcome { changes: 2, summary: "2 changes".into() });
+    assert_eq!(seen.last(), Some(&(State::Succeeded, Phase::Planning, end)));
 }

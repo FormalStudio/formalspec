@@ -4,6 +4,7 @@ mod backends;
 mod bootstrap;
 mod dev;
 mod info;
+mod progress;
 mod run;
 mod search;
 mod secret;
@@ -569,6 +570,7 @@ fn main() -> Result<()> {
     if let Some(relay) = &cli.activity_relay {
         fspec_core::activity::relay(relay);
     }
+    progress::install();
     let paths = paths(&cli)?;
     fspec_sources::catalog::VERBOSE.store(cli.verbose, std::sync::atomic::Ordering::Relaxed);
     let for_project = matches!(cli.command, Command::Plan { .. } | Command::Update { .. });
@@ -582,63 +584,71 @@ fn main() -> Result<()> {
             _ => dev::plan_here(&paths),
         },
         Command::Plan { host, json, all, dirty, rev, local, scope } => {
-            let pinned = match local {
-                true => Pinned::given(&spec_path, cli.checkout.clone(), cli.commit.clone())?,
-                false => Pinned::new(&spec_path, rev.as_deref())?,
+            let subject = host.clone().unwrap_or_else(local_hostname);
+            let title = match all {
+                true => "Planning every host".to_string(),
+                false => format!("Planning {subject}"),
             };
-            let spec = fspec_eval::evaluate(&pinned.spec_path)?;
-            if *all {
-                return plan_all(&spec, &paths, &pinned, *dirty);
-            }
-            let host = named(&spec, host.as_deref())?;
-            if remote_alias(host, &local_hostname(), &paths, *local).is_none()
-                && let Some(code) = bootstrap::run(
-                    &LiveRunner,
-                    &paths,
-                    host,
-                    &pinned.spec_dir,
-                    &std::env::args().skip(1).collect::<Vec<_>>(),
-                    *local,
-                )?
-            {
-                std::process::exit(code);
-            }
-            let alias = remote_alias(host, &local_hostname(), &paths, *local);
-            let here = alias.is_none();
-            if let Some(System::Distro(d)) = &host.system
-                && here
-                && !*json
-                && is_live(&paths)
-            {
-                let running = Facts::probe_local().1;
-                if d.distro != running {
-                    println!(
-                        "host {} declares {} and this machine runs {running}: `fspec switch --distro {}` installs it \
-                         beside this root",
-                        host.name, d.distro, d.distro
-                    );
-                    if let Some(line) = boot_line(&paths, host) {
+            fspec_core::activity::run_local(Operation::new(Kind::Plan, &subject, title, None), || {
+                let pinned = match local {
+                    true => Pinned::given(&spec_path, cli.checkout.clone(), cli.commit.clone())?,
+                    false => Pinned::new(&spec_path, rev.as_deref())?,
+                };
+                let spec = fspec_eval::evaluate(&pinned.spec_path)?;
+                if *all {
+                    return plan_all(&spec, &paths, &pinned, *dirty);
+                }
+                let host = named(&spec, host.as_deref())?;
+                if remote_alias(host, &local_hostname(), &paths, *local).is_none()
+                    && let Some(code) = bootstrap::run(
+                        &LiveRunner,
+                        &paths,
+                        host,
+                        &pinned.spec_dir,
+                        &std::env::args().skip(1).collect::<Vec<_>>(),
+                        *local,
+                    )?
+                {
+                    std::process::exit(code);
+                }
+                let alias = remote_alias(host, &local_hostname(), &paths, *local);
+                let here = alias.is_none();
+                if let Some(System::Distro(d)) = &host.system
+                    && here
+                    && !*json
+                    && is_live(&paths)
+                {
+                    let running = Facts::probe_local().1;
+                    if d.distro != running {
+                        println!(
+                            "host {} declares {} and this machine runs {running}: `fspec switch --distro {}` installs it \
+                             beside this root",
+                            host.name, d.distro, d.distro
+                        );
+                        if let Some(line) = boot_line(&paths, host) {
+                            println!("{line}");
+                        }
+                        return Ok(());
+                    }
+                }
+                let plan = match alias {
+                    Some(alias) => match pinned.remote(*dirty, true)?.plan(host, &alias)? {
+                        Planned::Plan(plan) => plan,
+                        Planned::Unreachable => bail!("host {} is unreachable over ssh ({alias})", host.name),
+                    },
+                    None => plan_local(&paths, &pinned, host, *scope)?,
+                };
+                fspec_core::activity::changed(plan.changes.len() as u64);
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&plan)?);
+                } else {
+                    println!("{plan}");
+                    if let Some(line) = boot_line(&paths, host).filter(|_| here) {
                         println!("{line}");
                     }
-                    return Ok(());
                 }
-            }
-            let plan = match alias {
-                Some(alias) => match pinned.remote(*dirty, true)?.plan(host, &alias)? {
-                    Planned::Plan(plan) => plan,
-                    Planned::Unreachable => bail!("host {} is unreachable over ssh ({alias})", host.name),
-                },
-                None => plan_local(&paths, &pinned, host, *scope)?,
-            };
-            if *json {
-                println!("{}", serde_json::to_string_pretty(&plan)?);
-            } else {
-                println!("{plan}");
-                if let Some(line) = boot_line(&paths, host).filter(|_| here) {
-                    println!("{line}");
-                }
-            }
-            Ok(())
+                Ok(())
+            })
         }
         Command::Update { pkgs, images, snapshots, cache, registry } => {
             let op = Operation::new(Kind::Update, &spec_dir.display().to_string(), "Updating fspec.lock", None);
