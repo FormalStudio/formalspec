@@ -135,7 +135,7 @@ pub fn github(
     cx: &Cx,
     out: &mut LockedPkg,
 ) -> Result<()> {
-    let release = pick_release(repo, cutoff, None, cx)?;
+    let release = pick_release(repo, cutoff, None, glob, cx)?;
     out.version = Some(trim_v(&release.tag_name).to_string());
     for p in platforms {
         let darwin = format!("{}-darwin", p.split('-').next().unwrap_or_default());
@@ -327,5 +327,38 @@ mod tests {
             assert!(a.url.as_deref().unwrap().ends_with("/CotEditor_5.1.0.dmg"), "{p}");
             assert_eq!(a.hash.as_deref(), Some("sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ="));
         }
+    }
+
+    #[test]
+    fn a_latest_release_without_the_asset_gives_way_to_the_newest_one_that_has_it() {
+        let digest = "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        let mac = |tag: &str, pre: bool| {
+            format!(
+                r#"{{"tag_name": "mac-{tag}", "prerelease": {pre}, "assets": [{{"name": "NetNewsWire{tag}.zip",
+                "browser_download_url": "https://example.com/NetNewsWire{tag}.zip", "digest": "{digest}"}}]}}"#
+            )
+        };
+        let ios = r#"{"tag_name": "iOS-7.3.1-7244", "assets": []}"#;
+        let all = format!("[{}, {ios}, {}, {}]", mac("7.4b1", true), mac("7.3.1", false), mac("7.3", false));
+        let fetch = MapFetch::default()
+            .with("https://api.github.com/repos/o/nnw/releases/latest", ios)
+            .with("https://api.github.com/repos/o/nnw/releases?per_page=100", all);
+        let runner = RecordingRunner::default();
+        let cx = Cx::new(&fetch, &runner);
+        let mut out = LockedPkg {
+            name: "netnewswire".into(),
+            source: "mac:github:o/nnw".into(),
+            version: None,
+            rev: None,
+            patches: None,
+            parts: Default::default(),
+            artifacts: Default::default(),
+        };
+        let platforms = ["x86_64-linux".to_string()];
+        github("o/nnw", Some("NetNewsWire*.zip"), &platforms, None, &cx, &mut out).unwrap();
+        assert_eq!(out.version.as_deref(), Some("mac-7.3.1"));
+
+        let err = github("o/nnw", Some("*.dmg"), &platforms, None, &cx, &mut out).unwrap_err();
+        assert!(format!("{err:#}").contains("o/nnw iOS-7.3.1-7244"), "{err:#}");
     }
 }

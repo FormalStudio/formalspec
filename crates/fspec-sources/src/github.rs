@@ -55,26 +55,45 @@ pub fn trim_v(tag: &str) -> &str {
 }
 
 /// The release to lock: the latest stable one, or the newest stable one published before `cutoff`.
-/// `prefix` restricts monorepo tags (`cli-v1.2.3`).
-pub fn pick_release(repo: &str, cutoff: Option<i64>, prefix: Option<&str>, cx: &Cx) -> Result<Release> {
+/// `prefix` restricts monorepo tags (`cli-v1.2.3`). With an `asset` glob it is the newest of those
+/// that has such an asset: a repository that releases two products under one name (a Mac app and
+/// its iOS build) has a latest release with none of the first.
+pub fn pick_release(
+    repo: &str,
+    cutoff: Option<i64>,
+    prefix: Option<&str>,
+    asset: Option<&str>,
+    cx: &Cx,
+) -> Result<Release> {
+    let has_asset = |r: &Release| asset.is_none_or(|g| r.assets.iter().any(|a| glob_match(g, &a.name)));
+    let mut latest = None;
     if cutoff.is_none() && prefix.is_none() {
         let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-        return serde_json::from_value(cx.fetch.get_json(&url)?).with_context(|| format!("parsing {url}"));
+        let release: Release =
+            serde_json::from_value(cx.fetch.get_json(&url)?).with_context(|| format!("parsing {url}"))?;
+        if has_asset(&release) {
+            return Ok(release);
+        }
+        latest = Some(release);
     }
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page=100");
     let all: Vec<Release> =
         serde_json::from_value(cx.fetch.get_json(&url)?).with_context(|| format!("parsing {url}"))?;
-    all.into_iter()
+    let mut stable = all
+        .into_iter()
         .filter(|r| !r.draft && !r.prerelease)
         .filter(|r| prefix.is_none_or(|p| r.tag_name.starts_with(p)))
-        .find(|r| match cutoff {
+        .filter(|r| match cutoff {
             Some(c) => r.published_at.as_deref().and_then(parse_time).is_some_and(|t| t <= c),
             None => true,
         })
-        .ok_or_else(|| match cutoff {
-            Some(_) => anyhow!("no stable release of {repo} is old enough for the release_age policy"),
-            None => anyhow!("{repo} has no stable release"),
-        })
+        .peekable();
+    // No release has the asset: the newest one is returned, for an error that names its assets.
+    let newest = latest.or_else(|| stable.peek().cloned());
+    stable.find(has_asset).or(newest).ok_or_else(|| match cutoff {
+        Some(_) => anyhow!("no stable release of {repo} is old enough for the release_age policy"),
+        None => anyhow!("{repo} has no stable release"),
+    })
 }
 
 /// The release a crate version was tagged as (`1.2.3`, `v1.2.3`, `name-v1.2.3`).
@@ -101,7 +120,7 @@ pub fn resolve(
 ) -> Result<()> {
     let release = match version {
         Some(v) => pick_release_tagged(repo, v, cx)?,
-        None => pick_release(repo, cutoff, None, cx)?,
+        None => pick_release(repo, cutoff, None, glob, cx)?,
     };
     out.version = Some(trim_v(&release.tag_name).to_string());
     for p in platforms {

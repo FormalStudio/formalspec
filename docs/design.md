@@ -163,7 +163,7 @@ package name or service name fail the plan.
 | Source | Example |
 | --- | --- |
 | aqua registry (default for CLI tools) | `pkg("ripgrep")` |
-| `github(repo)` | release assets matched per platform, or picked by an `asset = "tool-*-x86_64.pkg.tar.zst"` glob, which may name a distro package |
+| `github(repo)` | release assets matched per platform, or picked by an `asset = "tool-*-x86_64.pkg.tar.zst"` glob, which may name a distro package. With a glob the release is the newest stable one that has such an asset, so a repository whose latest release is another product's (an iOS build beside the Mac app) still resolves |
 | `npm(name)` | `npm("@anthropic-ai/claude-code")` |
 | `cargo(name)` | crates.io, prebuilt via cargo-binstall where available |
 | `flatpak(id)` | Flathub, `id/arch/branch` for a runtime such as a Vulkan layer, `remote` plus `repo` (a `.flatpakrepo` URL) for a vendor's own remote |
