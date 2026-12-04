@@ -62,8 +62,11 @@ impl Recipe {
         let path = |p: &Path| p.display().to_string();
         let (src, bld, out) = (path(&d.src), path(&d.build), path(&d.out));
         match self {
+            // Run from the source: rustup reads rust-toolchain.toml from the working directory, and
+            // a rustup with no default toolchain (a fresh CachyOS root) has nothing else to run.
             Recipe::Cargo => vec![
-                Cmd::new("cargo")
+                Cmd::new("sh")
+                    .args(["-c", r#"cd "$0" && exec cargo "$@""#, &src])
                     .args(["build", "--release", "--locked", "--manifest-path"])
                     .arg(path(&d.src.join("Cargo.toml")))
                     .args(["--target-dir", &bld])
@@ -148,7 +151,7 @@ mod tests {
         assert_eq!(
             lines(Recipe::Cargo, &["--features", "pipewire"]),
             [
-                "cargo build --release --locked --manifest-path /w/src/Cargo.toml --target-dir /w/build --features pipewire"
+                r#"sh -c 'cd "$0" && exec cargo "$@"' /w/src build --release --locked --manifest-path /w/src/Cargo.toml --target-dir /w/build --features pipewire"#
             ]
         );
         assert_eq!(

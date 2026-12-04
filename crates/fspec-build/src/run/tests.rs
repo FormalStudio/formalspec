@@ -31,10 +31,11 @@ impl Runner for Fake {
             }
         }
         let in_podman = cmd.program == "podman" && cmd.args[0] == "run";
-        let builds = cmd.program == "cargo" || (cmd.program == "sh" && !cmd.env.is_empty()) || in_podman;
+        let cargo = cmd.program == "sh" && cmd.args.contains(&"--target-dir".to_string());
+        let builds = cargo || (cmd.program == "sh" && !cmd.env.is_empty()) || in_podman;
         if builds {
             let dir = match cmd.program.as_str() {
-                "cargo" => PathBuf::from(arg("--target-dir").unwrap()).join("release"),
+                _ if cargo => PathBuf::from(arg("--target-dir").unwrap()).join("release"),
                 "podman" => {
                     let out = cmd.args.iter().find_map(|a| a.strip_prefix("FSPEC_OUT=")).unwrap();
                     PathBuf::from(out).join("bin")
@@ -100,7 +101,8 @@ fn cargo_build_runs_the_exact_sequence_and_packs_executables_at_the_top() {
     assert!(calls[4].ends_with("checkout -q -f FETCH_HEAD"));
     assert!(calls[5].ends_with("clean -q -ffd"));
     assert!(calls[6].ends_with("apply <spec>/patches/one.patch"));
-    assert!(calls[7].starts_with("cargo build --release --locked --manifest-path "));
+    assert!(calls[7].starts_with("sh -c "), "{calls:?}");
+    assert!(calls[7].contains("exec cargo") && calls[7].contains(" build --release --locked --manifest-path "));
     assert!(calls[7].ends_with("--features pipewire"));
     assert_eq!(calls.len(), 8);
 
@@ -244,7 +246,7 @@ fn a_second_build_reuses_the_checkout_and_the_target_dir() {
     let second = fake.calls.lock().unwrap().clone();
     assert!(!second.iter().any(|c| c.starts_with("git init")), "{second:?}");
     assert!(second.iter().any(|c| c.ends_with("fetch -q --depth 1 origin def456")), "{second:?}");
-    let target = |calls: &[String]| calls.iter().find(|c| c.starts_with("cargo ")).unwrap().clone();
+    let target = |calls: &[String]| calls.iter().find(|c| c.contains("exec cargo")).unwrap().clone();
     assert_eq!(target(&first), target(&second));
     let cache = out.path().join("tool-x86_64-linux");
     assert!(target(&second).contains(&format!("--target-dir {}", cache.join("build").display())), "{second:?}");
@@ -266,7 +268,7 @@ fn a_build_of_what_the_last_one_built_takes_its_archive_without_building() {
     assert_eq!(fs::read(&first.archive).unwrap(), fs::read(&second.archive).unwrap());
 
     build(&fake, &Job { rev: "def456", cache: cache.path(), ..job(&p, spec.path(), second_out.path()) }).unwrap();
-    assert!(fake.calls.lock().unwrap().iter().any(|c| c.starts_with("cargo ")), "another rev builds");
+    assert!(fake.calls.lock().unwrap().iter().any(|c| c.contains("exec cargo")), "another rev builds");
 }
 
 #[test]
