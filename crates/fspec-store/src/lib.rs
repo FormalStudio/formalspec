@@ -20,7 +20,7 @@ use fspec_core::facts::{Init, Os};
 use fspec_core::journal::{Journal, copy_any, remove_any};
 use fspec_core::lock::{Artifact, LockedPkg};
 use fspec_core::par;
-use fspec_core::resource::{Pkg, PkgMode, Source};
+use fspec_core::resource::{Pkg, PkgMode, Scope, Source};
 use fspec_core::runner::{Cmd, Runner};
 use fspec_core::state::Entry;
 use fspec_core::{Backend, Cx, Lock, Op, Phase, Resource, State};
@@ -349,7 +349,9 @@ impl Backend for StoreBackend {
                     fs::write(&marker, out)?;
                 }
                 Kind::Archive { origin, dirname, artifact } => {
-                    if root.join("store").join(&dirname).exists() || !build_tool_present(p, &origin) {
+                    if root.join("store").join(&dirname).exists()
+                        || missing_tool(p, &origin, &search_path(), npm::BREW).is_some()
+                    {
                         continue;
                     }
                     archives.push((p, origin, dirname, artifact));
@@ -406,7 +408,17 @@ impl Backend for StoreBackend {
             let inst = match keeps_installed(cx, op, p) {
                 // A self-managed package keeps its tree, not the apps an older spec listed.
                 Some(kept) => Installed { apps: p.apps.clone(), ..kept },
-                None => install(cx, p, staging, journal).with_context(|| format!("installing {}", p.name))?,
+                None => match install(cx, p, staging, journal) {
+                    Ok(inst) => inst,
+                    Err(e) => match awaited_tool(cx, op, p) {
+                        Some(tool) => {
+                            let why = format!("{tool} is not installed yet, the next apply installs {}", p.name);
+                            records.insert(op.key.clone(), fspec_core::apply::deferred(why));
+                            continue;
+                        }
+                        None => return Err(e.context(format!("installing {}", p.name))),
+                    },
+                },
             };
             for (name, rel) in &inst.bins {
                 generation.link(name, &link_target(&inst.store, rel))?;
@@ -445,15 +457,30 @@ impl Backend for StoreBackend {
 
 /// Download (or pull) a package's locked artifact, verify it and unpack it into `dest`, patched
 /// and, for npm, installed. `scratch` holds downloads on the way.
-/// Whether the tool `unpack_into` runs for `p` is on PATH. When it is not, the build waits for
-/// commit, which runs after the Packages phase that may install it.
-fn build_tool_present(p: &Pkg, origin: &Origin) -> bool {
+/// The tool `unpack_into` runs for `p`, when `path` (and, for npm, a Homebrew keg) has none. The
+/// build then waits for commit, which runs after the Packages phase that may install it.
+fn missing_tool(p: &Pkg, origin: &Origin, path: &str, kegs: &[&str]) -> Option<&'static str> {
     let tool = match (origin, &p.source) {
         (Origin::Oci { .. }, _) => "oras",
-        (_, Source::Npm { .. }) => "npm",
-        _ => return true,
+        (_, Source::Npm { .. }) => return npm::find(path, kegs).is_none().then_some("npm"),
+        _ => return None,
     };
-    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(tool).is_file()))
+    (!std::env::split_paths(path).any(|d| d.join(tool).is_file())).then_some(tool)
+}
+
+fn search_path() -> String {
+    std::env::var("PATH").unwrap_or_default()
+}
+
+/// The tool a package new to a Mac is still waiting for. Homebrew installs in the user scope,
+/// which runs after this one, so the first apply of a new Mac reaches the store with no npm or
+/// oras yet.
+fn awaited_tool(cx: &Cx, op: &Op, p: &Pkg) -> Option<&'static str> {
+    if cx.facts.os != Os::Darwin || cx.scope != Scope::System || op.current.is_some() {
+        return None;
+    }
+    let Kind::Archive { origin, .. } = target(cx, p).ok()?.kind else { return None };
+    missing_tool(p, &origin, &search_path(), npm::BREW)
 }
 
 /// A disk image mounts through hdiutil; everything else unpacks in process.
@@ -876,6 +903,31 @@ fn nix_bins(out: &Path) -> Result<BTreeMap<String, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_is_missing_until_the_path_or_a_node_keg_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, opt) = (dir.path().join("bin"), dir.path().join("opt"));
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(opt.join("node@24/bin")).unwrap();
+        let (path, kegs) = (bin.to_str().unwrap(), [opt.to_str().unwrap()]);
+        let pkg = |source: Value| -> Pkg {
+            serde_json::from_value(serde_json::json!({"name": "tool", "source": source})).unwrap()
+        };
+        let npm = pkg(serde_json::json!({"kind": "npm", "name": "tool"}));
+        let git = pkg(serde_json::json!({"kind": "git", "url": "https://example/t", "rev": "main"}));
+        let (url, oci) =
+            (Origin::Url { url: "https://example/t.tgz", hash: "sha256-x" }, Origin::Oci { reference: "r" });
+
+        assert_eq!(missing_tool(&npm, &url, path, &kegs), Some("npm"));
+        assert_eq!(missing_tool(&git, &oci, path, &kegs), Some("oras"));
+        assert_eq!(missing_tool(&git, &url, path, &kegs), None);
+
+        fs::write(opt.join("node@24/bin/npm"), "").unwrap();
+        fs::write(bin.join("oras"), "").unwrap();
+        assert_eq!(missing_tool(&npm, &url, path, &kegs), None);
+        assert_eq!(missing_tool(&git, &oci, path, &kegs), None);
+    }
 
     #[test]
     fn a_stored_package_is_relabelled_only_under_selinux() {

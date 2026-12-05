@@ -677,7 +677,10 @@ npm packages are the registry tarball. One without runtime `dependencies` is
 unpacked and its `bin` linked; one with dependencies is installed with
 `npm install --omit=dev --prefix <dir>`, so the host needs npm on PATH. On a
 Mac that has none there, the newest Homebrew `node@N` keg supplies it, since
-Homebrew links nothing of a versioned formula. The
+Homebrew links nothing of a versioned formula. On a Mac without `brew_user`,
+Homebrew installs in the user scope, after the store: a package new to the Mac
+that needs an npm or oras Homebrew has not installed yet is deferred, and the
+next apply installs it. The
 `nix` source runs `nix build --no-link --print-out-paths nixpkgs#<attr>` (pinned
 to the lock's `rev` when set) and links the result's `bin/`; nothing is hashed or
 copied.

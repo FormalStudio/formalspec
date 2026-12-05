@@ -33,15 +33,14 @@ fn manifest(path: &Path) -> Result<Manifest> {
 }
 
 /// Where Homebrew keeps its kegs, on Apple silicon and on Intel.
-const BREW: &[&str] = &["/opt/homebrew/opt", "/usr/local/opt"];
+pub const BREW: &[&str] = &["/opt/homebrew/opt", "/usr/local/opt"];
 
 /// npm as an apply finds it: on `path`, else in the newest `node@N` keg under `kegs`. Homebrew
-/// links nothing of a versioned formula, so a Mac that installs one has npm with nothing on PATH,
-/// and a first apply over ssh runs before any shell config adds the keg. The keg goes on the
-/// command's PATH too, since npm starts through `env node`.
-fn npm(path: &str, kegs: &[&str]) -> Cmd {
+/// links nothing of a versioned formula, so a Mac that installs one has npm with nothing on PATH.
+/// The keg goes on the command's PATH too, since npm starts through `env node`.
+pub fn find(path: &str, kegs: &[&str]) -> Option<Cmd> {
     if std::env::split_paths(path).any(|d| d.join("npm").is_file()) {
-        return Cmd::new("npm");
+        return Some(Cmd::new("npm"));
     }
     let keg = |opt: &&str| -> Option<(u32, PathBuf)> {
         let found = fs::read_dir(opt).ok()?.flatten().filter_map(|e| {
@@ -51,12 +50,8 @@ fn npm(path: &str, kegs: &[&str]) -> Cmd {
         });
         found.max()
     };
-    match kegs.iter().filter_map(keg).max() {
-        Some((_, bin)) => {
-            Cmd::new(bin.join("npm").display().to_string()).env("PATH", format!("{}:{path}", bin.display()))
-        }
-        None => Cmd::new("npm"),
-    }
+    let (_, bin) = kegs.iter().filter_map(keg).max()?;
+    Some(Cmd::new(bin.join("npm").display().to_string()).env("PATH", format!("{}:{path}", bin.display())))
 }
 
 /// Turn the freshly unpacked tarball in `dir` into an installed tree. With runtime
@@ -67,7 +62,8 @@ pub fn finish(runner: &dyn Runner, dir: &Path, tarball: &Path, npm_name: &str) -
         remove_any(dir)?;
         fs::create_dir_all(dir)?;
         let path = std::env::var("PATH").unwrap_or_default();
-        let cmd = npm(&path, BREW).args(["install", "--omit=dev", "--prefix"]).arg(dir.display().to_string());
+        let npm = find(&path, BREW).unwrap_or_else(|| Cmd::new("npm"));
+        let cmd = npm.args(["install", "--omit=dev", "--prefix"]).arg(dir.display().to_string());
         runner.check(&cmd.arg(tarball.display().to_string())).with_context(|| format!("installing {npm_name}"))?;
         return Ok(());
     }
@@ -125,15 +121,14 @@ mod tests {
         fs::create_dir_all(&bin).unwrap();
         let path = bin.to_str().unwrap();
 
-        let cmd = npm(path, &kegs);
+        let cmd = find(path, &kegs).unwrap();
         assert_eq!(cmd.program, keg.join("npm").display().to_string());
         assert_eq!(cmd.env, [("PATH".to_string(), format!("{}:{path}", keg.display()))]);
 
-        let cmd = npm(path, &[tmp.path().join("none").to_str().unwrap()]);
-        assert_eq!((cmd.program.as_str(), cmd.env.len()), ("npm", 0));
+        assert!(find(path, &[tmp.path().join("none").to_str().unwrap()]).is_none());
 
         fs::write(bin.join("npm"), "").unwrap();
-        let cmd = npm(path, &kegs);
+        let cmd = find(path, &kegs).unwrap();
         assert_eq!((cmd.program.as_str(), cmd.env.len()), ("npm", 0));
     }
 }
