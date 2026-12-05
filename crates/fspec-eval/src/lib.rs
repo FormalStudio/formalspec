@@ -630,28 +630,37 @@ fn host_<'v>(
     {
         bail!("{what}: brew_prefix `{prefix}` must be an absolute path");
     }
-    if let Some(by) = map.get("brew_user").and_then(Json::as_str).map(str::to_string) {
-        // Casks copy apps into /Applications, which is root:admin 0775.
-        let declared = declared_users.iter().find(|u| u["name"] == by.as_str());
-        if declared.and_then(|u| u.get("admin")).and_then(Json::as_bool) != Some(true) {
-            bail!(
-                "{what}: user({by}) is the brew_user, so it installs casks into /Applications, which only the admin group can write; declare it in users with admin = True"
-            );
-        }
-        let owned = declared_users.iter_mut().filter_map(|u| u.get_mut("resources")?.as_array_mut()).flatten();
-        for r in resources.iter_mut().chain(owned) {
-            if r.get("kind").and_then(Json::as_str) == Some("pkg")
-                && let Some(source) = r.get_mut("source").and_then(Json::as_object_mut)
-                && source.get("kind").and_then(Json::as_str) == Some("brew")
-            {
-                source.insert("user".into(), by.clone().into());
-                if let Some(prefix) = &brew_prefix {
-                    source.insert("prefix".into(), prefix.clone().into());
-                }
+    let brew_user = map.get("brew_user").and_then(Json::as_str).map(str::to_string);
+    match &brew_user {
+        Some(by) => {
+            // Casks copy apps into /Applications, which is root:admin 0775.
+            let declared = declared_users.iter().find(|u| u["name"] == by.as_str());
+            if declared.and_then(|u| u.get("admin")).and_then(Json::as_bool) != Some(true) {
+                bail!(
+                    "{what}: user({by}) is the brew_user, so it installs casks into /Applications, which only the admin group can write; declare it in users with admin = True"
+                );
             }
         }
-    } else if brew_prefix.is_some() {
-        bail!("{what}: brew_prefix names the Homebrew that brew_user runs; set brew_user too");
+        None if brew_prefix.is_some() => {
+            bail!("{what}: brew_prefix names the Homebrew that brew_user runs; set brew_user too")
+        }
+        None => {}
+    }
+    // The account and the binary a brew package runs as are the host's alone: whatever a source
+    // carried, however it was built, is replaced.
+    let owned = declared_users.iter_mut().filter_map(|u| u.get_mut("resources")?.as_array_mut()).flatten();
+    for r in resources.iter_mut().chain(owned) {
+        if r.get("kind").and_then(Json::as_str) == Some("pkg")
+            && let Some(source) = r.get_mut("source").and_then(Json::as_object_mut)
+            && source.get("kind").and_then(Json::as_str) == Some("brew")
+        {
+            for (key, value) in [("user", &brew_user), ("prefix", &brew_prefix)] {
+                match value {
+                    Some(v) => source.insert(key.into(), v.clone().into()),
+                    None => source.remove(key),
+                };
+            }
+        }
     }
     if declared_users.iter().any(|u| u.get("modules").is_some()) {
         map.insert("home_user".into(), declared_users[0]["name"].clone());

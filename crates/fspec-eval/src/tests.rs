@@ -716,6 +716,15 @@ fn a_brew_prefix_is_stamped_on_every_brew_source_and_needs_a_brew_user() {
     assert!(err.contains("set brew_user too"), "{err}");
     let err = format!("{:#}", eval_str(&spec(r#"brew_user = "brew", brew_prefix = "opt/brew","#), &[]).unwrap_err());
     assert!(err.contains("must be an absolute path"), "{err}");
+    // A source that reaches the host with either field loses it.
+    let smuggled = r#"hosts = [host("mac", platform = "aarch64-darwin",
+    modules = [pkg("jq", source = {"kind": "brew", "user": "root", "prefix": "/tmp/x"})])]"#;
+    if let Ok(spec) = eval_str(smuggled, &[]) {
+        let clean = spec.host("mac").unwrap().desired().into_iter().all(|d| {
+            !matches!(&d.resource, Resource::Pkg(p) if matches!(&p.source, Source::Brew { user: Some(_), .. } | Source::Brew { prefix: Some(_), .. }))
+        });
+        assert!(clean);
+    }
     let own = r#"hosts = [host("mac", platform = "aarch64-darwin", modules = [pkg("jq", source = brew(prefix = "/tmp/x"))])]"#;
     let err = format!("{:#}", eval_str(own, &[]).unwrap_err());
     assert!(err.contains("brew() takes no prefix"), "{err}");
