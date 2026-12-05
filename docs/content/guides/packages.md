@@ -194,7 +194,8 @@ pkg("vtsls", version = "0.3.0", source = npm("@vtsls/language-server")),
 
 The artifact is the registry tarball. A package without runtime `dependencies` is unpacked and
 its `bin` entries are linked. A package with dependencies is installed with
-`npm install --omit=dev --prefix <dir>`, so the host needs `npm` on `PATH`.
+`npm install --omit=dev --prefix <dir>`, so the host needs `npm` on `PATH`. A Mac with Homebrew's
+`node@24` (or another `node@N`) and no `npm` on `PATH` uses the one in that keg.
 
 ### cargo
 

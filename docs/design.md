@@ -675,7 +675,9 @@ once and never touched by later lock changes.
 
 npm packages are the registry tarball. One without runtime `dependencies` is
 unpacked and its `bin` linked; one with dependencies is installed with
-`npm install --omit=dev --prefix <dir>`, so the host needs npm on PATH. The
+`npm install --omit=dev --prefix <dir>`, so the host needs npm on PATH. On a
+Mac that has none there, the newest Homebrew `node@N` keg supplies it, since
+Homebrew links nothing of a versioned formula. The
 `nix` source runs `nix build --no-link --print-out-paths nixpkgs#<attr>` (pinned
 to the lock's `rev` when set) and links the result's `bin/`; nothing is hashed or
 copied.
