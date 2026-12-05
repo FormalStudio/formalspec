@@ -175,6 +175,8 @@ An admin who can `sudo` runs one `fspec apply`:
    `.git` and with only the `.age` files of that account's own secrets, removed when the pass ends. A pass is refused, and the
    others still run, when the spec lacks the last `fspec app` change that user made. Each user's
    state stays in their own `~/.local/state/fspec`, so nobody's apply removes another's files.
+   An admin who is not root hands this step to `sudo fspec` as a whole, like the system scope,
+   so a sudoers rule that allows the fspec binary alone covers a full apply.
 
 ```console
 $ fspec apply

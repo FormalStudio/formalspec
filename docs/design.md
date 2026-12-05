@@ -512,7 +512,11 @@ scope and runs as the applying account, unless the host names a `brew_user`:
 then evaluation stamps that account on every brew source (`source.user`, which
 `brew(...)` itself refuses and which the lock key leaves out), the package is
 machine-wide and in the system scope, and the backend runs `sudo -u <user> -H
-brew`. A host's `brew_prefix` is stamped beside it (`source.prefix`) and the
+brew`. The other users' passes of a full apply or plan need root to stage a
+spec for another account and to enter its session, so a caller who is not root
+runs them through one `sudo fspec ... --others-for <caller>`, never through
+`sudo chown` or `sudo launchctl` of its own: sudo then only ever runs the fspec
+binary. A host's `brew_prefix` is stamped beside it (`source.prefix`) and the
 backend then runs `<prefix>/bin/brew`, a second Homebrew for a Mac whose
 `/opt/homebrew` belongs to someone else; it is an evaluation error without
 `brew_user`. Setting `brew_user` on a host whose brew packages were in the user scope

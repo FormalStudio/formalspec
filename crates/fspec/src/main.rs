@@ -47,6 +47,10 @@ struct Cli {
     /// the state records as applied.
     #[arg(long, global = true, hide = true)]
     commit: Option<String>,
+    /// The account that started a full apply or plan, on the sudo end that runs the other users'
+    /// passes for it.
+    #[arg(long, global = true, hide = true)]
+    others_for: Option<String>,
     /// The parent's operation socket, on the sudo end of the system scope: its progress is sent
     /// there instead of published.
     #[arg(long, global = true, hide = true)]
@@ -599,6 +603,10 @@ fn main() -> Result<()> {
                     return plan_all(&spec, &paths, &pinned, *dirty);
                 }
                 let host = named(&spec, host.as_deref())?;
+                if let Some(me) = cli.others_for.as_deref().filter(|_| *local) {
+                    println!("{}", serde_json::to_string(&plan_others_as(&paths, &pinned, host, me)?)?);
+                    return Ok(());
+                }
                 if remote_alias(host, &local_hostname(), &paths, *local).is_none()
                     && let Some(code) = bootstrap::run(
                         &LiveRunner,
@@ -802,7 +810,11 @@ fn main() -> Result<()> {
                 let spec = fspec_eval::evaluate(&spec_path)?;
                 if *local {
                     let pinned = Pinned::given(&spec_path, cli.checkout.clone(), cli.commit.clone())?;
-                    return apply_local(&paths, &pinned, named(&spec, host.as_deref())?, *scope, wait, skip);
+                    let host = named(&spec, host.as_deref())?;
+                    if let Some(me) = &cli.others_for {
+                        return apply_others_as(&paths, &pinned, host, me, wait, skip);
+                    }
+                    return apply_local(&paths, &pinned, host, *scope, wait, skip);
                 }
                 let this = local_hostname();
                 let queue = paths.user_state_dir().join("queue");
@@ -1825,10 +1837,27 @@ fn plan_local(paths: &Paths, pinned: &Pinned, host: &Host, scope: Option<ScopeAr
     Ok(merge(plans))
 }
 
+/// Whether the other users' passes go through `sudo fspec`: staging a spec for another account
+/// and entering its session need root, and a caller's sudo may cover this binary alone.
+fn others_need_sudo(paths: &Paths, host: &Host, me: &str) -> Result<bool> {
+    Ok(is_live(paths) && users::supported(host)? && host.user_scopes().any(|u| u.name != me) && !is_root(&LiveRunner)?)
+}
+
 /// The plans of the other users with modules, each made by fspec run as that user.
 fn plan_others(paths: &Paths, pinned: &Pinned, host: &Host) -> Result<Plan> {
+    let me = account(paths)?;
+    if others_need_sudo(paths, host, &me)? {
+        let command = ["plan", "--json", "--local"];
+        let out = sudo_fspec(&pinned.spec_path, &host.name, paths, &command, &["--others-for", &me], Some(pinned))?;
+        return serde_json::from_slice(&out).context("reading the other users' plans from sudo");
+    }
+    plan_others_as(paths, pinned, host, &me)
+}
+
+/// [`plan_others`] for the account `me`, as root or where no pass needs it.
+fn plan_others_as(paths: &Paths, pinned: &Pinned, host: &Host, me: &str) -> Result<Plan> {
     let mut all = Plan { host: host.name.clone(), changes: vec![], unsupported: vec![] };
-    let Some(others) = others(paths, pinned, host)? else { return Ok(all) };
+    let Some(others) = others(paths, pinned, host, me)? else { return Ok(all) };
     let args = ["plan", "--json", "--local", "--scope", "user", "--host", host.name.as_str()];
     for (name, uid) in &others.users {
         let Some(uid) = uid else {
@@ -1883,18 +1912,17 @@ impl Others {
 }
 
 /// `None` when there is no other user to run, or the platform leaves each user to apply their own.
-fn others(paths: &Paths, pinned: &Pinned, host: &Host) -> Result<Option<Others>> {
+fn others(paths: &Paths, pinned: &Pinned, host: &Host, me: &str) -> Result<Option<Others>> {
     if !is_live(paths) {
         return Ok(None);
     }
-    let me = account(paths)?;
     if !users::supported(host)? {
         for u in host.user_scopes().filter(|u| u.name != me) {
             eprintln!("user {}: its user scope applies when {} runs `fspec apply --scope user`", u.name, u.name);
         }
         return Ok(None);
     }
-    let users = users::others(&LiveRunner, host, &me)?;
+    let users = users::others(&LiveRunner, host, me)?;
     if users.is_empty() {
         return Ok(None);
     }
@@ -1911,7 +1939,31 @@ fn others(paths: &Paths, pinned: &Pinned, host: &Host) -> Result<Option<Others>>
 
 /// Applies the other users with modules, each as itself, after the caller's own scopes.
 fn apply_others(paths: &Paths, pinned: &Pinned, host: &Host, wait: bool, skip_secrets: bool) -> Result<()> {
-    let Some(others) = others(paths, pinned, host)? else { return Ok(()) };
+    let me = account(paths)?;
+    if others_need_sudo(paths, host, &me)? {
+        let mut command = vec!["apply", "--local"];
+        if !wait {
+            command.push("--no-wait");
+        }
+        if skip_secrets {
+            command.push("--skip-undecryptable-secrets");
+        }
+        sudo_fspec(&pinned.spec_path, &host.name, paths, &command, &["--others-for", &me], Some(pinned))?;
+        return Ok(());
+    }
+    apply_others_as(paths, pinned, host, &me, wait, skip_secrets)
+}
+
+/// [`apply_others`] for the account `me`, as root or where no pass needs it.
+fn apply_others_as(
+    paths: &Paths,
+    pinned: &Pinned,
+    host: &Host,
+    me: &str,
+    wait: bool,
+    skip_secrets: bool,
+) -> Result<()> {
+    let Some(others) = others(paths, pinned, host, me)? else { return Ok(()) };
     let mut args = vec!["apply", "--local", "--scope", "user", "--host", host.name.as_str()];
     if !wait {
         args.push("--no-wait");
@@ -2340,6 +2392,18 @@ fn is_root(runner: &dyn Runner) -> Result<bool> {
 /// there is a terminal to ask in, else through `pkexec`, so a run started by the desktop shell
 /// gets its polkit agent's prompt and fspec never handles a password.
 fn sudo_system(spec: &Path, host: &str, paths: &Paths, command: &[&str], pinned: Option<&Pinned>) -> Result<Vec<u8>> {
+    sudo_fspec(spec, host, paths, command, &["--scope", "system"], pinned)
+}
+
+/// `command` run by this fspec as root, for the part of it `part` selects.
+fn sudo_fspec(
+    spec: &Path,
+    host: &str,
+    paths: &Paths,
+    command: &[&str],
+    part: &[&str],
+    pinned: Option<&Pinned>,
+) -> Result<Vec<u8>> {
     let how = app::escalate();
     let exe = match how {
         app::Escalate::Sudo => std::env::current_exe()?,
@@ -2370,7 +2434,7 @@ fn sudo_system(spec: &Path, host: &str, paths: &Paths, command: &[&str], pinned:
     if let Some(relay) = fspec_core::activity::relay_path() {
         sudo.arg("--activity-relay").arg(relay);
     }
-    sudo.args(command).args(["--scope", "system", "--host", host]);
+    sudo.args(command).args(part).args(["--host", host]);
     if let Some(checkout) = pinned.and_then(|p| p.checkout.as_deref()) {
         sudo.arg("--checkout").arg(checkout);
     }
@@ -2381,16 +2445,17 @@ fn sudo_system(spec: &Path, host: &str, paths: &Paths, command: &[&str], pinned:
     if capture {
         sudo.stdout(std::process::Stdio::piped());
     }
-    let what = match how {
+    let tool = match how {
         app::Escalate::Sudo => "sudo",
         app::Escalate::Pkexec => "pkexec",
     };
-    let out = sudo.spawn().and_then(|c| c.wait_with_output()).with_context(|| format!("running {what}"))?;
+    let what = if part.contains(&"system") { "system scope" } else { "other users'" };
+    let out = sudo.spawn().and_then(|c| c.wait_with_output()).with_context(|| format!("running {tool}"))?;
     if !out.status.success() {
         if let Some(why) = out.status.code().filter(|_| how == app::Escalate::Pkexec).and_then(app::pkexec_failure) {
-            bail!("system scope {}: {why}", command[0]);
+            bail!("{what} {}: {why}", command[0]);
         }
-        bail!("system scope {} failed", command[0]);
+        bail!("{what} {} failed", command[0]);
     }
     Ok(out.stdout)
 }
