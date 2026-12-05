@@ -1874,8 +1874,7 @@ impl Others {
         };
         let cmd = users::command(self.root, pass, &how, args);
         let out = LiveRunner.run(&if interactive { cmd.interactive() } else { cmd });
-        // SAFETY: getuid cannot fail and touches no memory.
-        staged.release(&LiveRunner, self.root, unsafe { libc::getuid() })?;
+        staged.release(&LiveRunner)?;
         out
     }
 }

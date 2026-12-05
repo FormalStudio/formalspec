@@ -107,10 +107,11 @@ pub fn read_marker(path: &Path) -> Result<String> {
 }
 
 /// A copy of the spec only one pass's account can read, in a 0700 directory under `/tmp` that
-/// account owns. [`Staged::release`] hands it back to the caller, who removes it.
+/// account owns. [`Staged::release`] removes it.
 pub struct Staged {
     dir: tempfile::TempDir,
     pub spec: PathBuf,
+    owner: String,
 }
 
 /// Stage `spec_dir` for `pass` (see [`copy`]), leaving out every `.age` file but the sources of
@@ -128,14 +129,15 @@ pub fn stage(
     let dest = dir.path().join("spec");
     copy(spec_dir, &dest, &own_secrets(host, &pass.name))?;
     runner.check(&as_root(root, &["chown", "-R", &pass.uid.to_string(), &dir.path().display().to_string()]))?;
-    Ok(Staged { spec: dest.join(spec_file), dir })
+    Ok(Staged { spec: dest.join(spec_file), dir, owner: pass.name.clone() })
 }
 
 impl Staged {
-    /// Give the copy back to `uid`, the caller, so dropping it removes it.
-    pub fn release(self, runner: &dyn Runner, root: bool, uid: u32) -> Result<()> {
+    /// Remove the copy as the account that owns it. The account could write there during its
+    /// pass, so a chown back to the caller would also take whatever it hard-linked into the tree.
+    pub fn release(self, runner: &dyn Runner) -> Result<()> {
         let path = self.dir.path().display().to_string();
-        runner.check(&as_root(root, &["chown", "-R", &uid.to_string(), &path]))?;
+        runner.check(&Cmd::new("sudo").args(["-u", &self.owner, "rm", "-rf", &path]))?;
         Ok(())
     }
 }
@@ -342,8 +344,8 @@ mod tests {
         assert_eq!(mode(to.parent().unwrap()), 0o700);
         let top = to.parent().unwrap().display().to_string();
         assert_eq!(runner.lines(), [format!("sudo chown -R 503 {top}")]);
-        staged.release(&runner, false, 501).unwrap();
-        assert_eq!(runner.lines()[1], format!("sudo chown -R 501 {top}"));
-        assert!(!Path::new(&top).exists(), "released copies are removed");
+        staged.release(&runner).unwrap();
+        assert_eq!(runner.lines()[1], format!("sudo -u ana rm -rf {top}"));
+        assert!(!Path::new(&top).exists(), "a copy the account left behind goes when the caller still owns it");
     }
 }

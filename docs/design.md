@@ -2720,8 +2720,9 @@ resource went is pruned): fspec again, as
 user` (or `plan --json`), over a copy of the spec staged for that account alone
 (a 0700 directory in `/tmp` chowned to it, files 0600 or 0700, without `.git`
 and with no `.age` file but those of the secrets its own pass on this host
-decrypts, with the cached `gh:` loads) and handed back and removed after the
-pass. Before an apply pass, the caller reads the account's `apps.json` as that
+decrypts, with the cached `gh:` loads) and removed after the pass as that
+account (`sudo -u <name> rm -rf`), never chowned back, since the account could
+have hard-linked someone else's file into it. Before an apply pass, the caller reads the account's `apps.json` as that
 account (`fspec read-marker`, from the home directory services report, one
 open with `O_NOFOLLOW | O_NONBLOCK`, then only a regular file of at most 4 KiB)
 and refuses that pass when the value is not a commit id or the spec lacks it,
