@@ -31,6 +31,9 @@ fn apply(host: &str) -> Run {
 
     let root = tempfile::tempdir().unwrap();
     let paths = Paths::new(root.path().into(), root.path().join("home/u"));
+    // A Mac's login shell changes only once the shell is installed.
+    fs::create_dir_all(root.path().join("usr/bin")).unwrap();
+    fs::write(root.path().join("usr/bin/fish"), "").unwrap();
     let run = Run { root, paths, runner: RecordingRunner::default() };
     let (lock, fetch) = (Lock::default(), MapFetch::default());
     let backends: [&dyn Backend; 4] = [&SystemdBackend, &LaunchdBackend, &UsersBackend, &DefaultsBackend];

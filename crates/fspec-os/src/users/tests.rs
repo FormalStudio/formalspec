@@ -162,6 +162,8 @@ fn mac_user(shell: &str) -> Resource {
 #[test]
 fn macos_only_changes_the_shell() {
     let w = World::darwin();
+    fs::create_dir_all(w.paths.root.join("opt/homebrew/bin")).unwrap();
+    fs::write(w.paths.root.join("opt/homebrew/bin/fish"), "").unwrap();
     w.runner.respond("dscl . -read /Users/kyan UserShell", out("UserShell: /bin/zsh\n"));
     w.runner.respond("dscl . -read /Users/kyan UniqueID", out("UniqueID: 501\n"));
     apply_scope(&w.cx(Scope::System), &[&UsersBackend], &[desired(mac_user("/opt/homebrew/bin/fish"))]).unwrap();
@@ -174,6 +176,20 @@ fn macos_only_changes_the_shell() {
             "chsh -s /opt/homebrew/bin/fish kyan",
         ]
     );
+}
+
+#[test]
+fn macos_keeps_the_shell_until_the_new_one_is_installed() {
+    let w = World::darwin();
+    w.runner.respond("dscl . -read /Users/kyan UserShell", out("UserShell: /bin/zsh\n"));
+    w.runner.respond("dscl . -read /Users/kyan UniqueID", out("UniqueID: 501\n"));
+    let want = [desired(mac_user("/opt/homebrew/bin/fish"))];
+    apply_scope(&w.cx(Scope::System), &[&UsersBackend], &want).unwrap();
+    assert!(!w.runner.lines().iter().any(|l| l.starts_with("chsh")));
+
+    let state = State::load(&w.paths.system_state_dir().join("state.json")).unwrap();
+    let p = plan_scope(&w.cx(Scope::System), &[&UsersBackend], &want, &state).unwrap();
+    assert!(matches!(&p.changes[0].action, Action::Drift { notes } if notes == &["shell is /bin/zsh"]));
 }
 
 #[test]

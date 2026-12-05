@@ -1244,7 +1244,10 @@ and a random password that is never stored, so the account's first login is by
 ssh key until an admin sets a password; sysadminctl creates the home as well. An
 existing macOS account gets its login shell with `chsh`, its uid checked, and,
 when `admin` is set, its `admin` group membership reconciled with `dseditgroup`;
-unset `admin` leaves membership alone. Removing a `user` stops managing it and
+unset `admin` leaves membership alone. A shell that is not installed yet (a
+Homebrew shell on a new Mac, where Homebrew runs in the later user scope) is
+not set: sshd and Terminal refuse an account whose shell is missing, so drift
+sets it on a later apply. Removing a `user` stops managing it and
 leaves the account and its home. `defaults` journals the previous value
 of each key so a failed apply restores it, and removal deletes a key only while
 it still holds the value fspec wrote. `defaults(..., system = True)` writes the

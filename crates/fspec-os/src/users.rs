@@ -355,6 +355,12 @@ fn darwin(cx: &Cx, u: &User, shell: Option<&str>, journal: &mut Journal) -> Resu
     if live.as_deref() == Some(shell) {
         return Ok(());
     }
+    // Homebrew installs in the user scope, after this one. An account whose shell is not there
+    // is one sshd refuses and Terminal cannot open, so the shell waits; drift sets it later.
+    if !cx.paths.system(shell).exists() {
+        eprintln!("fspec: user:{}: shell {shell} is not installed yet, setting it on a later apply", u.name);
+        return Ok(());
+    }
     if let Some(old) = live {
         journal.record(Undo::Run { cmd: Cmd::new("chsh").args(["-s", &old, &u.name]) })?;
     }

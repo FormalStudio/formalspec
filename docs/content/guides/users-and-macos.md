@@ -80,6 +80,10 @@ It does not manage other groups on macOS:
 users = [user("alex", shell = "/opt/homebrew/bin/fish", admin = True, full_name = "Alex Kim")],
 ```
 
+A shell that is not installed yet is left for a later apply: Homebrew installs after the accounts
+are set up, and an account whose shell is missing cannot log in over ssh or open a terminal. The
+first apply of a new Mac keeps `/bin/zsh`, and the next one switches to the Homebrew shell.
+
 `plan` reports `account alex is missing`, `uid is 502`, `shell is /bin/zsh`, `not an admin` or
 `is an admin` as drift. fspec never deletes a macOS account or its home, not even when a later
 step of the apply that created it fails: the account stays and the next apply reconciles it.
