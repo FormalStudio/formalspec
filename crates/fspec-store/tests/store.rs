@@ -511,6 +511,39 @@ fn etc_links_config_and_units_and_reloads_dbus_and_systemd_for_them() {
     assert!(bad.unsupported[0].contains("must be paths under /etc"), "{:?}", bad.unsupported);
 }
 
+#[test]
+fn a_shared_session_service_reloads_every_users_session_bus() {
+    let mut w = World::new();
+    let fedora = serde_json::from_value(json!({"kind": "distro", "distro": "fedora", "init": "systemd"})).unwrap();
+    w.facts = Facts::declared("m", "x86_64-linux", Some(&fedora)).unwrap();
+    let rec: &'static RecordingRunner = Box::leak(Box::default());
+    rec.respond(
+        "loginctl list-users",
+        fspec_core::runner::Output {
+            stdout: r#"[{"uid":1000,"user":"ana","linger":true,"state":"active"},{"uid":1001,"user":"bo","linger":true,"state":"lingering"}]"#.into(),
+            ..Default::default()
+        },
+    );
+    w.runner = Box::new(Shared(rec));
+    let body = tgz(&[("dbus-1/services/org.example.portal.service", "[D-BUS Service]\n", 0o644)]);
+    let mut l = locked("portal", "url:https://example/portal.tgz", "1.0.0", "https://example/portal.tgz", &body);
+    l.artifacts = BTreeMap::from([("x86_64-linux".to_string(), l.artifacts.remove(PLATFORM).unwrap())]);
+    w.lock.upsert(l);
+    w.fetch = MapFetch::default().with("https://example/portal.tgz", body);
+    let dest = "dbus-1/services/org.example.portal.service";
+    let portal = with_fields(
+        pkg("portal", json!({"kind": "url", "url": "https://example/portal.tgz"}), "pinned"),
+        json!({"share": {dest: dest}}),
+    );
+    w.apply(&[portal]).unwrap();
+    let reload = |u: &str| {
+        format!("busctl --user -M {u}@ call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig")
+    };
+    let lines = rec.lines();
+    assert!(lines.contains(&reload("ana")) && lines.contains(&reload("bo")), "{lines:?}");
+    assert!(!lines.iter().any(|l| l == "systemctl reload dbus.service"));
+}
+
 fn is_link(p: &std::path::Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
 }

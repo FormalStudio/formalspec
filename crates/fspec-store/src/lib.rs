@@ -381,6 +381,7 @@ impl Backend for StoreBackend {
         let mut records = Records::new();
         let mut reload_units = false;
         let mut reload_bus = false;
+        let mut reload_session_buses = false;
         for op in ops {
             let p = pkg_of(op)?;
             let before = op.current.as_ref().and_then(|e| Installed::from_record(&e.record));
@@ -390,6 +391,7 @@ impl Backend for StoreBackend {
                 }
                 for dest in before.share.keys() {
                     unshare(cx, SHARE, dest, journal)?;
+                    reload_session_buses |= dest.starts_with(SESSION_SERVICES);
                 }
                 for dest in before.etc.keys() {
                     unshare(cx, ETC, dest, journal)?;
@@ -433,6 +435,7 @@ impl Backend for StoreBackend {
             }
             reload_units |= inst.etc.keys().any(|d| d.starts_with("systemd/"));
             reload_bus |= inst.etc.keys().any(|d| d.starts_with("dbus-1/"));
+            reload_session_buses |= inst.share.keys().any(|d| d.starts_with(SESSION_SERVICES));
             for app in &inst.apps {
                 place_app(cx, &root, &inst.store, app, journal)?;
             }
@@ -452,8 +455,38 @@ impl Backend for StoreBackend {
             journal.record(fspec_core::journal::Undo::Run { cmd: reload.clone() })?;
             cx.runner.check(&reload)?;
         }
+        if reload_session_buses && cx.facts.init == Init::Systemd {
+            reload_session_buses_of_users(cx, journal)?;
+        }
         Ok(records)
     }
+}
+
+const SESSION_SERVICES: &str = "dbus-1/services/";
+
+/// A user's session bus reads its service directories only when it starts, and a lingering user
+/// manager keeps it running across logins, so a service shared into them stays unactivatable (a
+/// portal backend its frontend then never reaches) until each bus is told to reload.
+fn reload_session_buses_of_users(cx: &Cx, journal: &mut Journal) -> Result<()> {
+    #[derive(Deserialize)]
+    struct User {
+        user: String,
+    }
+    let out = cx.runner.check(&Cmd::new("loginctl").args(["list-users", "--json=short"]))?;
+    let users: Vec<User> = serde_json::from_str(&out.stdout).context("parsing `loginctl list-users`")?;
+    for u in users {
+        let machine = format!("{}@", u.user);
+        let reload = Cmd::new("busctl").args(["--user", "-M", &machine, "call"]).args([
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "ReloadConfig",
+        ]);
+        journal.record(fspec_core::journal::Undo::Run { cmd: reload.clone() })?;
+        // A user whose manager runs no session bus has nothing to reload.
+        cx.runner.run(&reload)?;
+    }
+    Ok(())
 }
 
 /// Download (or pull) a package's locked artifact, verify it and unpack it into `dest`, patched
