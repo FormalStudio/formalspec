@@ -716,6 +716,9 @@ fn a_brew_prefix_is_stamped_on_every_brew_source_and_needs_a_brew_user() {
     assert!(err.contains("set brew_user too"), "{err}");
     let err = format!("{:#}", eval_str(&spec(r#"brew_user = "brew", brew_prefix = "opt/brew","#), &[]).unwrap_err());
     assert!(err.contains("must be an absolute path"), "{err}");
+    let own = r#"hosts = [host("mac", platform = "aarch64-darwin", modules = [pkg("jq", source = brew(prefix = "/tmp/x"))])]"#;
+    let err = format!("{:#}", eval_str(own, &[]).unwrap_err());
+    assert!(err.contains("brew() takes no prefix"), "{err}");
 }
 
 #[test]

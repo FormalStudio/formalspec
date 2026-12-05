@@ -1096,8 +1096,16 @@ fn builtins(builder: &mut GlobalsBuilder) {
         #[starlark(args)] args: UnpackTuple<Value<'v>>,
         #[starlark(kwargs)] kwargs: Value<'v>,
     ) -> anyhow::Result<Resource_> {
-        if DictRef::from_value(kwargs).is_some_and(|kw| kw.iter().any(|(k, _)| k.unpack_str() == Some("user"))) {
+        // Both are the host's to set: a user's module naming them would pick the account or the
+        // binary that the system scope runs.
+        let has = |name: &str| {
+            DictRef::from_value(kwargs).is_some_and(|kw| kw.iter().any(|(k, _)| k.unpack_str() == Some(name)))
+        };
+        if has("user") {
             bail!("brew() takes no user; host(brew_user = ...) names the account that runs Homebrew");
+        }
+        if has("prefix") {
+            bail!("brew() takes no prefix; host(brew_prefix = ...) names the Homebrew that brew_user runs");
         }
         make::<Source>("brew", &["name"], args, kwargs)
     }
