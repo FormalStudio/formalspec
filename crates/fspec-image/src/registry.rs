@@ -190,6 +190,7 @@ mod tests {
             timezone: None,
             vm: None,
             brew_user: None,
+            brew_prefix: None,
             home_user: None,
         }
     }

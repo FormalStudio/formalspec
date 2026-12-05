@@ -319,6 +319,21 @@ fn brew_installs_formula_and_cask_in_user_scope() {
 }
 
 #[test]
+fn a_brew_prefix_runs_the_homebrew_installed_there() {
+    let w = World::darwin();
+    let want = [pkg("jq", json!({"kind": "brew", "user": "brew", "prefix": "/opt/fspec-brew"}), "self_managed")];
+    w.apply(Scope::System, &want).unwrap();
+    assert_eq!(
+        w.take(),
+        [
+            "sudo -u brew -H /opt/fspec-brew/bin/brew list --versions jq",
+            "sudo -u brew -H /opt/fspec-brew/bin/brew install jq",
+            "sudo -u brew -H /opt/fspec-brew/bin/brew list --versions jq",
+        ]
+    );
+}
+
+#[test]
 fn with_a_brew_user_homebrew_runs_as_that_account_in_the_system_scope() {
     let mut w = World::darwin();
     w.lock.upsert(locked("ripgrep", "brew", Some("14.1.0"), &[]));

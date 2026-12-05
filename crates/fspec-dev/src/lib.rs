@@ -123,6 +123,7 @@ pub fn update(project: &Project, only: &[String], cx: &fspec_sources::Cx, paths:
             timezone: None,
             vm: None,
             brew_user: None,
+            brew_prefix: None,
             home_user: None,
         })
         .collect();

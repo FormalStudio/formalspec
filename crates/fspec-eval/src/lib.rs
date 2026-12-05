@@ -624,6 +624,12 @@ fn host_<'v>(
             declared_users.push(data);
         }
     }
+    let brew_prefix = map.get("brew_prefix").and_then(Json::as_str).map(str::to_string);
+    if let Some(prefix) = &brew_prefix
+        && !prefix.starts_with('/')
+    {
+        bail!("{what}: brew_prefix `{prefix}` must be an absolute path");
+    }
     if let Some(by) = map.get("brew_user").and_then(Json::as_str).map(str::to_string) {
         // Casks copy apps into /Applications, which is root:admin 0775.
         let declared = declared_users.iter().find(|u| u["name"] == by.as_str());
@@ -639,8 +645,13 @@ fn host_<'v>(
                 && source.get("kind").and_then(Json::as_str) == Some("brew")
             {
                 source.insert("user".into(), by.clone().into());
+                if let Some(prefix) = &brew_prefix {
+                    source.insert("prefix".into(), prefix.clone().into());
+                }
             }
         }
+    } else if brew_prefix.is_some() {
+        bail!("{what}: brew_prefix names the Homebrew that brew_user runs; set brew_user too");
     }
     if declared_users.iter().any(|u| u.get("modules").is_some()) {
         map.insert("home_user".into(), declared_users[0]["name"].clone());

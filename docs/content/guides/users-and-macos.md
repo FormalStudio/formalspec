@@ -228,6 +228,35 @@ password. fspec does not grant it one: that cask fails with a message naming it,
 installs it by hand or leaves it out. Removing a shared package leaves everyone's data in their
 homes alone, since it is not the package's to trash.
 
+### A second Homebrew beside someone else's
+
+On a Mac where `/opt/homebrew` belongs to a person whose setup must stay as it is, give the
+`brew_user` account an installation of its own and name it with `brew_prefix`:
+
+```starlark
+host(
+    "studio",
+    platform = "aarch64-darwin",
+    brew_user = "brew",
+    brew_prefix = "/opt/fspec-brew",
+    users = [user("brew", full_name = "Homebrew", admin = True), ...],
+)
+```
+
+fspec runs `/opt/fspec-brew/bin/brew` as that account for every brew package and never the one in
+`/opt/homebrew`. Set it up once, after the apply that creates the account:
+
+```sh
+sudo mkdir /opt/fspec-brew && sudo chown brew /opt/fspec-brew
+sudo -u brew -H git clone https://github.com/Homebrew/brew /opt/fspec-brew
+```
+
+Each account that uses these packages puts `/opt/fspec-brew/bin` on its `PATH`. Outside
+`/opt/homebrew` Homebrew pours only the bottles that can be relocated and compiles the other
+formulae, so the Mac needs the Xcode command line tools. A cask whose app the other Homebrew
+already put in `/Applications` fails to install; leave it out of the spec and use the app that is
+there.
+
 ### Install apps without editing the spec
 
 Not everyone on the Mac wants to write Starlark. Run `fspec app init` once, then give that person

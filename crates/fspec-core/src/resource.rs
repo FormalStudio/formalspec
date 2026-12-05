@@ -54,6 +54,10 @@ pub struct Host {
     /// scope, so the people using the machine need not own it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brew_user: Option<String>,
+    /// Where `brew_user`'s Homebrew is installed, for a second installation beside one that
+    /// belongs to somebody else. Unset, it is the `brew` on PATH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brew_prefix: Option<String>,
     /// Set when a user has `modules`: the first user, whose account alone gets the host's own
     /// user-scope resources. Unset, they go to whoever applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -596,6 +600,9 @@ pub enum Source {
         /// is machine-wide and installs in the system scope as that account.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user: Option<String>,
+        /// That account's Homebrew prefix, set from the host's `brew_prefix`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<String>,
     },
     Dnf(DistroPkgs),
     Pacman(DistroPkgs),

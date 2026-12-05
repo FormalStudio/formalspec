@@ -48,7 +48,7 @@ fn example_spec() {
         Resource::Pkg(p) if p.name == "aerospace" => Some(p.source.clone()),
         _ => None,
     });
-    assert_eq!(aerospace, Some(Source::Brew { name: None, cask: true, tap: None, user: None }));
+    assert_eq!(aerospace, Some(Source::Brew { name: None, cask: true, tap: None, user: None, prefix: None }));
     let rg = mac.resources.iter().find_map(|r| match r {
         Resource::Pkg(p) if p.name == "ripgrep" => Some(p.source.clone()),
         _ => None,
@@ -695,6 +695,27 @@ fn only_an_admin_or_homebrew_reaches_the_system_scope_from_a_users_modules() {
     eval_str(&spec("False", r#"pkg("git", source = brew())"#), &[]).unwrap();
     let err = format!("{:#}", eval_str(&spec("True", r#"file("~/.a", src = "a", mode = "link")"#), &[]).unwrap_err());
     assert!(err.contains("file:~/.a is mode = \"link\""), "{err}");
+}
+
+#[test]
+fn a_brew_prefix_is_stamped_on_every_brew_source_and_needs_a_brew_user() {
+    let spec = |host: &str| {
+        format!(
+            r#"hosts = [host("mac", platform = "aarch64-darwin", {host}
+    users = [user("brew", admin = True)], modules = [pkg("jq", source = brew())])]"#
+        )
+    };
+    let mac = eval_str(&spec(r#"brew_user = "brew", brew_prefix = "/opt/fspec-brew","#), &[]).unwrap();
+    let mac = mac.host("mac").unwrap();
+    assert_eq!(mac.brew_prefix.as_deref(), Some("/opt/fspec-brew"));
+    let stamped = mac.desired().into_iter().any(|d| {
+        matches!(&d.resource, Resource::Pkg(p) if matches!(&p.source, Source::Brew { prefix: Some(at), .. } if at == "/opt/fspec-brew"))
+    });
+    assert!(stamped);
+    let err = format!("{:#}", eval_str(&spec(r#"brew_prefix = "/opt/fspec-brew","#), &[]).unwrap_err());
+    assert!(err.contains("set brew_user too"), "{err}");
+    let err = format!("{:#}", eval_str(&spec(r#"brew_user = "brew", brew_prefix = "opt/brew","#), &[]).unwrap_err());
+    assert!(err.contains("must be an absolute path"), "{err}");
 }
 
 #[test]

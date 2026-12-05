@@ -31,7 +31,7 @@ covers `gh:` loads.
 ```starlark
 host(name, platform, system = None, users = [], modules = [], ssh = name,
      protect = [], persist = [], release_age = None, builders = [], sync = [],
-     locale = None, keymap = None, timezone = None, vm = None, brew_user = None)
+     locale = None, keymap = None, timezone = None, vm = None, brew_user = None, brew_prefix = None)
 ```
 
 | Argument | Type | Default | Meaning |
@@ -52,6 +52,7 @@ host(name, platform, system = None, users = [], modules = [], ssh = name,
 | `timezone` | string | none | A zoneinfo name: `Europe/Madrid`. `/etc/localtime` links to it. Linux only |
 | `vm` | `vm(...)` | none | This host is a VM another machine runs; see [vm](#vm) |
 | `brew_user` | string | none | macOS: the account that owns Homebrew. Every `brew` package, the users' included, installs as it (`sudo -u <brew_user> -H brew`) in the system scope. It must be a user in `users` with `admin = True`, since casks write `/Applications`. Unset: as the account that applies, in the user scope |
+| `brew_prefix` | string | none | macOS: where `brew_user`'s Homebrew is installed (an absolute path such as `/opt/fspec-brew`), for a second installation beside one that belongs to someone else. fspec then runs `<brew_prefix>/bin/brew`. It needs `brew_user`. Unset: the `brew` on PATH |
 
 A function in `modules` receives a struct with:
 
