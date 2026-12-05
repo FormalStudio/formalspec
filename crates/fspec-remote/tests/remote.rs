@@ -70,7 +70,7 @@ fn apply_lines(dir: &Path, runner: &RecordingRunner) -> Vec<String> {
 fn apply_probes_ships_then_runs_with_a_terminal() {
     let (dir, runner) = fixture("");
     runner.respond(
-        &format!("{PROBE} 'PATH=\"/usr/local/bin:$PATH\" fspec facts --json'"),
+        &format!("{PROBE} 'PATH=\"/usr/local/bin:$PATH:/opt/homebrew/bin\" fspec facts --json'"),
         ok(&probe_json("x86_64-linux", "bazzite")),
     );
     let h = host("g815", "x86_64-linux", "bazzite");
@@ -80,12 +80,12 @@ fn apply_probes_ships_then_runs_with_a_terminal() {
     let tar = lines[1].clone();
     assert!(tar.starts_with("tar -cf ") && tar.ends_with(&format!(" -C {} -T -", dir.path().display())), "{tar}");
     let dest = "\"$HOME/.cache/fspec/spec/abc123\"";
-    assert_eq!(lines[0], format!("{PROBE} 'PATH=\"/usr/local/bin:$PATH\" fspec facts --json'"));
+    assert_eq!(lines[0], format!("{PROBE} 'PATH=\"/usr/local/bin:$PATH:/opt/homebrew/bin\" fspec facts --json'"));
     assert_eq!(lines[2], format!("{PROBE} 'mkdir -p {dest} && tar -xf - -C {dest}'"));
     assert_eq!(
         lines[3],
         format!(
-            "ssh -t g815 'PATH=\"/usr/local/bin:$PATH\" fspec --spec {dest}/spec.star apply --local --host g815 --commit abc123'"
+            "ssh -t g815 'PATH=\"/usr/local/bin:$PATH:/opt/homebrew/bin\" fspec --spec {dest}/spec.star apply --local --host g815 --commit abc123'"
         )
     );
     assert_eq!(lines.len(), 4);
@@ -101,7 +101,7 @@ fn apply_hands_the_github_token_over_stdin() {
     let (dir, mut runner) = fixture("");
     runner.github_token = Some("t0k".into());
     runner.respond(
-        &format!("{PROBE} 'PATH=\"/usr/local/bin:$PATH\" fspec facts --json'"),
+        &format!("{PROBE} 'PATH=\"/usr/local/bin:$PATH:/opt/homebrew/bin\" fspec facts --json'"),
         ok(&probe_json("x86_64-linux", "bazzite")),
     );
     let h = host("g815", "x86_64-linux", "bazzite");
@@ -274,11 +274,11 @@ fn missing_fspec_with_no_locked_engine_says_how_to_get_one() {
 fn plan_returns_the_remote_plan() {
     let (dir, runner) = fixture("");
     runner.respond(
-        &format!("{PROBE} 'PATH=\"/usr/local/bin:$PATH\" fspec facts"),
+        &format!("{PROBE} 'PATH=\"/usr/local/bin:$PATH:/opt/homebrew/bin\" fspec facts"),
         ok(&probe_json("x86_64-linux", "bazzite")),
     );
     runner.respond(
-        &format!("{PROBE} 'PATH=\"/usr/local/bin:$PATH\" fspec --spec"),
+        &format!("{PROBE} 'PATH=\"/usr/local/bin:$PATH:/opt/homebrew/bin\" fspec --spec"),
         ok(r#"{"host":"g815","changes":[]}"#),
     );
     let h = host("g815", "x86_64-linux", "bazzite");
@@ -639,7 +639,7 @@ fn an_older_remote_builds_the_locked_engine_when_ci_has_not() {
     assert!(calls[at("job.json")].contains("cat >"));
     assert!(
         calls[at("build --job")].contains(
-            "sudo env PATH=\"/usr/local/bin:$PATH\" fspec build --job job.json --platform x86_64-linux --out out &&"
+            "sudo env PATH=\"/usr/local/bin:$PATH:/opt/homebrew/bin\" fspec build --job job.json --platform x86_64-linux --out out &&"
         ),
         "{calls:#?}"
     );

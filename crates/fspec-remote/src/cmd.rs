@@ -34,7 +34,8 @@ pub fn spec_dir(commit: &str, dirty: Option<&str>) -> String {
 /// install it in /usr/local/bin, which AerynOS's non-interactive ssh PATH leaves out. It goes
 /// first: a store-managed fspec under /opt/fspec/current/bin is the lock's older one until the
 /// apply the upgrade unblocks has run.
-pub const FSPEC: &str = r#"PATH="/usr/local/bin:$PATH" fspec"#;
+/// Homebrew goes last: a Mac's first apply runs before the user's shell puts it on the PATH.
+pub const FSPEC: &str = r#"PATH="/usr/local/bin:$PATH:/opt/homebrew/bin" fspec"#;
 
 pub fn batch(alias: &str) -> Cmd {
     Cmd::new("ssh").args(["-o", "ConnectTimeout=5", "-o", "BatchMode=yes"]).arg(alias)
@@ -270,7 +271,7 @@ mod tests {
     fn probe_line() {
         assert_eq!(
             probe("g815").to_string(),
-            r#"ssh -o ConnectTimeout=5 -o BatchMode=yes g815 'PATH="/usr/local/bin:$PATH" fspec facts --json'"#
+            r#"ssh -o ConnectTimeout=5 -o BatchMode=yes g815 'PATH="/usr/local/bin:$PATH:/opt/homebrew/bin" fspec facts --json'"#
         );
     }
 
@@ -329,7 +330,7 @@ mod tests {
             [
                 "-t",
                 "g815",
-                r#"PATH="/usr/local/bin:$PATH" fspec --spec "$HOME/.cache/fspec/spec/abc123"/spec.star apply --local --host g815"#
+                r#"PATH="/usr/local/bin:$PATH:/opt/homebrew/bin" fspec --spec "$HOME/.cache/fspec/spec/abc123"/spec.star apply --local --host g815"#
             ]
         );
         assert!(apply.interactive);
@@ -337,11 +338,11 @@ mod tests {
         assert!(scoped.args[2].ends_with("apply --local --host g815 --scope user --commit abc123 --no-wait"));
         assert_eq!(
             plan("g815", &dest, "spec.star", "g815").args[5],
-            r#"PATH="/usr/local/bin:$PATH" fspec --spec "$HOME/.cache/fspec/spec/abc123"/spec.star plan --json --local --host g815"#
+            r#"PATH="/usr/local/bin:$PATH:/opt/homebrew/bin" fspec --spec "$HOME/.cache/fspec/spec/abc123"/spec.star plan --json --local --host g815"#
         );
         assert_eq!(
             with_token(plan("g815", &dest, "spec.star", "g815"), &dest).args[5],
-            r#"GITHUB_TOKEN="$(cat "$HOME/.cache/fspec/spec/abc123"/.github-token 2>/dev/null; rm -f "$HOME/.cache/fspec/spec/abc123"/.github-token)" PATH="/usr/local/bin:$PATH" fspec --spec "$HOME/.cache/fspec/spec/abc123"/spec.star plan --json --local --host g815"#
+            r#"GITHUB_TOKEN="$(cat "$HOME/.cache/fspec/spec/abc123"/.github-token 2>/dev/null; rm -f "$HOME/.cache/fspec/spec/abc123"/.github-token)" PATH="/usr/local/bin:$PATH:/opt/homebrew/bin" fspec --spec "$HOME/.cache/fspec/spec/abc123"/spec.star plan --json --local --host g815"#
         );
         let token = ship_token("g815", &dest, "t0k");
         assert_eq!(token.args[5], r#"umask 077 && cat > "$HOME/.cache/fspec/spec/abc123"/.github-token"#);

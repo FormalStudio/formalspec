@@ -175,7 +175,7 @@ machine makes the host's own fspec wait the same way.
 ### 1. Probe
 
 ```sh
-ssh -o ConnectTimeout=5 -o BatchMode=yes server 'PATH="/usr/local/bin:$PATH" fspec facts --json'
+ssh -o ConnectTimeout=5 -o BatchMode=yes server 'PATH="/usr/local/bin:$PATH:/opt/homebrew/bin" fspec facts --json'
 ```
 
 The host prints what it is:
@@ -233,7 +233,7 @@ to the system scope, so the host needs no `gh` login of its own.
 ### 4. Run the apply
 
 ```sh
-ssh -t server 'PATH="/usr/local/bin:$PATH" fspec --spec "$HOME/.cache/fspec/spec/<commit>"/spec.star apply --local --host server'
+ssh -t server 'PATH="/usr/local/bin:$PATH:/opt/homebrew/bin" fspec --spec "$HOME/.cache/fspec/spec/<commit>"/spec.star apply --local --host server'
 ```
 
 `-t` hands your terminal to the remote command, so `sudo` there can prompt. `--local` tells the
