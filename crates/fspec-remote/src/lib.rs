@@ -260,7 +260,7 @@ impl Remote<'_> {
             Some(reference) => {
                 eprintln!("fspec: {alias} {}, installing the locked fspec there first", runs(engine));
                 fspec_store::pull_built(self.runner, reference, &tmp.path().join("oci"), &dest, engine::NAME)
-                    .context("pulling the locked fspec, which needs oras on this machine's PATH")?;
+                    .context("pulling the locked fspec, which needs oras on this machine")?;
             }
             None => self.build_engine(host, alias, &platform, engine, &lock, tmp.path(), &dest)?,
         }

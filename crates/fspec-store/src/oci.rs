@@ -1,5 +1,5 @@
 //! Packages built by CI are pulled from an OCI registry with the `oras` CLI, through the
-//! runner, so the host needs `oras` on PATH and no compiler.
+//! runner, so the host needs `oras` and no compiler.
 
 use std::fs;
 use std::path::Path;
@@ -21,16 +21,26 @@ struct Layer {
     annotations: std::collections::BTreeMap<String, String>,
 }
 
-/// Pull `reference` (`registry/repo@sha256:...`) into `dir` and return the artifact's bytes.
-/// `oras` checks the manifest against the digest in the reference; the layer file is then
+/// `oras` as a pull runs it: on `path`, else the one in the store's own `bin`. A spec can install
+/// oras as a store package, and sudo's `secure_path` leaves that directory out.
+pub fn find(path: &str, bin: &Path) -> String {
+    let own = bin.join("oras");
+    if !std::env::split_paths(path).any(|d| d.join("oras").is_file()) && own.is_file() {
+        return own.display().to_string();
+    }
+    "oras".into()
+}
+
+/// Pull `reference` (`registry/repo@sha256:...`) into `dir` with `oras` and return the artifact's
+/// bytes. `oras` checks the manifest against the digest in the reference; the layer file is then
 /// hashed again against the layer digest the manifest names.
-pub fn pull(runner: &dyn Runner, reference: &str, dir: &Path) -> Result<Vec<u8>> {
+pub fn pull(runner: &dyn Runner, oras: &str, reference: &str, dir: &Path) -> Result<Vec<u8>> {
     if !reference.contains("@sha256:") {
         bail!("`{reference}` is not pinned to a digest, run fspec update --cache");
     }
     fs::create_dir_all(dir)?;
-    runner.check(&Cmd::new("oras").args(["pull", reference, "-o"]).arg(dir.display().to_string()))?;
-    let manifest = runner.check(&Cmd::new("oras").args(["manifest", "fetch", reference]))?;
+    runner.check(&Cmd::new(oras).args(["pull", reference, "-o"]).arg(dir.display().to_string()))?;
+    let manifest = runner.check(&Cmd::new(oras).args(["manifest", "fetch", reference]))?;
     let manifest: Manifest = serde_json::from_str(&manifest.stdout).context("parsing the OCI manifest")?;
     let [layer] = manifest.layers.as_slice() else { bail!("{reference} should hold exactly one layer") };
     let title = layer.annotations.get("org.opencontainers.image.title").context("the layer has no file name")?;
@@ -48,4 +58,23 @@ pub fn pull(runner: &dyn Runner, reference: &str, dir: &Path) -> Result<Vec<u8>>
 
 fn sha256_hex(body: &[u8]) -> String {
     Sha256::digest(body).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oras_comes_from_the_store_when_path_has_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (on_path, store) = (tmp.path().join("path"), tmp.path().join("store"));
+        fs::create_dir_all(&on_path).unwrap();
+        fs::create_dir_all(&store).unwrap();
+        let path = on_path.display().to_string();
+        assert_eq!(find(&path, &store), "oras");
+        fs::write(store.join("oras"), "").unwrap();
+        assert_eq!(find(&path, &store), store.join("oras").display().to_string());
+        fs::write(on_path.join("oras"), "").unwrap();
+        assert_eq!(find(&path, &store), "oras");
+    }
 }

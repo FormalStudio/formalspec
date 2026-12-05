@@ -197,7 +197,8 @@ its `bin` entries are linked. A package with dependencies is installed with
 `npm install --omit=dev --prefix <dir>`, so the host needs `npm` on `PATH`. A Mac with Homebrew's
 `node@24` (or another `node@N`) and no `npm` on `PATH` uses the one in that keg. On a new Mac the
 first apply reaches these packages before Homebrew has installed Node, so it defers them and the
-second apply installs them. The same goes for CI-built `git(...)` packages, which need `oras`.
+second apply installs them. The same goes for CI-built `git(...)` packages, which need `oras`:
+on `PATH`, or installed by the spec as a store package, which root's `PATH` under sudo leaves out.
 
 ### cargo
 

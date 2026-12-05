@@ -37,7 +37,8 @@ pub struct StoreBackend;
 /// Pull a CI-built package by its locked OCI reference into `scratch` and unpack it into `dest`,
 /// outside any apply: how a remote apply hands an older host the locked engine.
 pub fn pull_built(runner: &dyn Runner, reference: &str, scratch: &Path, dest: &Path, name: &str) -> Result<()> {
-    let body = oci::pull(runner, reference, scratch)?;
+    let oras = oci::find(&search_path(), Path::new("/opt/fspec/current/bin"));
+    let body = oci::pull(runner, &oras, reference, scratch)?;
     archive::unpack(&body, dest, name)
 }
 
@@ -514,7 +515,8 @@ fn unpack_into(cx: &Cx, p: &Pkg, origin: &Origin, dirname: &str, dest: &Path, sc
             unpack(cx, &body, dest, &p.name).with_context(|| format!("unpacking {}", built.display()))?;
         }
         Origin::Oci { reference } => {
-            let body = oci::pull(cx.runner, reference, &scratch.join("oci").join(dirname))
+            let oras = oci::find(&search_path(), &cx.paths.fspec_root().join("current/bin"));
+            let body = oci::pull(cx.runner, &oras, reference, &scratch.join("oci").join(dirname))
                 .with_context(|| format!("pulling {reference}"))?;
             unpack(cx, &body, dest, &p.name).with_context(|| format!("unpacking {reference}"))?;
         }
