@@ -34,6 +34,16 @@ fn jobs_are_the_git_packages_per_declared_platform() {
 }
 
 #[test]
+fn the_engine_builds_for_a_mac_that_leaves_it_out() {
+    let hosts = [host("g815", "x86_64-linux", &[("fspec", "git")]), host("mbp14", "aarch64-darwin", &[])];
+    assert_eq!(
+        jobs(&hosts),
+        [("fspec".to_string(), "aarch64-darwin".to_string()), ("fspec".to_string(), "x86_64-linux".to_string())]
+    );
+    assert!(jobs(&hosts[1..]).is_empty(), "a spec without the engine package builds none");
+}
+
+#[test]
 fn workflow_golden() {
     let jobs = vec![
         ("librepods".to_string(), "aarch64-darwin".to_string()),

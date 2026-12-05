@@ -4,11 +4,14 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Result, bail};
+use fspec_core::engine;
 use fspec_core::resource::{Host, Resource, Source};
 
-/// `(package, platform)` for every `git(...)` package a host declares, sorted.
+/// `(package, platform)` for every `git(...)` package a host declares, sorted. A spec with the
+/// engine in it gets the engine for every host's platform: a Mac leaves the package out, and
+/// without a cached build each engine upgrade compiles on the Mac.
 pub fn jobs(hosts: &[Host]) -> Vec<(String, String)> {
-    let all: BTreeSet<_> = hosts
+    let mut all: BTreeSet<_> = hosts
         .iter()
         .flat_map(|h| {
             h.declared().filter_map(move |r| match r {
@@ -19,6 +22,9 @@ pub fn jobs(hosts: &[Host]) -> Vec<(String, String)> {
             })
         })
         .collect();
+    if all.iter().any(|(name, _)| name == engine::NAME) {
+        all.extend(hosts.iter().map(|h| (engine::NAME.to_string(), h.platform.clone())));
+    }
     all.into_iter().collect()
 }
 

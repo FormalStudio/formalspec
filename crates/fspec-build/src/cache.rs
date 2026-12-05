@@ -1,8 +1,10 @@
 //! `fspec update --cache`: record the digest of each CI-built artifact in the lock.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use fspec_core::engine;
 use fspec_core::lock::Lock;
 use fspec_core::resource::{Host, Pkg, Resource, Source};
 use fspec_core::runner::{Cmd, Runner};
@@ -39,7 +41,7 @@ pub fn record(
 ) -> Result<(Vec<String>, Vec<String>)> {
     let (mut lines, mut errors) = (Vec::new(), Vec::new());
     for (name, platform) in jobs(hosts) {
-        let Some(pkg) = git_pkg(hosts, &name) else { continue };
+        let Some(pkg) = git_pkg(hosts, &name, &platform) else { continue };
         let Source::Git { url, .. } = &pkg.source else { continue };
         let source = pkg.source.to_string();
         let Some(locked) = lock.pkg(&name, &source) else {
@@ -50,7 +52,7 @@ pub fn record(
             errors.push(format!("{name}: no rev in fspec.lock, run fspec update"));
             continue;
         };
-        let identity = crate::identity(pkg, url, &rev, locked.patches.as_deref())?;
+        let identity = crate::identity(&pkg, url, &rev, locked.patches.as_deref())?;
         let repo = format!("{registry}/{name}");
         let tagged = format!("{repo}:{}", crate::tag(&rev, &identity, &platform));
         let described = runner
@@ -84,10 +86,13 @@ fn digest(descriptor: &str) -> Result<String> {
 #[cfg(test)]
 mod tests;
 
-/// The first host's `git(...)` package `name`; its source is the lock's key.
-fn git_pkg<'a>(hosts: &'a [Host], name: &str) -> Option<&'a Pkg> {
-    hosts.iter().flat_map(Host::declared).find_map(|r| match r {
-        Resource::Pkg(p) if p.name == name && matches!(p.source, Source::Git { .. }) => Some(p),
+/// The `git(...)` package `name` as a host of `platform` declares it, or the engine as that
+/// platform builds it when its hosts leave the engine out. Its source is the lock's key, and its
+/// recipe can differ per platform: the tag CI pushed names what that platform built.
+pub fn git_pkg<'a>(hosts: &'a [Host], name: &str, platform: &str) -> Option<Cow<'a, Pkg>> {
+    let declared = hosts.iter().filter(|h| h.platform == platform).flat_map(Host::declared).find_map(|r| match r {
+        Resource::Pkg(p) if p.name == name && matches!(p.source, Source::Git { .. }) => Some(Cow::Borrowed(p)),
         _ => None,
-    })
+    });
+    declared.or_else(|| (name == engine::NAME).then(|| Cow::Owned(engine::build_for(platform))))
 }

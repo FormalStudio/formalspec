@@ -697,11 +697,14 @@ fn main() -> Result<()> {
                 })
                 .collect();
             let git = |p: &&Pkg| matches!(p.source, Source::Git { .. });
+            // A Mac leaves the engine out of its spec, and builds it another way than Linux does.
+            let engine = (pkg == fspec_core::engine::NAME).then(|| fspec_core::engine::build_for(platform));
             let pkg = named
                 .iter()
                 .filter(|(h, _)| h.platform == *platform)
                 .map(|(_, p)| *p)
                 .find(git)
+                .or(engine.as_ref())
                 .or_else(|| named.iter().map(|(_, p)| *p).find(git))
                 .with_context(|| match named.first() {
                     None => format!("no host declares a package named `{pkg}`"),

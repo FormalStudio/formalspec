@@ -2450,9 +2450,11 @@ the host keeps the fspec it runs: the repo the installer writes has no
 `fspec.lock`, and its first apply runs in the new root before any
 `fspec update`.
 
-macOS hosts are left out of the engine package. A remote apply to a Mac whose
-fspec is older builds the locked engine natively there with the user's cargo,
-since macOS has no static target or build container.
+macOS hosts are left out of the engine package, since macOS has no static
+target or build container. CI still builds the engine for each Mac's platform
+on a macOS runner and `--cache` records it, so a remote apply to a Mac whose
+fspec is older installs the cached build. Only a lock CI has not recorded yet
+builds the locked engine natively on the Mac, with the user's cargo.
 
 Every fspec has the commit it was built from compiled in (`crates/fspec/build.rs`
 reads the checkout's `.git/HEAD`, since the build container has no git), and
