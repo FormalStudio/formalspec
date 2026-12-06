@@ -66,7 +66,7 @@ fn writes_the_value_and_skips_a_matching_one() {
     apply_scope(&w.cx(Scope::User), backends, &want).unwrap();
     assert_eq!(
         w.runner.lines(),
-        ["defaults export com.apple.dock -", "defaults write com.apple.dock autohide -bool true"]
+        ["defaults export com.apple.dock -", "defaults write com.apple.dock autohide -bool true", "killall Dock"]
     );
 
     let w = World::darwin();
@@ -109,7 +109,10 @@ fn removal_deletes_only_our_value() {
 
     w.runner.respond("defaults export com.apple.dock -", export("<key>tilesize</key><integer>48</integer>"));
     apply_scope(&w.cx(Scope::User), backends, &[]).unwrap();
-    assert_eq!(w.runner.lines(), ["defaults export com.apple.dock -", "defaults delete com.apple.dock tilesize"]);
+    assert_eq!(
+        w.runner.lines(),
+        ["defaults export com.apple.dock -", "defaults delete com.apple.dock tilesize", "killall Dock"]
+    );
 
     let w = World::darwin();
     apply_scope(&w.cx(Scope::User), backends, &want).unwrap();

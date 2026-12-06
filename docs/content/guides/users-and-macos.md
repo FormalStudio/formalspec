@@ -332,8 +332,10 @@ fspec journals the previous value, so a failed apply restores it. Removing a `de
 deletes the key only while it still holds the value fspec wrote; a key you changed since stays,
 with a message. `plan` shows `value is ...` or `key is missing` as drift.
 
-fspec does not restart apps. The Dock, Finder and most apps read their preferences at launch, so
-run `killall Dock` (or log out) to see a change.
+The Dock, Finder and SystemUIServer keep their preferences in memory and would write the old values
+back, so fspec restarts them after changing `com.apple.dock`, `com.apple.finder` or
+`com.apple.systemuiserver`. Other apps read their preferences at launch: quit and reopen one (or log
+out) to see a change.
 
 ## Change power, remote login and firewall settings
 

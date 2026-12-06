@@ -4,6 +4,7 @@
 //! dicts use `-array` and `-dict` with every element given as an XML plist fragment, so element
 //! types survive; the `defaults` command otherwise reads them all as strings.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{Result, bail};
@@ -55,6 +56,7 @@ impl Backend for DefaultsBackend {
 
     fn commit(&self, cx: &Cx, ops: &[Op], _staging: &Path, journal: &mut Journal) -> Result<Records> {
         let mut records = Records::new();
+        let mut touched = BTreeSet::new();
         for op in ops {
             let Resource::Defaults(d) = op.resource() else { unreachable!("defaults claims defaults") };
             let want = to_plist(&d.value)?;
@@ -64,6 +66,7 @@ impl Backend for DefaultsBackend {
                     Live::Value(v) if v == want => {
                         journal.record(Undo::Run { cmd: write(d, &v)? })?;
                         cx.runner.check(&delete(d))?;
+                        touched.insert(d.target());
                     }
                     Live::Absent => {}
                     _ => println!("defaults:{} {} was changed outside fspec; left in place", d.domain, d.key),
@@ -77,10 +80,26 @@ impl Backend for DefaultsBackend {
                 };
                 journal.record(Undo::Run { cmd: undo })?;
                 cx.runner.check(&write(d, &want)?)?;
+                touched.insert(d.target());
             }
             records.insert(op.key.clone(), Map::new());
         }
+        // These processes hold their preferences in memory and write them back on their next save,
+        // so a change only sticks once they restart. launchd relaunches them.
+        let procs: BTreeSet<_> = touched.iter().filter_map(|domain| caching_process(domain)).collect();
+        for proc in procs {
+            cx.runner.run(&Cmd::new("killall").arg(proc))?;
+        }
         Ok(records)
+    }
+}
+
+fn caching_process(domain: &str) -> Option<&'static str> {
+    match domain {
+        "com.apple.dock" => Some("Dock"),
+        "com.apple.finder" => Some("Finder"),
+        "com.apple.systemuiserver" => Some("SystemUIServer"),
+        _ => None,
     }
 }
 
