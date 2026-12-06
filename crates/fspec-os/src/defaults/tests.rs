@@ -162,3 +162,40 @@ fn a_system_key_is_written_to_library_preferences_as_root() {
         ]
     );
 }
+
+#[test]
+fn dock_tiles_match_on_their_paths_after_the_dock_rewrites_them() {
+    let w = World::darwin();
+    let backends: &[&dyn Backend] = &[&DefaultsBackend];
+    let tile = |url: &str, ty: i64| json!({"tile-data": {"file-data": {"_CFURLString": url, "_CFURLStringType": ty}}});
+    let want = vec![desired(def(
+        "com.apple.dock",
+        "persistent-apps",
+        json!([tile("/Applications/T3 Code (Beta).app", 0), tile("/Applications/Ghostty.app", 0)]),
+    ))];
+    let rewritten = |first: &str, second: &str| {
+        export(&format!(
+            "<key>persistent-apps</key><array>\
+             <dict><key>GUID</key><integer>1</integer><key>tile-data</key><dict><key>file-data</key><dict>\
+             <key>_CFURLString</key><string>{first}</string><key>_CFURLStringType</key><integer>15</integer>\
+             </dict><key>file-label</key><string>x</string></dict></dict>\
+             <dict><key>tile-data</key><dict><key>file-data</key><dict>\
+             <key>_CFURLString</key><string>{second}</string><key>_CFURLStringType</key><integer>15</integer>\
+             </dict></dict></dict></array>"
+        ))
+    };
+    w.runner.respond(
+        "defaults export com.apple.dock -",
+        rewritten("file:///Applications/T3%20Code%20(Beta).app/", "file:///Applications/Ghostty.app/"),
+    );
+    apply_scope(&w.cx(Scope::User), backends, &want).unwrap();
+    assert_eq!(w.runner.lines(), ["defaults export com.apple.dock -"]);
+
+    let w = World::darwin();
+    w.runner.respond(
+        "defaults export com.apple.dock -",
+        rewritten("file:///Applications/Ghostty.app/", "file:///Applications/T3%20Code%20(Beta).app/"),
+    );
+    apply_scope(&w.cx(Scope::User), backends, &want).unwrap();
+    assert_eq!(w.runner.lines().last().unwrap(), "killall Dock");
+}

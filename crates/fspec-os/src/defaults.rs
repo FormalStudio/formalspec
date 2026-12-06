@@ -49,7 +49,7 @@ impl Backend for DefaultsBackend {
         Ok(match read(cx.runner, &d.target(), &d.key)? {
             Live::Unreadable => vec![],
             Live::Absent => vec!["key is missing".into()],
-            Live::Value(v) if v != to_plist(&d.value)? => vec![format!("value is {}", brief(&v))],
+            Live::Value(v) if !same(d, &v, &to_plist(&d.value)?) => vec![format!("value is {}", brief(&v))],
             Live::Value(_) => vec![],
         })
     }
@@ -63,7 +63,7 @@ impl Backend for DefaultsBackend {
             let live = read(cx.runner, &d.target(), &d.key)?;
             if op.is_removal() {
                 match live {
-                    Live::Value(v) if v == want => {
+                    Live::Value(v) if same(d, &v, &want) => {
                         journal.record(Undo::Run { cmd: write(d, &v)? })?;
                         cx.runner.check(&delete(d))?;
                         touched.insert(d.target());
@@ -73,7 +73,7 @@ impl Backend for DefaultsBackend {
                 }
                 continue;
             }
-            if !matches!(&live, Live::Value(v) if *v == want) {
+            if !matches!(&live, Live::Value(v) if same(d, v, &want)) {
                 let undo = match &live {
                     Live::Value(old) => write(d, old)?,
                     _ => delete(d),
@@ -92,6 +92,48 @@ impl Backend for DefaultsBackend {
         }
         Ok(records)
     }
+}
+
+/// Whether the live value already holds `want`. The Dock rewrites each tile it loads (a file://
+/// URL, a bookmark, labels and dates), so its app lists match on the apps' paths, in order.
+fn same(d: &Defaults, live: &Value, want: &Value) -> bool {
+    let tiles = matches!(d.key.as_str(), "persistent-apps" | "persistent-others");
+    if d.domain == "com.apple.dock" && tiles {
+        return tile_paths(live).is_some() && tile_paths(live) == tile_paths(want);
+    }
+    live == want
+}
+
+fn tile_paths(v: &Value) -> Option<Vec<String>> {
+    v.as_array()?
+        .iter()
+        .map(|tile| {
+            let url = tile.as_dictionary()?.get("tile-data")?.as_dictionary()?.get("file-data")?.as_dictionary()?;
+            let url = url.get("_CFURLString")?.as_string()?;
+            let path = url.strip_prefix("file://").unwrap_or(url);
+            Some(percent_decode(path.strip_suffix('/').unwrap_or(path)))
+        })
+        .collect()
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = b.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+        match (b[i], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn caching_process(domain: &str) -> Option<&'static str> {
