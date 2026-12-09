@@ -274,10 +274,7 @@ fn macos_admin_membership_follows_the_spec_only_when_set() {
 }
 
 #[test]
-fn check_rejects_macos_groups_and_bad_names() {
-    let w = World::darwin();
-    let err = UsersBackend.check(&w.cx(Scope::System), &kyan("zsh")).unwrap_err().to_string();
-    assert!(err.contains("only manages the login shell"), "{err}");
+fn check_rejects_linux_admin_and_bad_names() {
     let admin = resource(json!({"kind": "user", "name": "kyan", "admin": true}));
     assert!(UsersBackend.check(&World::linux(Init::Systemd).cx(Scope::System), &admin).is_err());
     let bad = resource(json!({"kind": "user", "name": "-x"}));
@@ -354,4 +351,22 @@ fn drift_shows_a_missing_subid_range() {
     let state = State::load(&w.paths.system_state_dir().join("state.json")).unwrap();
     let p = plan_scope(&w.cx(Scope::System), backends, &want, &state).unwrap();
     assert!(matches!(&p.changes[0].action, Action::Drift { notes } if notes == &["no range in /etc/subgid"]), "{p:?}");
+}
+
+#[test]
+fn macos_joins_the_groups_an_account_lacks() {
+    let ssh = || resource(json!({"kind": "user", "name": "ana", "groups": ["staff", "com.apple.access_ssh"]}));
+    let member = "dseditgroup -o checkmember -m ana com.apple.access_ssh";
+    let w = World::darwin();
+    w.runner.respond(member, Output { status: 67, ..Output::default() });
+    apply_scope(&w.cx(Scope::System), &[&UsersBackend], &[desired(ssh())]).unwrap();
+    let edits: Vec<String> = w.runner.lines().into_iter().filter(|l| l.starts_with("dseditgroup -o edit")).collect();
+    assert_eq!(edits, ["dseditgroup -o edit -a ana -t user com.apple.access_ssh"]);
+
+    let state = State::load(&w.paths.system_state_dir().join("state.json")).unwrap();
+    let p = plan_scope(&w.cx(Scope::System), &[&UsersBackend], &[desired(ssh())], &state).unwrap();
+    assert!(
+        matches!(&p.changes[0].action, Action::Drift { notes } if notes == &["not in group com.apple.access_ssh"]),
+        "{p:?}"
+    );
 }

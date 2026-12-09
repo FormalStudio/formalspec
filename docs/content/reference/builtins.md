@@ -332,7 +332,7 @@ user(name, uid = None, shell = None, groups = [], admin = None, full_name = None
 | `name` | string | required | The account name |
 | `uid` | int | none | Pin the UID so file ownership survives a reinstall |
 | `shell` | string | none | A name (`"fish"`), resolved through `/etc/shells`, or a path |
-| `groups` | list of strings | `[]` | Supplementary groups. Linux only. fspec adds missing groups and never removes one |
+| `groups` | list of strings | `[]` | Supplementary groups. fspec adds missing groups and never removes one |
 | `admin` | bool | none | macOS only: whether the account is in the `admin` group. Unset leaves membership alone |
 | `full_name` | string | none | The display name given when fspec creates the account (`useradd -c` on Linux) |
 | `modules` | resource, list, function or `None` | `[]` | What this account has: expanded like the host's `modules`, with `host.user` set. Only in `host(users = ...)` |

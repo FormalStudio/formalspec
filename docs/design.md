@@ -1251,7 +1251,9 @@ and a random password that is never stored, so the account's first login is by
 ssh key until an admin sets a password; sysadminctl creates the home as well. An
 existing macOS account gets its login shell with `chsh`, its uid checked, and,
 when `admin` is set, its `admin` group membership reconciled with `dseditgroup`;
-unset `admin` leaves membership alone. A shell that is not installed yet (a
+unset `admin` leaves membership alone. Either joins the `groups` it is not in
+yet with `dseditgroup` (`com.apple.access_ssh` lets a non-admin through a
+Remote Login limited to administrators) and never leaves one. A shell that is not installed yet (a
 Homebrew shell on a new Mac, where Homebrew runs in the later user scope) is
 not set: sshd and Terminal refuse an account whose shell is missing, so drift
 sets it on a later apply. Removing a `user` stops managing it and

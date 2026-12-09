@@ -74,18 +74,24 @@ sets the real password with `sudo passwd alex` or
 
 For an account that exists, fspec sets its login shell with `chsh`, checks that its UID matches
 `uid`, and with `admin` set adds it to or removes it from the `admin` group with `dseditgroup`.
-It does not manage other groups on macOS:
+It joins the `groups` the account is not in yet, and never removes one:
 
 ```starlark
-users = [user("alex", shell = "/opt/homebrew/bin/fish", admin = True, full_name = "Alex Kim")],
+users = [
+    user("alex", shell = "/opt/homebrew/bin/fish", admin = True, full_name = "Alex Kim"),
+    user("sam", admin = False, groups = ["com.apple.access_ssh"]),
+],
 ```
+
+`com.apple.access_ssh` is the group Remote Login reads when it is limited to "Only these users".
+With only administrators allowed, an account that is not an admin needs it to log in over ssh.
 
 A shell that is not installed yet is left for a later apply: Homebrew installs after the accounts
 are set up, and an account whose shell is missing cannot log in over ssh or open a terminal. The
 first apply of a new Mac keeps `/bin/zsh`, and the next one switches to the Homebrew shell.
 
-`plan` reports `account alex is missing`, `uid is 502`, `shell is /bin/zsh`, `not an admin` or
-`is an admin` as drift. fspec never deletes a macOS account or its home, not even when a later
+`plan` reports `account alex is missing`, `uid is 502`, `shell is /bin/zsh`, `not an admin`,
+`is an admin` or `not in group com.apple.access_ssh` as drift. fspec never deletes a macOS account or its home, not even when a later
 step of the apply that created it fails: the account stays and the next apply reconciles it.
 
 ## Several people on one Mac
@@ -413,7 +419,6 @@ fonts from a package under `/usr/local/share/fonts` with `pkg(share = {...})`; s
 | --- | --- |
 | ``sysadminctl could not create user:alex`` | Run the apply with sudo rights, and check that the `uid` is free (`dscl . -list /Users UniqueID`) |
 | ``user:alex has uid 502 but the spec says 501; fspec does not change macOS accounts`` | Fix `uid` in the spec, or drop it |
-| ``user:alex sets groups, but fspec only manages the login shell and admin membership of macOS accounts`` | Remove `groups` on macOS hosts; use `admin` for the admin group |
 | ``user:alex sets admin, which is macOS only`` | On Linux, list the admin group (`wheel`) in `groups` |
 | ``user:alex has the invalid group `a,b` `` | One group per list item |
 | ``defaults domain `/Library/Preferences/x` must be a bundle id or NSGlobalDomain`` | Use the bundle id, and `system = True` for `/Library/Preferences` |

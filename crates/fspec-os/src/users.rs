@@ -4,7 +4,8 @@
 //! subordinate uid or gid range gets one for rootless containers. A missing macOS account is
 //! created with `sysadminctl` and a random password nobody learns, so its first login is by ssh
 //! key until an admin sets one; an existing one gets its login shell and, when `admin` is set,
-//! its membership of the `admin` group. Removing a `user` never deletes the account.
+//! its membership of the `admin` group. Either joins the groups it lacks with `dseditgroup`.
+//! Removing a `user` never deletes the account.
 
 use std::path::Path;
 
@@ -36,12 +37,6 @@ impl Backend for UsersBackend {
     fn check(&self, cx: &Cx, r: &Resource) -> Result<()> {
         let Resource::User(u) = r else { return Ok(()) };
         check_user(u)?;
-        if cx.facts.os == Os::Darwin && !u.groups.is_empty() {
-            bail!(
-                "user:{} sets groups, but fspec only manages the login shell and admin membership of macOS accounts",
-                u.name
-            );
-        }
         if cx.facts.os == Os::Linux && u.admin.is_some() {
             bail!("user:{} sets admin, which is macOS only; on Linux list the admin group in groups", u.name);
         }
@@ -98,6 +93,11 @@ impl Backend for UsersBackend {
                     (Some(true), false) => notes.push("not an admin".into()),
                     (Some(false), true) => notes.push("is an admin".into()),
                     _ => {}
+                }
+                for g in &u.groups {
+                    if !in_group(cx, &u.name, g)? {
+                        notes.push(format!("not in group {g}"));
+                    }
                 }
             }
         }
@@ -335,7 +335,8 @@ fn dscl_value(cx: &Cx, name: &str, key: &str) -> Result<Option<String>> {
 
 fn darwin(cx: &Cx, u: &User, shell: Option<&str>, journal: &mut Journal) -> Result<()> {
     if cx.runner.run(&dscl(&u.name, None))?.status != 0 {
-        return add_darwin(cx, u, shell);
+        add_darwin(cx, u, shell)?;
+        return join_darwin_groups(cx, u, journal);
     }
     if let (Some(want), Some(live)) = (u.uid, dscl_value(cx, &u.name, "UniqueID")?)
         && live != want.to_string()
@@ -345,11 +346,12 @@ fn darwin(cx: &Cx, u: &User, shell: Option<&str>, journal: &mut Journal) -> Resu
     if let Some(want) = u.admin
         && is_admin(cx, &u.name)? != want
     {
-        let (on, off) = (admin_edit("-a", &u.name), admin_edit("-d", &u.name));
+        let (on, off) = (group_edit("-a", &u.name, "admin"), group_edit("-d", &u.name, "admin"));
         let (change, undo) = if want { (on, off) } else { (off, on) };
         journal.record(Undo::Run { cmd: undo })?;
         cx.runner.check(&change)?;
     }
+    join_darwin_groups(cx, u, journal)?;
     let Some(shell) = shell else { return Ok(()) };
     let live = dscl_value(cx, &u.name, "UserShell")?;
     if live.as_deref() == Some(shell) {
@@ -368,14 +370,29 @@ fn darwin(cx: &Cx, u: &User, shell: Option<&str>, journal: &mut Journal) -> Resu
     Ok(())
 }
 
-/// `dseditgroup -o checkmember` exits 0 for a member.
 fn is_admin(cx: &Cx, name: &str) -> Result<bool> {
-    let out = cx.runner.run(&Cmd::new("dseditgroup").args(["-o", "checkmember", "-m", name, "admin"]))?;
+    in_group(cx, name, "admin")
+}
+
+/// `dseditgroup -o checkmember` exits 0 for a member, through a nested group too.
+fn in_group(cx: &Cx, name: &str, group: &str) -> Result<bool> {
+    let out = cx.runner.run(&Cmd::new("dseditgroup").args(["-o", "checkmember", "-m", name, group]))?;
     Ok(out.status == 0)
 }
 
-fn admin_edit(flag: &str, name: &str) -> Cmd {
-    Cmd::new("dseditgroup").args(["-o", "edit", flag, name, "-t", "user", "admin"])
+fn group_edit(flag: &str, name: &str, group: &str) -> Cmd {
+    Cmd::new("dseditgroup").args(["-o", "edit", flag, name, "-t", "user", group])
+}
+
+/// Adds only, like Linux: a group the spec stops listing keeps the account.
+fn join_darwin_groups(cx: &Cx, u: &User, journal: &mut Journal) -> Result<()> {
+    for g in &u.groups {
+        if !in_group(cx, &u.name, g)? {
+            journal.record(Undo::Run { cmd: group_edit("-d", &u.name, g) })?;
+            cx.runner.check(&group_edit("-a", &u.name, g))?;
+        }
+    }
+    Ok(())
 }
 
 /// `sysadminctl -addUser` without an interactive admin creates the account and its home when
