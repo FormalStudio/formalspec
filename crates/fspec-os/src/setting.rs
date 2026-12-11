@@ -49,6 +49,11 @@ impl Backend for SettingBackend {
 
     fn drift(&self, cx: &Cx, entry: &Entry) -> Result<Vec<String>> {
         let Resource::Setting(s) = &entry.resource else { return Ok(vec![]) };
+        if excludes(s) {
+            let Some(live) = excluded(cx.runner)? else { return Ok(vec![]) };
+            let missing = paths(s)?.into_iter().find(|p| !live.contains(p));
+            return Ok(missing.map(|p| format!("{p} is not excluded")).into_iter().collect());
+        }
         let want = word(s)?;
         Ok(match read(cx.runner, s)? {
             None => vec![],
@@ -63,19 +68,29 @@ impl Backend for SettingBackend {
             if op.is_removal() {
                 continue;
             }
+            if excludes(s) {
+                let was = match op.current.as_ref().map(|e| &e.resource) {
+                    Some(Resource::Setting(old)) => paths(old)?,
+                    _ => vec![],
+                };
+                let live = excluded(cx.runner)?.unwrap_or_default();
+                let next = merge(&live, &was, &paths(s)?);
+                if next != live {
+                    journal.record(Undo::Run { cmd: restart_mds() })?;
+                    journal.record(Undo::Run { cmd: exclude(&live) })?;
+                    cx.runner.check(&exclude(&next))?;
+                    cx.runner.check(&restart_mds())?;
+                }
+                records.insert(op.key.clone(), Map::new());
+                continue;
+            }
             let want = word(s)?;
             let live = read(cx.runner, s)?.unwrap_or_default();
             if live.is_empty() || live.values().any(|v| *v != want) {
-                if excludes(s) && !live.is_empty() {
-                    journal.record(Undo::Run { cmd: restart_mds() })?;
-                }
                 for (source, old) in &live {
                     journal.record(Undo::Run { cmd: write(s, source, old) })?;
                 }
                 cx.runner.check(&write(s, "-a", &want))?;
-                if excludes(s) {
-                    cx.runner.check(&restart_mds())?;
-                }
             }
             records.insert(op.key.clone(), Map::new());
         }
@@ -93,18 +108,50 @@ fn restart_mds() -> Cmd {
     Cmd::new("killall").arg("mds")
 }
 
-/// The value as the tool writes it: a number or path for pmset, a JSON array of absolute paths
-/// for Spotlight's exclusions, `on`/`off` for the others.
+/// The folders an `exclusions` setting names.
+fn paths(s: &Setting) -> Result<Vec<String>> {
+    let list: Option<Vec<String>> =
+        s.value.as_array().and_then(|v| v.iter().map(|p| p.as_str().map(String::from)).collect());
+    match list {
+        Some(list) if list.iter().all(|p| p.starts_with('/')) => Ok(list),
+        _ => bail!("setting:mdutil exclusions takes a list of absolute paths, not {}", s.value),
+    }
+}
+
+/// The Search Privacy list as it is. `None` when plutil printed nothing, as on a dry run.
+fn excluded(runner: &dyn Runner) -> Result<Option<Vec<String>>> {
+    let out = runner.run(&Cmd::new("plutil").args(["-extract", "Exclusions", "json", "-o", "-", SPOTLIGHT_CONFIG]))?;
+    if out.status != 0 || out.stdout.trim().is_empty() {
+        return Ok(None);
+    }
+    match serde_json::from_str(out.stdout.trim()) {
+        Ok(list) => Ok(Some(list)),
+        Err(_) => bail!("setting:mdutil exclusions: could not read it from {:?}", out.stdout.trim()),
+    }
+}
+
+/// The list is shared with System Settings and the Mac's other accounts, so a folder the spec
+/// never named stays: only what the last apply added (`was`) and the spec dropped goes.
+fn merge(live: &[String], was: &[String], want: &[String]) -> Vec<String> {
+    let mut next: Vec<String> = live.iter().filter(|p| !was.contains(p) || want.contains(p)).cloned().collect();
+    for p in want {
+        if !next.contains(p) {
+            next.push(p.clone());
+        }
+    }
+    next
+}
+
+fn exclude(list: &[String]) -> Cmd {
+    Cmd::new("plutil").args(["-replace", "Exclusions", "-json", &Value::from(list).to_string(), SPOTLIGHT_CONFIG])
+}
+
+/// The value as the tool writes it: a number or path for pmset, `on`/`off` for the others.
 fn word(s: &Setting) -> Result<String> {
+    if excludes(s) {
+        return paths(s).map(|_| String::new());
+    }
     Ok(match (s.tool, &s.value) {
-        (SettingTool::Mdutil, Value::Array(paths))
-            if excludes(s) && paths.iter().all(|p| p.as_str().is_some_and(|p| p.starts_with('/'))) =>
-        {
-            s.value.to_string()
-        }
-        (SettingTool::Mdutil, _) if excludes(s) => {
-            bail!("setting:mdutil exclusions takes a list of absolute paths, not {}", s.value)
-        }
         (SettingTool::Pmset, Value::Number(n)) if n.is_u64() => n.to_string(),
         (SettingTool::Pmset, Value::String(v)) if !v.is_empty() && !v.contains(char::is_whitespace) => v.clone(),
         (SettingTool::Pmset, Value::Bool(b)) => u8::from(*b).to_string(),
@@ -122,9 +169,6 @@ fn read(runner: &dyn Runner, s: &Setting) -> Result<Option<BTreeMap<String, Stri
         SettingTool::Pmset => Cmd::new("pmset").args(["-g", "custom"]),
         SettingTool::Systemsetup => Cmd::new("systemsetup").arg(format!("-get{}", s.key)),
         SettingTool::Firewall => Cmd::new(FIREWALL).arg(format!("--get{}", s.key)),
-        SettingTool::Mdutil if excludes(s) => {
-            Cmd::new("plutil").args(["-extract", "Exclusions", "json", "-o", "-", SPOTLIGHT_CONFIG])
-        }
         SettingTool::Mdutil => Cmd::new("mdutil").args(["-a", "-s"]),
     };
     let out = runner.run(&cmd)?;
@@ -137,12 +181,6 @@ fn read(runner: &dyn Runner, s: &Setting) -> Result<Option<BTreeMap<String, Stri
             on_off(out.stdout.rsplit(':').next().unwrap_or_default()).map(all).unwrap_or_default()
         }
         SettingTool::Firewall => firewall_state(&out.stdout).map(all).unwrap_or_default(),
-        // plutil escapes every slash, so the list is compared after a parse.
-        SettingTool::Mdutil if excludes(s) => serde_json::from_str::<Value>(out.stdout.trim())
-            .ok()
-            .filter(Value::is_array)
-            .map(|v| all(&v.to_string()))
-            .unwrap_or_default(),
         SettingTool::Mdutil => indexing_state(&out.stdout).map(all).unwrap_or_default(),
     };
     if live.is_empty() {
@@ -220,9 +258,6 @@ fn write(s: &Setting, source: &str, value: &str) -> Cmd {
         }
         SettingTool::Systemsetup => Cmd::new("systemsetup").args([format!("-set{}", s.key), value.into()]),
         SettingTool::Firewall => Cmd::new(FIREWALL).args([format!("--set{}", s.key), value.into()]),
-        SettingTool::Mdutil if excludes(s) => {
-            Cmd::new("plutil").args(["-replace", "Exclusions", "-json", value, SPOTLIGHT_CONFIG])
-        }
         SettingTool::Mdutil => Cmd::new("mdutil").args(["-a", "-i", value]),
     }
 }

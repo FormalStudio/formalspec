@@ -371,9 +371,10 @@ reports drift when any source differs. A failed apply restores each source's pre
 Removing a `setting` stops managing it and leaves the value as it is. Turning a setting back has
 no safe default: switching remote login off would cut an ssh session.
 
-`setting("mdutil", "exclusions", ["/Users/me/Developer"])` replaces the list under System
+`setting("mdutil", "exclusions", ["/Users/me/Developer"])` adds folders to the list under System
 Settings, Spotlight, Search Privacy for the boot volume, and restarts `mds` so it takes effect.
-The list is the whole list: a folder added by hand is dropped at the next change.
+A folder added by hand or by another account stays. A folder taken out of the spec's list is
+taken out of Spotlight's.
 
 `systemsetup -setremotelogin` and the Spotlight exclusions need Full Disk Access for the terminal
 that runs fspec. Grant it in System Settings, Privacy and Security, Full Disk Access. An apply

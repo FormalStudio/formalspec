@@ -383,7 +383,7 @@ A macOS setting behind a command instead of a defaults domain.
 | `"systemsetup"` | `systemsetup -set<key> on\|off` | a bool |
 | `"firewall"` | `socketfilterfw --set<key> on\|off` | a bool |
 | `"mdutil"` | `mdutil -a -i on\|off`, key `"indexing"` (Spotlight on every volume) | a bool |
-| `"mdutil"` | key `"exclusions"`: replaces the boot volume's Search Privacy list, then restarts `mds` | a list of absolute paths |
+| `"mdutil"` | key `"exclusions"`: adds to the boot volume's Search Privacy list, then restarts `mds` | a list of absolute paths |
 
 ```starlark
 setting("pmset", "sleep", 0)

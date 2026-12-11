@@ -131,7 +131,7 @@ fn spotlight_turns_indexing_off_on_every_volume() {
 }
 
 #[test]
-fn spotlight_exclusions_replace_the_list_and_restart_mds() {
+fn spotlight_exclusions_keep_what_the_spec_never_named() {
     let w = World::darwin();
     let cx = w.cx(Scope::System);
     let want = setting("mdutil", "exclusions", json!(["/Users/k/Developer", "/opt/fspec"]));
@@ -141,13 +141,17 @@ fn spotlight_exclusions_replace_the_list_and_restart_mds() {
     assert!(SettingBackend.check(&cx, &setting("mdutil", "indexing", json!(["/x"]))).is_err());
     let read = format!("plutil -extract Exclusions json -o - {SPOTLIGHT_CONFIG}");
     let backends: &[&dyn Backend] = &[&SettingBackend];
-    w.runner.respond(&read, out("[\"\\/Users\\/k\\/Developer\"]"));
-    apply_scope(&cx, backends, &[desired(want.clone())]).unwrap();
-    let write = format!(r#"plutil -replace Exclusions -json ["/Users/k/Developer","/opt/fspec"] {SPOTLIGHT_CONFIG}"#);
+    w.runner.respond(&read, out("[\"\\/Users\\/kai\\/Movies\",\"\\/opt\\/fspec\"]"));
+    apply_scope(&cx, backends, &[desired(want)]).unwrap();
+    let write = format!(
+        r#"plutil -replace Exclusions -json ["/Users/kai/Movies","/opt/fspec","/Users/k/Developer"] {SPOTLIGHT_CONFIG}"#
+    );
     assert_eq!(w.runner.lines(), [read.as_str(), write.as_str(), "killall mds"]);
 
-    let w = World::darwin();
-    w.runner.respond(&read, out("[\"\\/Users\\/k\\/Developer\",\"\\/opt\\/fspec\"]"));
-    apply_scope(&w.cx(Scope::System), backends, &[desired(want)]).unwrap();
-    assert_eq!(w.runner.lines(), [read.as_str()]);
+    let s = |v: &[&str]| v.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        merge(&s(&["/hand", "/old", "/kept"]), &s(&["/old", "/kept"]), &s(&["/kept", "/new"])),
+        s(&["/hand", "/kept", "/new"])
+    );
+    assert_eq!(merge(&s(&["/a", "/b"]), &[], &s(&["/b", "/a"])), s(&["/a", "/b"]));
 }
