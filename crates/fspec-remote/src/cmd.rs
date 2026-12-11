@@ -115,6 +115,9 @@ pub fn git_untracked(spec_dir: &Path) -> Cmd {
 pub fn tar_create(spec_dir: &Path, archive: &Path, files: &[String]) -> Cmd {
     Cmd::new("tar")
         .args(["-cf", &archive.display().to_string(), "-C", &spec_dir.display().to_string(), "-T", "-"])
+        // A Mac's tar adds a `._name` entry for each file with an extended attribute, which a
+        // Linux host unpacks as a file of its own.
+        .env("COPYFILE_DISABLE", "1")
         .stdin(files.join("\n"))
 }
 
@@ -293,6 +296,7 @@ mod tests {
         let tar = tar_create(Path::new("/r/spec"), Path::new("/t/s.tar"), &["spec.star".into(), "a/b.star".into()]);
         assert_eq!(tar.to_string(), "tar -cf /t/s.tar -C /r/spec -T -");
         assert_eq!(tar.stdin.as_deref(), Some("spec.star\na/b.star"));
+        assert!(tar.env.iter().any(|(k, v)| k == "COPYFILE_DISABLE" && v == "1"));
 
         let dest = spec_dir("abc123", None);
         let ship = ship("g815", "abc123", &dest, Path::new("/t/s.tar"), false);
