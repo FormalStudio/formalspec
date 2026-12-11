@@ -17,7 +17,7 @@ pub use cmd::{Target, target};
 /// What this fspec can read, compared against the remote's before shipping it a spec. Bump it
 /// with every builtin, builtin argument, resource field or lock key a spec can use, since an
 /// older fspec fails on them, or worse, ignores an unknown lock key.
-pub const ENGINE: u32 = 21;
+pub const ENGINE: u32 = 22;
 
 /// Shipped beside a spec applied to a host with user passes, or one with `apps.star`: the `fspec
 /// app` commits in its history, one per line, which the remote has no git history to find. Its

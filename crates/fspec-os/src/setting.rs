@@ -1,5 +1,6 @@
 //! macOS system settings behind a command: power management (`pmset`), `systemsetup`, the
-//! application firewall (`socketfilterfw`) and Spotlight indexing (`mdutil`). All of them need root. Removing a `setting` stops
+//! application firewall (`socketfilterfw`) and Spotlight (`mdutil`: indexing, and the folders it
+//! leaves out). All of them need root. Removing a `setting` stops
 //! managing it and leaves the value: turning one back has no safe default (remote login off
 //! cuts ssh), so the previous value is restored only when an apply fails.
 
@@ -17,6 +18,8 @@ use fspec_core::state::Entry;
 use serde_json::{Map, Value};
 
 const FIREWALL: &str = "/usr/libexec/ApplicationFirewall/socketfilterfw";
+/// Where mds keeps the boot volume's Search Privacy list. Reading it takes Full Disk Access.
+const SPOTLIGHT_CONFIG: &str = "/System/Volumes/Data/.Spotlight-V100/VolumeConfiguration.plist";
 
 pub struct SettingBackend;
 
@@ -38,8 +41,8 @@ impl Backend for SettingBackend {
         if s.key.is_empty() || !s.key.chars().all(|c| c.is_ascii_alphanumeric()) {
             bail!("setting:{} {} has an invalid key", s.tool.name(), s.key);
         }
-        if s.tool == SettingTool::Mdutil && s.key != "indexing" {
-            bail!("setting:mdutil {} has an invalid key: it takes only indexing", s.key);
+        if s.tool == SettingTool::Mdutil && !matches!(s.key.as_str(), "indexing" | "exclusions") {
+            bail!("setting:mdutil {} has an invalid key: it takes indexing or exclusions", s.key);
         }
         word(s).map(drop)
     }
@@ -63,10 +66,16 @@ impl Backend for SettingBackend {
             let want = word(s)?;
             let live = read(cx.runner, s)?.unwrap_or_default();
             if live.is_empty() || live.values().any(|v| *v != want) {
+                if excludes(s) && !live.is_empty() {
+                    journal.record(Undo::Run { cmd: restart_mds() })?;
+                }
                 for (source, old) in &live {
                     journal.record(Undo::Run { cmd: write(s, source, old) })?;
                 }
                 cx.runner.check(&write(s, "-a", &want))?;
+                if excludes(s) {
+                    cx.runner.check(&restart_mds())?;
+                }
             }
             records.insert(op.key.clone(), Map::new());
         }
@@ -74,9 +83,28 @@ impl Backend for SettingBackend {
     }
 }
 
-/// The value as the tool writes it: a number or path for pmset, `on`/`off` for the others.
+fn excludes(s: &Setting) -> bool {
+    s.tool == SettingTool::Mdutil && s.key == "exclusions"
+}
+
+/// mds reads the list only when it starts, and SIP refuses `launchctl kickstart` on it. launchd
+/// starts it again.
+fn restart_mds() -> Cmd {
+    Cmd::new("killall").arg("mds")
+}
+
+/// The value as the tool writes it: a number or path for pmset, a JSON array of absolute paths
+/// for Spotlight's exclusions, `on`/`off` for the others.
 fn word(s: &Setting) -> Result<String> {
     Ok(match (s.tool, &s.value) {
+        (SettingTool::Mdutil, Value::Array(paths))
+            if excludes(s) && paths.iter().all(|p| p.as_str().is_some_and(|p| p.starts_with('/'))) =>
+        {
+            s.value.to_string()
+        }
+        (SettingTool::Mdutil, _) if excludes(s) => {
+            bail!("setting:mdutil exclusions takes a list of absolute paths, not {}", s.value)
+        }
         (SettingTool::Pmset, Value::Number(n)) if n.is_u64() => n.to_string(),
         (SettingTool::Pmset, Value::String(v)) if !v.is_empty() && !v.contains(char::is_whitespace) => v.clone(),
         (SettingTool::Pmset, Value::Bool(b)) => u8::from(*b).to_string(),
@@ -94,6 +122,9 @@ fn read(runner: &dyn Runner, s: &Setting) -> Result<Option<BTreeMap<String, Stri
         SettingTool::Pmset => Cmd::new("pmset").args(["-g", "custom"]),
         SettingTool::Systemsetup => Cmd::new("systemsetup").arg(format!("-get{}", s.key)),
         SettingTool::Firewall => Cmd::new(FIREWALL).arg(format!("--get{}", s.key)),
+        SettingTool::Mdutil if excludes(s) => {
+            Cmd::new("plutil").args(["-extract", "Exclusions", "json", "-o", "-", SPOTLIGHT_CONFIG])
+        }
         SettingTool::Mdutil => Cmd::new("mdutil").args(["-a", "-s"]),
     };
     let out = runner.run(&cmd)?;
@@ -106,6 +137,12 @@ fn read(runner: &dyn Runner, s: &Setting) -> Result<Option<BTreeMap<String, Stri
             on_off(out.stdout.rsplit(':').next().unwrap_or_default()).map(all).unwrap_or_default()
         }
         SettingTool::Firewall => firewall_state(&out.stdout).map(all).unwrap_or_default(),
+        // plutil escapes every slash, so the list is compared after a parse.
+        SettingTool::Mdutil if excludes(s) => serde_json::from_str::<Value>(out.stdout.trim())
+            .ok()
+            .filter(Value::is_array)
+            .map(|v| all(&v.to_string()))
+            .unwrap_or_default(),
         SettingTool::Mdutil => indexing_state(&out.stdout).map(all).unwrap_or_default(),
     };
     if live.is_empty() {
@@ -183,6 +220,9 @@ fn write(s: &Setting, source: &str, value: &str) -> Cmd {
         }
         SettingTool::Systemsetup => Cmd::new("systemsetup").args([format!("-set{}", s.key), value.into()]),
         SettingTool::Firewall => Cmd::new(FIREWALL).args([format!("--set{}", s.key), value.into()]),
+        SettingTool::Mdutil if excludes(s) => {
+            Cmd::new("plutil").args(["-replace", "Exclusions", "-json", value, SPOTLIGHT_CONFIG])
+        }
         SettingTool::Mdutil => Cmd::new("mdutil").args(["-a", "-i", value]),
     }
 }

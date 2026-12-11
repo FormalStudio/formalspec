@@ -1268,11 +1268,15 @@ checks every power source in `pmset -g custom`, `setting("systemsetup",
 "restartfreeze", True)` runs `systemsetup -setrestartfreeze on`, and
 `setting("firewall", "globalstate", False)` runs `socketfilterfw
 --setglobalstate off`, and `setting("mdutil", "indexing", False)` runs `mdutil
--a -i off`. pmset takes a number, the others a bool. A failed apply
+-a -i off`. `setting("mdutil", "exclusions", [...])` replaces the `Exclusions`
+list in the boot volume's `.Spotlight-V100/VolumeConfiguration.plist` with
+`plutil` and restarts `mds` with `killall`, since `mds` reads the list only at
+start and SIP refuses `launchctl kickstart` on it. pmset takes a number, the
+exclusions a list of absolute paths, the others a bool. A failed apply
 restores the previous value (per power source for pmset). Removing a `setting`
 stops managing it and leaves the value, because turning one back has no safe
-default: remote login off cuts ssh. `systemsetup -setremotelogin` needs Full
-Disk Access for the terminal fspec runs in.
+default: remote login off cuts ssh. `systemsetup -setremotelogin` and the
+Spotlight exclusions need Full Disk Access for the terminal fspec runs in.
 
 ## System layer
 

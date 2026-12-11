@@ -129,3 +129,25 @@ fn spotlight_turns_indexing_off_on_every_volume() {
     assert_eq!(w.runner.lines(), ["mdutil -a -s", "mdutil -a -i off"]);
     assert_eq!(indexing_state("/:\n\tIndexing disabled.\n/x:\n\tIndexing and searching disabled.\n"), Some("off"));
 }
+
+#[test]
+fn spotlight_exclusions_replace_the_list_and_restart_mds() {
+    let w = World::darwin();
+    let cx = w.cx(Scope::System);
+    let want = setting("mdutil", "exclusions", json!(["/Users/k/Developer", "/opt/fspec"]));
+    assert!(SettingBackend.check(&cx, &want).is_ok());
+    assert!(SettingBackend.check(&cx, &setting("mdutil", "exclusions", json!(["~/Developer"]))).is_err());
+    assert!(SettingBackend.check(&cx, &setting("mdutil", "exclusions", json!(true))).is_err());
+    assert!(SettingBackend.check(&cx, &setting("mdutil", "indexing", json!(["/x"]))).is_err());
+    let read = format!("plutil -extract Exclusions json -o - {SPOTLIGHT_CONFIG}");
+    let backends: &[&dyn Backend] = &[&SettingBackend];
+    w.runner.respond(&read, out("[\"\\/Users\\/k\\/Developer\"]"));
+    apply_scope(&cx, backends, &[desired(want.clone())]).unwrap();
+    let write = format!(r#"plutil -replace Exclusions -json ["/Users/k/Developer","/opt/fspec"] {SPOTLIGHT_CONFIG}"#);
+    assert_eq!(w.runner.lines(), [read.as_str(), write.as_str(), "killall mds"]);
+
+    let w = World::darwin();
+    w.runner.respond(&read, out("[\"\\/Users\\/k\\/Developer\",\"\\/opt\\/fspec\"]"));
+    apply_scope(&w.cx(Scope::System), backends, &[desired(want)]).unwrap();
+    assert_eq!(w.runner.lines(), [read.as_str()]);
+}
