@@ -388,6 +388,12 @@ enum Command {
         #[arg(long)]
         offline: bool,
     },
+    /// Read or change the folders Spotlight leaves out: System Settings, Spotlight, Search
+    /// Privacy. macOS only.
+    Spotlight {
+        #[command(subcommand)]
+        cmd: SpotlightCommand,
+    },
     /// One search hit's details, as its catalog keeps them: the launcher's Install pane.
     Info {
         /// A search id, `<source>:<name>`.
@@ -444,6 +450,16 @@ enum CiCommand {
     /// Write .github/workflows/fspec-packages.yml: build every git package per platform and push
     /// it to the OCI cache.
     Packages,
+}
+
+#[derive(Subcommand)]
+enum SpotlightCommand {
+    /// Print the excluded folders, one a line.
+    List,
+    /// Keep Spotlight out of a folder that exists.
+    Exclude { path: String },
+    /// Let Spotlight index a folder again.
+    Include { path: String },
 }
 
 #[derive(Subcommand)]
@@ -1067,6 +1083,12 @@ fn main() -> Result<()> {
         }
         Command::Search { query, json, limit, offline } => search::run(&paths, query, *json, *limit, *offline),
         Command::Info { id, json } => info::run(&paths, id, *json),
+        Command::Spotlight { cmd: SpotlightCommand::List } => {
+            fspec_os::spotlight::list()?.iter().for_each(|p| println!("{p}"));
+            Ok(())
+        }
+        Command::Spotlight { cmd: SpotlightCommand::Exclude { path } } => fspec_os::spotlight::set(path, true),
+        Command::Spotlight { cmd: SpotlightCommand::Include { path } } => fspec_os::spotlight::set(path, false),
         Command::App { cmd } => app::run(&paths, &spec_path, cmd),
         Command::Capture { dry_run } => app::capture(&paths, &spec_path, *dry_run),
         Command::ReadMarker { path } => users::read_marker(path).map(|text| print!("{text}")),

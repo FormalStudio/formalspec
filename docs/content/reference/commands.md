@@ -255,4 +255,6 @@ For hosts declared with `vm(...)`. See [VM hosts](../guides/vm-hosts.md).
 | --- | --- |
 | `fspec eval [--host <h> \| --all]` | Prints a host as the spec declares it, modules expanded, as JSON. Any host evaluates on any machine |
 | `fspec facts [--json]` | Prints this machine's host name, platform and distro, as `apply` compares them with the declaration; `--json` adds the fspec engine, the last `fspec app` commit (`apps`) and the spec commit each scope was last applied from (`applied`) |
+| `fspec spotlight list` | Prints the folders Spotlight leaves out (System Settings, Spotlight, Search Privacy), one a line. macOS only |
+| `fspec spotlight exclude <path>`, `include <path>` | Adds a folder that exists to that list, or takes one out. It takes effect at once |
 | `fspec --version` | Prints the version |

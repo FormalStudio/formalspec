@@ -372,13 +372,14 @@ Removing a `setting` stops managing it and leaves the value as it is. Turning a 
 no safe default: switching remote login off would cut an ssh session.
 
 `setting("mdutil", "exclusions", ["/Users/me/Developer"])` adds folders to the list under System
-Settings, Spotlight, Search Privacy for the boot volume, and restarts `mds` so it takes effect.
-A folder added by hand or by another account stays. A folder taken out of the spec's list is
-taken out of Spotlight's.
+Settings, Spotlight, Search Privacy. It takes effect at once. A folder added by hand or by
+another account stays. A folder taken out of the spec's list is taken out of Spotlight's.
+Spotlight refuses a folder that does not exist, so one that is missing is left out and shows as
+drift once it is there. `fspec spotlight list` prints the list, and `fspec spotlight exclude
+<path>` and `include <path>` change one folder.
 
-`systemsetup -setremotelogin` and the Spotlight exclusions need Full Disk Access for the terminal
-that runs fspec. Grant it in System Settings, Privacy and Security, Full Disk Access. An apply
-over ssh has it when Remote Login allows full disk access for remote users.
+`systemsetup -setremotelogin` needs Full Disk Access for the terminal that runs fspec. Grant it in
+System Settings, Privacy and Security, Full Disk Access.
 
 ## Install app bundles
 

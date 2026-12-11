@@ -18,8 +18,6 @@ use fspec_core::state::Entry;
 use serde_json::{Map, Value};
 
 const FIREWALL: &str = "/usr/libexec/ApplicationFirewall/socketfilterfw";
-/// Where mds keeps the boot volume's Search Privacy list. Reading it takes Full Disk Access.
-const SPOTLIGHT_CONFIG: &str = "/System/Volumes/Data/.Spotlight-V100/VolumeConfiguration.plist";
 
 pub struct SettingBackend;
 
@@ -50,8 +48,8 @@ impl Backend for SettingBackend {
     fn drift(&self, cx: &Cx, entry: &Entry) -> Result<Vec<String>> {
         let Resource::Setting(s) = &entry.resource else { return Ok(vec![]) };
         if excludes(s) {
-            let Some(live) = excluded(cx.runner)? else { return Ok(vec![]) };
-            let missing = paths(s)?.into_iter().find(|p| !live.contains(p));
+            let live = excluded(cx.runner)?;
+            let missing = paths(s)?.into_iter().find(|p| Path::new(p).is_dir() && !live.contains(p));
             return Ok(missing.map(|p| format!("{p} is not excluded")).into_iter().collect());
         }
         let want = word(s)?;
@@ -73,13 +71,18 @@ impl Backend for SettingBackend {
                     Some(Resource::Setting(old)) => paths(old)?,
                     _ => vec![],
                 };
-                let live = excluded(cx.runner)?.unwrap_or_default();
-                let next = merge(&live, &was, &paths(s)?);
-                if next != live {
-                    journal.record(Undo::Run { cmd: restart_mds() })?;
-                    journal.record(Undo::Run { cmd: exclude(&live) })?;
-                    cx.runner.check(&exclude(&next))?;
-                    cx.runner.check(&restart_mds())?;
+                let want = paths(s)?;
+                let live = excluded(cx.runner)?;
+                // The list is shared with System Settings and the Mac's other accounts, so a
+                // folder the spec never named stays: only what the last apply added goes.
+                for p in was.iter().filter(|p| !want.contains(p) && live.contains(p)) {
+                    journal.record(Undo::Run { cmd: spotlight(&["exclude", p])? })?;
+                    cx.runner.check(&spotlight(&["include", p])?)?;
+                }
+                // Spotlight refuses a folder that is not there yet. It shows as drift once it is.
+                for p in want.iter().filter(|p| !live.contains(p) && Path::new(p).is_dir()) {
+                    journal.record(Undo::Run { cmd: spotlight(&["include", p])? })?;
+                    cx.runner.check(&spotlight(&["exclude", p])?)?;
                 }
                 records.insert(op.key.clone(), Map::new());
                 continue;
@@ -102,12 +105,6 @@ fn excludes(s: &Setting) -> bool {
     s.tool == SettingTool::Mdutil && s.key == "exclusions"
 }
 
-/// mds reads the list only when it starts, and SIP refuses `launchctl kickstart` on it. launchd
-/// starts it again.
-fn restart_mds() -> Cmd {
-    Cmd::new("killall").arg("mds")
-}
-
 /// The folders an `exclusions` setting names.
 fn paths(s: &Setting) -> Result<Vec<String>> {
     let list: Option<Vec<String>> =
@@ -118,32 +115,18 @@ fn paths(s: &Setting) -> Result<Vec<String>> {
     }
 }
 
-/// The Search Privacy list as it is. `None` when plutil printed nothing, as on a dry run.
-fn excluded(runner: &dyn Runner) -> Result<Option<Vec<String>>> {
-    let out = runner.run(&Cmd::new("plutil").args(["-extract", "Exclusions", "json", "-o", "-", SPOTLIGHT_CONFIG]))?;
-    if out.status != 0 || out.stdout.trim().is_empty() {
-        return Ok(None);
-    }
-    match serde_json::from_str(out.stdout.trim()) {
-        Ok(list) => Ok(Some(list)),
-        Err(_) => bail!("setting:mdutil exclusions: could not read it from {:?}", out.stdout.trim()),
-    }
+/// `fspec spotlight`, which reaches the list through CoreServices (see `spotlight.rs`).
+fn spotlight(args: &[&str]) -> Result<Cmd> {
+    Ok(Cmd::new(std::env::current_exe()?.to_string_lossy()).arg("spotlight").args(args.iter().copied()))
 }
 
-/// The list is shared with System Settings and the Mac's other accounts, so a folder the spec
-/// never named stays: only what the last apply added (`was`) and the spec dropped goes.
-fn merge(live: &[String], was: &[String], want: &[String]) -> Vec<String> {
-    let mut next: Vec<String> = live.iter().filter(|p| !was.contains(p) || want.contains(p)).cloned().collect();
-    for p in want {
-        if !next.contains(p) {
-            next.push(p.clone());
-        }
+/// The Search Privacy list as it is: empty on a dry run, which runs nothing.
+fn excluded(runner: &dyn Runner) -> Result<Vec<String>> {
+    let out = runner.run(&spotlight(&["list"])?)?;
+    if out.status != 0 {
+        bail!("setting:mdutil exclusions: could not read the list: {}", out.stderr.trim());
     }
-    next
-}
-
-fn exclude(list: &[String]) -> Cmd {
-    Cmd::new("plutil").args(["-replace", "Exclusions", "-json", &Value::from(list).to_string(), SPOTLIGHT_CONFIG])
+    Ok(out.stdout.lines().map(String::from).collect())
 }
 
 /// The value as the tool writes it: a number or path for pmset, `on`/`off` for the others.

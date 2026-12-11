@@ -14,6 +14,7 @@ mod openrc;
 mod runit;
 mod s6;
 mod setting;
+pub mod spotlight;
 mod systemd;
 #[cfg(test)]
 mod testutil;

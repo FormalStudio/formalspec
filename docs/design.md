@@ -1268,18 +1268,19 @@ checks every power source in `pmset -g custom`, `setting("systemsetup",
 "restartfreeze", True)` runs `systemsetup -setrestartfreeze on`, and
 `setting("firewall", "globalstate", False)` runs `socketfilterfw
 --setglobalstate off`, and `setting("mdutil", "indexing", False)` runs `mdutil
--a -i off`. `setting("mdutil", "exclusions", [...])` writes the `Exclusions`
-list in the boot volume's `.Spotlight-V100/VolumeConfiguration.plist` with
-`plutil` and restarts `mds` with `killall`, since `mds` reads the list only at
-start and SIP refuses `launchctl kickstart` on it. The list is shared with
-System Settings and every account, so the write keeps what is there, adds the
-spec's folders, and removes only a folder the last apply added and the spec no
-longer names. pmset takes a number, the
+-a -i off`. `setting("mdutil", "exclusions", [...])` changes Spotlight's
+Search Privacy list through `fspec spotlight`, which calls the private
+CoreServices functions System Settings uses (`_MDCopyExclusionList`,
+`_MDSetExclusion`). They apply at once and need no Full Disk Access, where an
+edit of `.Spotlight-V100/VolumeConfiguration.plist` needs it and a restart of
+`mds`. The list is shared with System Settings and every account, so an apply
+keeps what is there, adds the spec's folders that exist, and removes only a
+folder the last apply added and the spec no longer names. pmset takes a number, the
 exclusions a list of absolute paths, the others a bool. A failed apply
 restores the previous value (per power source for pmset). Removing a `setting`
 stops managing it and leaves the value, because turning one back has no safe
-default: remote login off cuts ssh. `systemsetup -setremotelogin` and the
-Spotlight exclusions need Full Disk Access for the terminal fspec runs in.
+default: remote login off cuts ssh. `systemsetup -setremotelogin` needs Full
+Disk Access for the terminal fspec runs in.
 
 ## System layer
 

@@ -1582,6 +1582,7 @@ dependencies = [
  "anyhow",
  "fspec-core",
  "fspec-eval",
+ "libc",
  "plist",
  "serde_json",
  "shell-words",

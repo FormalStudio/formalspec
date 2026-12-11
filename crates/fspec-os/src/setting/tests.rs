@@ -134,24 +134,27 @@ fn spotlight_turns_indexing_off_on_every_volume() {
 fn spotlight_exclusions_keep_what_the_spec_never_named() {
     let w = World::darwin();
     let cx = w.cx(Scope::System);
-    let want = setting("mdutil", "exclusions", json!(["/Users/k/Developer", "/opt/fspec"]));
-    assert!(SettingBackend.check(&cx, &want).is_ok());
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let (dev, cache, gone, absent) = (at("dev"), at("cache"), at("gone"), at("absent"));
+    for d in [&dev, &cache, &gone] {
+        std::fs::create_dir(d).unwrap();
+    }
+    assert!(SettingBackend.check(&cx, &setting("mdutil", "exclusions", json!([dev]))).is_ok());
     assert!(SettingBackend.check(&cx, &setting("mdutil", "exclusions", json!(["~/Developer"]))).is_err());
     assert!(SettingBackend.check(&cx, &setting("mdutil", "exclusions", json!(true))).is_err());
     assert!(SettingBackend.check(&cx, &setting("mdutil", "indexing", json!(["/x"]))).is_err());
-    let read = format!("plutil -extract Exclusions json -o - {SPOTLIGHT_CONFIG}");
-    let backends: &[&dyn Backend] = &[&SettingBackend];
-    w.runner.respond(&read, out("[\"\\/Users\\/kai\\/Movies\",\"\\/opt\\/fspec\"]"));
-    apply_scope(&cx, backends, &[desired(want)]).unwrap();
-    let write = format!(
-        r#"plutil -replace Exclusions -json ["/Users/kai/Movies","/opt/fspec","/Users/k/Developer"] {SPOTLIGHT_CONFIG}"#
-    );
-    assert_eq!(w.runner.lines(), [read.as_str(), write.as_str(), "killall mds"]);
 
-    let s = |v: &[&str]| v.iter().map(|p| p.to_string()).collect::<Vec<_>>();
-    assert_eq!(
-        merge(&s(&["/hand", "/old", "/kept"]), &s(&["/old", "/kept"]), &s(&["/kept", "/new"])),
-        s(&["/hand", "/kept", "/new"])
-    );
-    assert_eq!(merge(&s(&["/a", "/b"]), &[], &s(&["/b", "/a"])), s(&["/a", "/b"]));
+    let fspec = |args: &str| format!("{} spotlight {args}", std::env::current_exe().unwrap().display());
+    let backends: &[&dyn Backend] = &[&SettingBackend];
+    w.runner.respond(&fspec("list"), out(&format!("/Users/kai/Movies\n{cache}\n")));
+    let first = setting("mdutil", "exclusions", json!([dev, cache, gone, absent]));
+    apply_scope(&cx, backends, &[desired(first)]).unwrap();
+    assert_eq!(w.runner.lines(), [fspec("list"), fspec(&format!("exclude {dev}")), fspec(&format!("exclude {gone}"))]);
+
+    w.runner.responses.lock().unwrap().clear();
+    w.runner.respond(&fspec("list"), out(&format!("/Users/kai/Movies\n{cache}\n{dev}\n{gone}\n")));
+    let before = w.runner.lines().len();
+    apply_scope(&cx, backends, &[desired(setting("mdutil", "exclusions", json!([dev, cache])))]).unwrap();
+    assert_eq!(w.runner.lines()[before..], [fspec("list"), fspec(&format!("include {gone}"))]);
 }
