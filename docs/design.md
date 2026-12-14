@@ -2551,7 +2551,9 @@ sudo rule names only that path, so a copy run from a temporary directory would
 leave the system scope to the old engine or to a password prompt. On Linux the
 install replaces the link to the engine package until the apply installs the
 package and links it again; a macOS host has no engine package and stays current
-that way. The remote `--local`
+that way. An engine from before this hands over from a temporary directory, so
+the locked engine, handed a command from any path but the installed one, installs
+itself there and runs the command from it. The remote `--local`
 handoff is skipped because its driver already did that check. The artifact lookup
 uses the host platform's own recipe, so a macOS host never executes a Linux binary.
 

@@ -38,7 +38,13 @@ pub fn run(
         return Ok(None);
     }
     let lock = Lock::load(&spec_dir.join("fspec.lock"))?;
-    if !needed(&lock, REV, std::env::var_os(HANDED_OVER).is_some()) {
+    let handed_over = std::env::var_os(HANDED_OVER).is_some();
+    let this = std::env::current_exe()?;
+    if adopt(&lock, REV, handed_over, same_file(&this, Path::new(BIN))) {
+        install(runner, &this)?;
+        return hand_over(Path::new(BIN), args).map(Some);
+    }
+    if !needed(&lock, REV, handed_over) {
         return Ok(None);
     }
     let rev = lock.named(NAME).find_map(|p| p.rev.as_deref()).context("the locked engine has no revision")?;
@@ -67,14 +73,29 @@ pub fn run(
             fspec_store::unpack_built(&archive, &out, NAME)?;
         }
     }
-    let built = out.join("bin").join(NAME);
+    install(runner, &out.join("bin").join(NAME))?;
+    hand_over(Path::new(BIN), args).map(Some)
+}
+
+/// Whether this engine is the locked one, handed over to from another path than the installed
+/// one: an engine from before the install below ran it from a temporary directory, where the
+/// system scope's sudo end would run it under a path no sudo rule names.
+pub fn adopt(lock: &Lock, rev: &str, handed_over: bool, from_installed: bool) -> bool {
+    handed_over && !from_installed && lock.named(NAME).find_map(|p| p.rev.as_deref()) == Some(rev)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+fn install(runner: &dyn Runner, engine: &Path) -> Result<()> {
     let dir = Path::new(BIN).parent().expect("the engine path has a directory").display().to_string();
     runner.check(&Cmd::new("sudo").args(["mkdir", "-p", &dir]).interactive())?;
     // BSD install has no -D.
     runner.check(
-        &Cmd::new("sudo").args(["install", "-m", "0755"]).arg(built.display().to_string()).arg(BIN).interactive(),
+        &Cmd::new("sudo").args(["install", "-m", "0755"]).arg(engine.display().to_string()).arg(BIN).interactive(),
     )?;
-    hand_over(Path::new(BIN), args).map(Some)
+    Ok(())
 }
 
 /// Whether the installed engine is another binary than this one and reports `rev`.
@@ -129,5 +150,14 @@ mod tests {
         assert!(!needed(&lock("same"), "same", false));
         assert!(!needed(&lock("new"), "old", true));
         assert!(!needed(&Lock::default(), "old", false));
+    }
+
+    #[test]
+    fn a_locked_engine_handed_over_from_elsewhere_installs_itself_once() {
+        assert!(adopt(&lock("new"), "new", true, false));
+        assert!(!adopt(&lock("new"), "new", true, true));
+        assert!(!adopt(&lock("new"), "new", false, false));
+        assert!(!adopt(&lock("new"), "unknown", true, false));
+        assert!(!adopt(&Lock::default(), "new", true, false));
     }
 }
