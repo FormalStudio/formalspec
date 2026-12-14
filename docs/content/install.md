@@ -76,8 +76,9 @@ with an older fspec gets the locked one installed over ssh before the apply, onc
 it and `fspec update --cache` recorded it. Without that build the locked revision is built on the
 host's builders, or the host itself when it names none. A stale revision upgrades even when its
 schema number already matches. A direct local plan or apply on another revision than the lock
-hands the command to the locked engine before evaluating the spec. A Mac has no `fspec` package,
-so there the locked engine is installed to `/usr/local/bin/fspec` at that point.
+hands the command to the locked engine before evaluating the spec, installing it to
+`/usr/local/bin/fspec` first. On a Mac, which has no `fspec` package, it stays there; on Linux
+the next apply links that path to the package again.
 
 ## Optional tools
 

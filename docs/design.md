@@ -2544,12 +2544,14 @@ reads the checkout's `.git/HEAD`, since the build container has no git), and
 with the locked engine before evaluation or any backend runs, and an apply does
 so before it takes its place in the queue. On another revision it hands the same
 command to the locked engine once: the installed `/usr/local/bin/fspec` when
-that is the locked one, otherwise a pulled or built copy. A Linux host runs that
-copy from a temporary directory and the apply installs the engine package as
-usual. Its sudo end runs the installed `/usr/local/bin/fspec` instead, the path a
-narrow sudo rule names, and that engine hands over to the locked one again as
-root. A macOS host has no engine package, so the copy is installed to
-`/usr/local/bin/fspec` with sudo and stays current that way. The remote `--local`
+that is the locked one, otherwise a pulled or built copy, which is installed to
+`/usr/local/bin/fspec` with sudo first, as a remote apply installs it. The system
+scope's sudo end runs that same engine, skips this check (`--local`), and a narrow
+sudo rule names only that path, so a copy run from a temporary directory would
+leave the system scope to the old engine or to a password prompt. On Linux the
+install replaces the link to the engine package until the apply installs the
+package and links it again; a macOS host has no engine package and stays current
+that way. The remote `--local`
 handoff is skipped because its driver already did that check. The artifact lookup
 uses the host platform's own recipe, so a macOS host never executes a Linux binary.
 

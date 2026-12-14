@@ -2433,7 +2433,7 @@ fn sudo_fspec(
 ) -> Result<Vec<u8>> {
     let how = app::escalate();
     let exe = match how {
-        app::Escalate::Sudo => bootstrap::sudo_exe()?,
+        app::Escalate::Sudo => std::env::current_exe()?,
         app::Escalate::Pkexec => app::stable_exe(std::env::current_exe()?),
     };
     let mut sudo = match how {
