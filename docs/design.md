@@ -2546,7 +2546,9 @@ so before it takes its place in the queue. On another revision it hands the same
 command to the locked engine once: the installed `/usr/local/bin/fspec` when
 that is the locked one, otherwise a pulled or built copy. A Linux host runs that
 copy from a temporary directory and the apply installs the engine package as
-usual. A macOS host has no engine package, so the copy is installed to
+usual. Its sudo end runs the installed `/usr/local/bin/fspec` instead, the path a
+narrow sudo rule names, and that engine hands over to the locked one again as
+root. A macOS host has no engine package, so the copy is installed to
 `/usr/local/bin/fspec` with sudo and stays current that way. The remote `--local`
 handoff is skipped because its driver already did that check. The artifact lookup
 uses the host platform's own recipe, so a macOS host never executes a Linux binary.
