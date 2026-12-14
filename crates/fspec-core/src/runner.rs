@@ -25,11 +25,23 @@ pub struct Cmd {
     /// Hand the terminal to the command (`ssh -t` for a sudo prompt); output is not captured.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interactive: bool,
+    /// Start the command in a process group of its own, out of reach of a Ctrl-C or a hangup
+    /// sent to fspec's group.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_group: bool,
 }
 
 impl Cmd {
     pub fn new(program: impl Into<String>) -> Cmd {
-        Cmd { program: program.into(), args: vec![], env: vec![], stdin: None, stdin_file: None, interactive: false }
+        Cmd {
+            program: program.into(),
+            args: vec![],
+            env: vec![],
+            stdin: None,
+            stdin_file: None,
+            interactive: false,
+            own_group: false,
+        }
     }
 
     pub fn arg(mut self, a: impl Into<String>) -> Cmd {
@@ -60,6 +72,20 @@ impl Cmd {
     pub fn interactive(mut self) -> Cmd {
         self.interactive = true;
         self
+    }
+
+    pub fn own_group(mut self) -> Cmd {
+        self.own_group = true;
+        self
+    }
+
+    fn command(&self) -> Command {
+        let mut c = Command::new(&self.program);
+        c.args(&self.args).envs(self.env.iter().map(|(k, v)| (k, v)));
+        if self.own_group {
+            std::os::unix::process::CommandExt::process_group(&mut c, 0);
+        }
+        c
     }
 }
 
@@ -145,8 +171,7 @@ impl Runner for LiveRunner {
     }
 
     fn run(&self, cmd: &Cmd) -> Result<Output> {
-        let mut c = Command::new(&cmd.program);
-        c.args(&cmd.args).envs(cmd.env.iter().map(|(k, v)| (k, v)));
+        let mut c = cmd.command();
         if cmd.interactive {
             let status = c.status().with_context(|| format!("running `{cmd}`"))?;
             return Ok(Output { status: status.code().unwrap_or(-1), ..Output::default() });
@@ -195,9 +220,8 @@ impl Runner for LiveRunner {
             }
             return Ok(out);
         }
-        let mut child = Command::new(&cmd.program)
-            .args(&cmd.args)
-            .envs(cmd.env.iter().map(|(k, v)| (k, v)))
+        let mut child = cmd
+            .command()
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

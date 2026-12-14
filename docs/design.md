@@ -1171,14 +1171,20 @@ non-zero counts as failed only if the job is still loaded with the same pid and
 no SIG state once the exit timeout and 5 s have passed. The bootstrap then waits
 for the old registration to go, retrying 5 (EIO, what macOS 27 returns until the
 job has exited), 36 (EINPROGRESS) and 37 (EALREADY) until the exit timeout and
-30 s more have passed, and ends only once `print` shows the job registered.
-SIGINT, SIGTERM and SIGHUP are held from the bootout to that point and delivered
-after, so a Ctrl-C or a dropped ssh session cannot leave the job unloaded; the
-handlers are swapped process-wide rather than masked, since a mask is per thread. A probe or bootout that fails for
-another reason (a permission error) is an error, never a missing job or a
-logout. A reload that booted a job out and could not load it again fails the
-apply, in the commit or in the refresh; one that touched nothing leaves the
-service pending. The undo of every reload and removal is an `Undo::Late` step,
+30 s more have passed (an `ExitTimeOut` of 0, which launchd reads as never
+killing the job, waits 120 s), and ends only once `print` shows the job
+registered. Nothing is bootstrapped while the old registration is there, and a
+job that is still stopping at the deadline fails the apply as still being
+unloaded, with the bootstrap to run once `print` exits 113. SIGHUP, SIGINT,
+SIGQUIT and SIGTERM are held from the bootout to that point and each one caught
+is delivered after, so a Ctrl-C or a dropped ssh session cannot leave the job
+unloaded; the handlers are swapped process-wide rather than masked, since a mask
+is per thread. The terminal sends those signals to its whole foreground process
+group, so each `launchctl` there runs in a group of its own, and one that died by
+a signal anyway is run again. A probe or bootout that fails for another reason (a
+permission error) is an error, never a missing job or a logout. A reload that
+booted a job out and could not load it again fails the apply, in the commit or
+in the refresh; one that touched nothing leaves the service pending. The undo of every reload and removal is an `Undo::Late` step,
 which a rollback runs after all the others, once the plist and the store's
 `current` link are back: `fspec launchd-reload`, by the store path of the fspec
 that recorded it, reloads the job with the same checks and waits.

@@ -244,7 +244,13 @@ fn as_user(cmd: &Cmd, user: &str) -> Cmd {
         out = out.arg(format!("PATH={path}"));
     }
     out = out.args(cmd.env.iter().map(|(k, v)| format!("{k}={v}"))).arg(&cmd.program).args(cmd.args.iter().cloned());
-    Cmd { stdin: cmd.stdin.clone(), stdin_file: cmd.stdin_file.clone(), interactive: cmd.interactive, ..out }
+    Cmd {
+        stdin: cmd.stdin.clone(),
+        stdin_file: cmd.stdin_file.clone(),
+        interactive: cmd.interactive,
+        own_group: cmd.own_group,
+        ..out
+    }
 }
 
 /// The recipe as one `podman run` (or `docker run` where podman is missing) of `image`: each of

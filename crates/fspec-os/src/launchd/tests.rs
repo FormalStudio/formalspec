@@ -143,6 +143,13 @@ fn a_timer_carries_its_environment() {
 
 /// A launchd that keeps state: which jobs are registered and what `print` answers for each, how
 /// long a booted-out job takes to go, and what the next bootstraps of a label return.
+///
+/// It follows launchd on macOS 27.2.1 (26B131), seen with a throwaway agent in a gui domain:
+/// `bootout` returns 0 at once; `print` then shows the job with `state = SIGTERMed` and its old
+/// pid until the process exits, or launchd kills it at its exit timeout, and only after that
+/// exits 113; a `bootstrap` in that window exits 5 ("Input/output error"); a job's pgid is its
+/// pid; and a `launchctl` started in its own process group outlives a SIGINT sent to the
+/// reloader's group, which goes on to bootstrap the job.
 #[derive(Default)]
 struct Launchd {
     s: std::sync::Mutex<Fake>,
@@ -161,10 +168,14 @@ struct Fake {
     domain_fails: Option<i32>,
     /// The status `bootout` exits with, and whether launchd tears the job down anyway.
     bootout_fails: Option<(i32, bool)>,
-    /// A signal the fake sends this process from inside `bootout`.
-    bootout_signal: Option<i32>,
+    /// Signals the fake sends this process from inside `bootout`.
+    bootout_signals: Vec<i32>,
     /// [`SEEN`] at each bootstrap that loaded a job.
     seen_at_load: Vec<i32>,
+    /// Per `launchctl` verb, how many of its next calls die by a signal before doing anything.
+    killed: std::collections::BTreeMap<&'static str, u32>,
+    /// `launchctl` calls on a job that were not started in a process group of their own.
+    ungrouped: Vec<String>,
     ps: String,
     /// `lsof` answers by their arguments.
     lsof: std::collections::BTreeMap<String, String>,
@@ -222,6 +233,15 @@ impl fspec_core::runner::Runner for Launchd {
         }
         let mut s = self.s.lock().unwrap();
         let out = |status: i32, stdout: String| Ok(Output { status, stdout, ..Output::default() });
+        if cmd.program == "launchctl" && a.iter().any(|x| x.contains("/fspec.")) {
+            if !cmd.own_group {
+                s.ungrouped.push(cmd.to_string());
+            }
+            if let Some(n) = s.killed.get_mut(a[0]).filter(|n| **n > 0) {
+                *n -= 1;
+                return out(-1, String::new());
+            }
+        }
         match (cmd.program.as_str(), a.as_slice()) {
             ("id", ["-u"]) => out(0, "501\n".into()),
             ("launchctl", ["print", t]) if t.contains("/fspec.") => {
@@ -254,7 +274,7 @@ impl fspec_core::runner::Runner for Launchd {
                 None => out(112, String::new()),
             },
             ("launchctl", ["bootout", t]) => {
-                if let Some(signal) = s.bootout_signal.take() {
+                for signal in std::mem::take(&mut s.bootout_signals) {
                     // SAFETY: the test installed a handler for it.
                     unsafe { libc::raise(signal) };
                 }
@@ -449,10 +469,43 @@ fn a_reload_waits_out_the_old_registration_and_refused_bootstraps() {
     let cx = cx(&w, &l, Scope::User);
     let mut journal = fspec_core::journal::Journal::begin(&cx.state_dir(), 99).unwrap();
     let err = LaunchdBackend.refresh(&cx, &entries, &mut journal).unwrap_err();
-    assert!(format!("{err:#}").contains("is not loaded after 35s"), "{err:#}");
+    let err = format!("{err:#}");
+    assert!(err.contains("gui/501/fspec.t3 is still being unloaded after 35s (SIGTERMed, pid 42)"), "{err}");
+    assert!(err.contains("run `launchctl bootstrap gui/501 "), "{err}");
     assert!(!l.registered("gui/501/fspec.t3"));
+    // The rollback does not boot the stopping job out again, and bootstraps it once it is gone.
+    let outs = l.s.lock().unwrap().boot_outs;
     journal.rollback(&l).unwrap();
     assert!(l.registered("gui/501/fspec.t3"));
+    assert_eq!(l.s.lock().unwrap().boot_outs, outs);
+
+    // launchd never kills a job whose ExitTimeOut is 0: the wait has its own cap, and nothing is
+    // bootstrapped while the old registration is there.
+    l.set("gui/501/fspec.t3", &[running(42).replace("exit timeout = 5", "exit timeout = 0")]);
+    l.s.lock().unwrap().teardown = 1000;
+    let loads = l.s.lock().unwrap().loads.len();
+    let err = format!("{:#}", refresh(&w, &l, &entries).unwrap_err());
+    assert!(err.contains("still being unloaded after 150s"), "{err}");
+    assert!(err.contains("its ExitTimeOut is 0, so launchd never kills it"), "{err}");
+    assert_eq!(l.s.lock().unwrap().loads.len(), loads);
+}
+
+#[test]
+fn a_launchctl_killed_by_a_signal_in_the_reload_window_is_run_again() {
+    let (w, l) = (World::darwin(), Launchd::with_session());
+    let entries = applied_stale(&w, &l, &[desired(t3("always"))]);
+    {
+        let mut s = l.s.lock().unwrap();
+        s.teardown = 4;
+        s.killed = [("print", 2), ("bootstrap", 1)].into();
+        s.ungrouped.clear();
+    }
+    assert!(refresh(&w, &l, &entries).unwrap().is_empty());
+    assert!(l.registered("gui/501/fspec.t3"));
+    assert_ne!(l.pid("gui/501/fspec.t3").as_deref(), Some("42"));
+    let s = l.s.lock().unwrap();
+    assert_eq!(s.killed.values().sum::<u32>(), 0);
+    assert!(s.ungrouped.is_empty(), "{:?}", s.ungrouped);
 }
 
 #[test]
@@ -507,7 +560,7 @@ fn a_bootout_that_exits_nonzero_while_launchd_unloads_the_job_still_ends_loaded_
 static SEEN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 extern "C" fn seen(signal: libc::c_int) {
-    SEEN.store(signal, std::sync::atomic::Ordering::SeqCst);
+    SEEN.fetch_or(1 << signal, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[test]
@@ -518,17 +571,20 @@ fn a_signal_between_bootout_and_bootstrap_is_delivered_once_the_job_is_loaded() 
         // Under the lock, so no reload in another test puts back the handler it found.
         let _held = reload::HOLDING.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the handler only stores to an atomic.
-        unsafe { libc::signal(libc::SIGINT, seen as *const () as libc::sighandler_t) };
+        unsafe {
+            libc::signal(libc::SIGINT, seen as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGTERM, seen as *const () as libc::sighandler_t);
+        }
     }
     {
         let mut s = l.s.lock().unwrap();
-        (s.teardown, s.bootout_signal) = (4, Some(libc::SIGINT));
+        (s.teardown, s.bootout_signals) = (4, vec![libc::SIGTERM, libc::SIGINT]);
         s.seen_at_load.clear();
     }
     assert!(refresh(&w, &l, &entries).unwrap().is_empty());
     assert!(l.registered("gui/501/fspec.t3"));
     assert_eq!(l.s.lock().unwrap().seen_at_load, [0]);
-    assert_eq!(SEEN.load(std::sync::atomic::Ordering::SeqCst), libc::SIGINT);
+    assert_eq!(SEEN.load(std::sync::atomic::Ordering::SeqCst), 1 << libc::SIGINT | 1 << libc::SIGTERM);
 }
 
 #[test]

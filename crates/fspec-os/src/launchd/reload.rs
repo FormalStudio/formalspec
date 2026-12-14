@@ -22,6 +22,10 @@ pub(super) const NO_DOMAIN: i32 = 112;
 const TRANSIENT: [i32; 3] = [5, 36, 37];
 /// launchd's ExitTimeOut when a job sets none.
 const EXIT_TIMEOUT: u64 = 20;
+/// How long to wait for a job whose ExitTimeOut is 0, which launchd reads as never killing it.
+const UNBOUNDED: u64 = 120;
+/// The status of a `launchctl` that died by a signal.
+const KILLED: i32 = -1;
 const STEP: Duration = Duration::from_millis(250);
 
 /// A launchd job and the plist it loads from.
@@ -39,12 +43,18 @@ impl Job {
     }
 
     fn bootstrap(&self) -> Cmd {
-        Cmd::new("launchctl").args(["bootstrap", &self.domain, &self.plist.to_string_lossy()])
+        launchctl(["bootstrap", &self.domain, &self.plist.to_string_lossy()])
     }
 
     fn bootout(&self) -> Cmd {
-        Cmd::new("launchctl").args(["bootout", &self.target()])
+        launchctl(["bootout", &self.target()])
     }
+}
+
+/// A terminal's Ctrl-C or hangup goes to its whole foreground process group. In a group of its
+/// own, a `launchctl` between a bootout and the bootstrap is not killed with fspec's.
+fn launchctl<const N: usize>(args: [&str; N]) -> Cmd {
+    Cmd::new("launchctl").args(args).own_group()
 }
 
 /// What `launchctl print` says about a job.
@@ -58,9 +68,16 @@ pub(super) enum Probe {
     Unknown,
 }
 
-/// Fails on anything but a job that is there or plainly is not, such as a permission error.
+/// Fails on anything but a job that is there or plainly is not, such as a permission error. A
+/// `print` killed by a signal is asked again.
 pub(super) fn probe(runner: &dyn Runner, target: &str) -> Result<Probe> {
-    let out = runner.run(&Cmd::new("launchctl").args(["print", target]))?;
+    let mut out = runner.run(&launchctl(["print", target]))?;
+    for _ in 0..3 {
+        if out.status != KILLED {
+            break;
+        }
+        out = runner.run(&launchctl(["print", target]))?;
+    }
     Ok(match out.status {
         0 if out.stdout.contains(" = {") => Probe::Loaded(out.stdout),
         0 => Probe::Unknown,
@@ -225,8 +242,19 @@ fn transport(runner: &dyn Runner, sshd: u32, ssh_port: u16) -> Result<Vec<u32>> 
     Ok(peers)
 }
 
-fn exit_timeout(shown: &str) -> u64 {
-    prop(shown, "exit timeout").and_then(|t| t.parse().ok()).unwrap_or(EXIT_TIMEOUT)
+/// How long launchd may take to stop the job after SIGTERM: its exit timeout, or [`UNBOUNDED`]
+/// for one that launchd never kills.
+fn stop_within(shown: &str) -> u64 {
+    match prop(shown, "exit timeout").and_then(|t| t.parse().ok()) {
+        Some(0) => UNBOUNDED,
+        Some(t) => t,
+        None => EXIT_TIMEOUT,
+    }
+}
+
+/// A job launchd has signalled and is waiting on to exit.
+fn stopping(shown: &str) -> bool {
+    prop(shown, "state").is_some_and(|s| s.starts_with("SIG"))
 }
 
 /// `launchctl bootout`, then wait for launchd to take the old registration away. On macOS 27
@@ -241,9 +269,9 @@ pub(super) fn boot_out(runner: &dyn Runner, live: bool, job: &Job, shown: &str) 
     if matches!(out.status, 0 | NOT_LOADED | NOT_FOUND) {
         return Ok(None);
     }
-    for _ in 0..(exit_timeout(shown) + 5) * 1000 / STEP.as_millis() as u64 {
+    for _ in 0..(stop_within(shown) + 5) * 1000 / STEP.as_millis() as u64 {
         let Probe::Loaded(shown) = probe(runner, &target)? else { return Ok(None) };
-        if prop(&shown, "state").is_some_and(|s| s.starts_with("SIG")) {
+        if stopping(&shown) {
             return Ok(None);
         }
         if live {
@@ -261,23 +289,26 @@ pub(super) fn boot_out(runner: &dyn Runner, live: bool, job: &Job, shown: &str) 
 /// Boot `job` out and bootstrap it again, after [`refuse`] passed. The old registration is gone
 /// only once launchd has stopped the process, which takes up to the job's exit timeout, and a
 /// bootstrap before that is refused ([`TRANSIENT`]). Those are retried until the timeout and 30 s
-/// more have passed. Ends once `print` shows the job registered. `live` is false for a rooted
-/// run, which does not wait between tries. SIGINT, SIGTERM and SIGHUP are held until it ends.
+/// more have passed. Ends once `print` shows the job registered. Nothing is bootstrapped while
+/// the old registration is there, and a job launchd is already stopping (a rollback after a
+/// reload that ran out of time) is not booted out again. `live` is false for a rooted run, which
+/// does not wait between tries. Terminal signals are held until it ends.
 pub fn cycle(runner: &dyn Runner, live: bool, job: &Job) -> Result<Reloaded> {
     let target = job.target();
     let _held = Held::start();
-    let exit_timeout = match probe(runner, &target)? {
+    let within = match probe(runner, &target)? {
         Probe::NoDomain => return Ok(Reloaded::Done),
+        Probe::Loaded(shown) if stopping(&shown) => stop_within(&shown),
         Probe::Loaded(shown) => {
             if let Some(why) = boot_out(runner, live, job, &shown)? {
                 return Ok(Reloaded::Skipped(why));
             }
-            exit_timeout(&shown)
+            stop_within(&shown)
         }
         Probe::Missing | Probe::Unknown => EXIT_TIMEOUT,
     };
     let bootstrap = job.bootstrap();
-    let tries = (exit_timeout + 30) * 1000 / STEP.as_millis() as u64;
+    let tries = (within + 30) * 1000 / STEP.as_millis() as u64;
     let mut why = format!("{target} was still being unloaded");
     // Once a bootstrap ran, a registered job is the new one: the loop only bootstraps after the
     // old registration is gone, and a refused bootstrap may still have registered it.
@@ -296,7 +327,7 @@ pub fn cycle(runner: &dyn Runner, live: bool, job: &Job) -> Result<Reloaded> {
                     continue;
                 }
                 why = format!("`{bootstrap}` exited {}: {}", out.status, first_line(&out));
-                if !TRANSIENT.contains(&out.status) {
+                if out.status != KILLED && !TRANSIENT.contains(&out.status) {
                     return Ok(Reloaded::Failed(why));
                 }
             }
@@ -305,22 +336,39 @@ pub fn cycle(runner: &dyn Runner, live: bool, job: &Job) -> Result<Reloaded> {
             std::thread::sleep(STEP);
         }
     }
-    Ok(Reloaded::Failed(format!("{target} is not loaded after {}s: {why}", exit_timeout + 30)))
+    let waited = within + 30;
+    if let Probe::Loaded(shown) = probe(runner, &target)?
+        && stopping(&shown)
+    {
+        let never = if prop(&shown, "exit timeout") == Some("0") {
+            ", and its ExitTimeOut is 0, so launchd never kills it"
+        } else {
+            ""
+        };
+        return Ok(Reloaded::Failed(format!(
+            "{target} is still being unloaded after {waited}s ({}, pid {}{never}); once `launchctl print {target}` \
+             exits 113, run `{bootstrap}`",
+            prop(&shown, "state").unwrap_or("stopping"),
+            prop(&shown, "pid").unwrap_or("none"),
+        )));
+    }
+    Ok(Reloaded::Failed(format!("{target} is not loaded after {waited}s: {why}")))
 }
 
-const HELD: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
-static CAUGHT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// Raised again in this order once the hold ends.
+const HELD: [libc::c_int; 4] = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
+/// One bit per signal caught while held.
+static CAUGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// One holder at a time, so each restores the handlers the one before it found.
 pub(super) static HOLDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 extern "C" fn catch(signal: libc::c_int) {
-    let _ =
-        CAUGHT.compare_exchange(0, signal, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
+    CAUGHT.fetch_or(1 << signal, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// While a job is booted out, a Ctrl-C or a dropped ssh session must not end fspec before the
 /// bootstrap: the handlers are swapped for one that notes the signal, and on drop the old ones
-/// come back and the first signal noted is raised again. A blocked mask would not do: it is per
+/// come back and every signal noted is raised again. A blocked mask would not do: it is per
 /// thread, and the signal would reach another one. An ignored signal stays ignored.
 struct Held {
     old: Vec<(libc::c_int, libc::sigaction)>,
@@ -358,9 +406,9 @@ impl Drop for Held {
             unsafe { libc::sigaction(*signal, was, std::ptr::null_mut()) };
         }
         let caught = CAUGHT.swap(0, std::sync::atomic::Ordering::SeqCst);
-        if caught != 0 {
+        for signal in HELD.into_iter().filter(|s| caught & (1 << s) != 0) {
             // SAFETY: raising a signal whose handler was just restored.
-            unsafe { libc::raise(caught) };
+            unsafe { libc::raise(signal) };
         }
     }
 }
