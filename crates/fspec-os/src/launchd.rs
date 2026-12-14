@@ -91,12 +91,12 @@ impl Backend for LaunchdBackend {
             }
 
             let rendered = fs::read_to_string(staged(staging, op))?;
-            // A job changed only because its program moved keeps its plist. bootout returns before
-            // the process exits, so a bootstrap right after it fails with EIO; kickstart -k waits.
+            // A job that drifted (its program moved, or it is not running) keeps its plist and is
+            // reloaded, never kickstarted: see `reload`.
             if op.current.is_some() && read_or_empty(&path).as_deref() == Some(rendered.as_str()) && session {
-                let kickstart = Cmd::new("launchctl").args(["kickstart", "-k", &target]);
-                journal.record(Undo::Run { cmd: kickstart.clone() })?;
-                cx.runner.check(&kickstart)?;
+                if let Some(why) = reload(cx, journal, r)? {
+                    bail!("{why}");
+                }
                 let mut rec = Map::new();
                 rec.insert("plist".into(), json!(spec_path));
                 records.insert(op.key.clone(), rec);
@@ -143,21 +143,34 @@ impl Backend for LaunchdBackend {
     }
 }
 
-/// Why a running service is stale: the job's program now resolves to another store package than
-/// the one its process was started from, as after an apply that moved the package's `current`
-/// link. The commit restarts a drifted service with `kickstart -k`, which starts the new program.
+/// Why a service needs reloading: its job is not loaded in a session that exists, it is not
+/// running although launchd should keep it alive, or its program now resolves to another store
+/// package than the one its process was started from, as after an apply that moved the package's
+/// `current` link.
 fn stale(cx: &Cx, r: &Resource) -> Result<Option<String>> {
     let Resource::Service(s) = r else { return Ok(None) };
-    let store = cx.paths.fspec_root().join("store");
-    if crate::distro_unit::of(s).is_some() || !store.is_dir() {
+    if crate::distro_unit::of(s).is_some() {
         return Ok(None);
     }
-    let target = format!("{}/{}", domain(cx, r)?, label(r));
-    // A job that is not loaded fails here, and one that is not running prints no pid. Nested
-    // sections indent deeper, so only the job's own keys sit behind one tab.
-    let shown = cx.runner.run(&Cmd::new("launchctl").args(["print", &target]))?.stdout;
-    let prop = |k: &str| shown.lines().find_map(|l| l.strip_prefix('\t')?.strip_prefix(k)?.strip_prefix(" = "));
-    let (Some(pid), Some(program)) = (prop("pid"), prop("program")) else { return Ok(None) };
+    let domain = domain(cx, r)?;
+    let target = format!("{domain}/{}", label(r));
+    let shown = cx.runner.run(&Cmd::new("launchctl").args(["print", &target]))?;
+    if shown.status != 0 {
+        // An account nobody is logged in to has no gui domain; its next login loads the plist.
+        let session =
+            r.scope() == Scope::System || cx.runner.run(&Cmd::new("launchctl").args(["print", &domain]))?.status == 0;
+        return Ok(session.then(|| format!("{} is not loaded in {domain}", label(r))));
+    }
+    // Nested sections indent deeper, so only the job's own keys sit behind one tab.
+    let prop = |k: &str| shown.stdout.lines().find_map(|l| l.strip_prefix('\t')?.strip_prefix(k)?.strip_prefix(" = "));
+    let Some(pid) = prop("pid") else {
+        let exit = prop("last exit code").unwrap_or("(never exited)");
+        return Ok(prop("state")
+            .filter(|_| keeps_alive(s, exit))
+            .map(|state| format!("{} is not running ({state}, last exit code {exit})", label(r))));
+    };
+    let store = cx.paths.fspec_root().join("store");
+    let Some(program) = prop("program").filter(|_| store.is_dir()) else { return Ok(None) };
     // `ps` prints the path the process was started by, the `current` link that already points at
     // the new package. lsof lists the executable first among the text files, resolved.
     let txt = cx.runner.run(&Cmd::new("lsof").args(["-a", "-p", pid, "-d", "txt", "-Fn"]))?.stdout;
@@ -165,18 +178,52 @@ fn stale(cx: &Cx, r: &Resource) -> Result<Option<String>> {
     crate::store_moved(cx, &store, &label(r), running, program)
 }
 
-/// Restart a stale job. Returns why the restart failed, which leaves the service pending instead
-/// of rolling back the apply.
-fn restart(cx: &Cx, journal: &mut Journal, r: &Resource, why: &str) -> Result<Option<String>> {
-    let kickstart = Cmd::new("launchctl").args(["kickstart", "-k", &format!("{}/{}", domain(cx, r)?, label(r))]);
-    journal.record(Undo::Run { cmd: kickstart.clone() })?;
-    let out = cx.runner.run(&kickstart)?;
+/// Whether a job with no process should have one: launchd keeps it alive, or restarts it on
+/// failure and its last run failed. A raw `KeepAlive` other than `true` is not judged.
+fn keeps_alive(s: &Service, last_exit: &str) -> bool {
+    match s.launchd.get("KeepAlive") {
+        Some(v) => v.as_bool() == Some(true),
+        None => match s.restart {
+            Restart::Always => true,
+            Restart::OnFailure => !last_exit.starts_with("0") && !last_exit.starts_with('('),
+            Restart::No => false,
+        },
+    }
+}
+
+/// Boot the job out and bootstrap it again. `kickstart -k` is not enough once the program
+/// changed: on macOS 13 and later Background Task Management records each agent and daemon with
+/// its executable, and replaces that record under a new UUID when it rescans the plist after the
+/// executable changed. A loaded job keeps the UUID it was bootstrapped with, so every respawn asks
+/// for the launch constraint of a record that is gone ("Unable to get updated LWCR ... No such
+/// process") and fails. A bootstrap registers the plist again and takes the current record.
+/// Returns why the bootstrap failed.
+fn reload(cx: &Cx, journal: &mut Journal, r: &Resource) -> Result<Option<String>> {
+    let domain = domain(cx, r)?;
+    let path = cx.resolve(&plist_path(r))?.to_string_lossy().into_owned();
+    let bootstrap = Cmd::new("launchctl").args(["bootstrap", &domain, &path]);
+    let bootout = Cmd::new("launchctl").args(["bootout", &format!("{domain}/{}", label(r))]);
+    // Replayed backwards: the job is booted out, then loaded with whatever program the undo left.
+    journal.record(Undo::Run { cmd: bootstrap.clone() })?;
+    journal.record(Undo::Run { cmd: bootout.clone() })?;
+    // A job that is not loaded fails here, and the bootstrap loads it.
+    cx.runner.run(&bootout)?;
+    let out = load_retry(cx, &bootstrap, cx.paths.root == Path::new("/"), true)?;
     if out.status != 0 {
         let msg = out.stderr.lines().chain(out.stdout.lines()).find(|l| !l.trim().is_empty()).unwrap_or("");
-        return Ok(Some(format!("`{kickstart}` failed: {}", msg.trim())));
+        return Ok(Some(format!("`{bootstrap}` exited {}: {}", out.status, msg.trim())));
     }
-    println!("{}: restarted, {why}", r.key());
     Ok(None)
+}
+
+/// Reload a stale job. Returns why it failed, which leaves the service pending instead of
+/// rolling back the apply.
+fn restart(cx: &Cx, journal: &mut Journal, r: &Resource, why: &str) -> Result<Option<String>> {
+    let failed = reload(cx, journal, r)?;
+    if failed.is_none() {
+        println!("{}: restarted, {why}", r.key());
+    }
+    Ok(failed)
 }
 
 /// `bootout` returns while a job that is slow to exit is still being torn down, and a `bootstrap`

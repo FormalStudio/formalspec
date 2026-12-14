@@ -293,12 +293,16 @@ fn an_agent_running_a_replaced_store_package_restarts() {
         p.changes[0].action,
         Action::Drift { notes: vec!["fspec.t3 runs aaa-t3, the store now has bbb-t3".into()] }
     );
-    // The plist is unchanged, so the commit kickstarts the job instead of booting it out and in.
+    // The plist is unchanged, and the job is reloaded rather than kickstarted, which would keep
+    // the Background Task Management record of the old program.
+    let plist = w.paths.home.join("Library/LaunchAgents/fspec.t3.plist");
+    let reload =
+        ["launchctl bootout gui/501/fspec.t3".to_string(), format!("launchctl bootstrap gui/501 {}", plist.display())];
     w.runner.calls.lock().unwrap().clear();
     apply_scope(&cx, backends, &want).unwrap();
     let lines = w.runner.lines();
-    assert!(lines.contains(&"launchctl kickstart -k gui/501/fspec.t3".to_string()), "{lines:#?}");
-    assert!(!lines.iter().any(|l| l.starts_with("launchctl bootout")), "{lines:#?}");
+    assert!(lines.ends_with(&reload), "{lines:#?}");
+    assert!(!lines.iter().any(|l| l.contains("kickstart")), "{lines:#?}");
 
     // A package the same apply replaced is caught by the refresh after the commit.
     w.runner.calls.lock().unwrap().clear();
@@ -306,11 +310,7 @@ fn an_agent_running_a_replaced_store_package_restarts() {
     let entries: Vec<Entry> = state.entries.values().cloned().collect();
     let mut journal = fspec_core::journal::Journal::begin(&cx.state_dir(), 99).unwrap();
     assert!(LaunchdBackend.refresh(&cx, &entries, &mut journal).unwrap().is_empty());
-    assert!(
-        w.runner.lines().contains(&"launchctl kickstart -k gui/501/fspec.t3".to_string()),
-        "{:#?}",
-        w.runner.lines()
-    );
+    assert!(w.runner.lines().ends_with(&reload), "{:#?}", w.runner.lines());
     journal.finish().unwrap();
 
     // Up to date: nothing to restart.
@@ -322,24 +322,76 @@ fn an_agent_running_a_replaced_store_package_restarts() {
     running_t3(&w, "aaa-t3", "\tprogram = /usr/bin/env\n\tpid = 42\n");
     assert!(plan_scope(&cx, backends, &want, &state).unwrap().changes.is_empty());
 
-    // A job that is loaded but not running has no pid.
-    running_t3(&w, "aaa-t3", "\tprogram = /opt/fspec/current/bin/t3\n\tstate = not running\n");
+    // A job that is loaded but not running has no pid, which is fine for one that runs once.
+    let dead = "\tprogram = /opt/fspec/current/bin/t3\n\tstate = spawn scheduled\n\tlast exit code = 78: EX_CONFIG\n";
+    running_t3(&w, "aaa-t3", dead);
     assert!(plan_scope(&cx, backends, &want, &state).unwrap().changes.is_empty());
+}
+
+#[test]
+fn an_agent_launchd_cannot_keep_alive_drifts_and_reloads() {
+    let w = World::darwin();
+    let backends: &[&dyn Backend] = &[&LaunchdBackend];
+    stale_t3(&w);
+    let kept = |restart: &str| {
+        resource(json!({"kind": "service", "name": "t3", "exec": "/opt/fspec/current/bin/t3 serve", "user": true,
+            "restart": restart}))
+    };
+    let want = vec![desired(kept("always"))];
+    let cx = w.cx(Scope::User);
+    apply_scope(&cx, backends, &want).unwrap();
+    let state = State::load(&cx.state_dir().join("state.json")).unwrap();
+
+    // A spawn that launchd keeps failing, as when the launch constraint it asks for is gone.
+    let dead = "\tprogram = /opt/fspec/current/bin/t3\n\tstate = spawn scheduled\n\tlast exit code = 78: EX_CONFIG\n\
+        \tLWCR = {\n\t\tpid = 9\n\t}\n";
+    running_t3(&w, "bbb-t3", dead);
+    let p = plan_scope(&cx, backends, &want, &state).unwrap();
+    assert_eq!(
+        p.changes[0].action,
+        Action::Drift { notes: vec!["fspec.t3 is not running (spawn scheduled, last exit code 78: EX_CONFIG)".into()] }
+    );
+    w.runner.calls.lock().unwrap().clear();
+    apply_scope(&cx, backends, &want).unwrap();
+    assert!(w.runner.lines().contains(&"launchctl bootout gui/501/fspec.t3".to_string()), "{:#?}", w.runner.lines());
+
+    // Restarted on failure only: a clean exit is done, a failed one is drift.
+    let want = vec![desired(kept("on_failure"))];
+    apply_scope(&cx, backends, &want).unwrap();
+    let state = State::load(&cx.state_dir().join("state.json")).unwrap();
+    running_t3(&w, "bbb-t3", "\tstate = not running\n\tlast exit code = 0\n");
+    assert!(plan_scope(&cx, backends, &want, &state).unwrap().changes.is_empty());
+    running_t3(&w, "bbb-t3", "\tstate = not running\n\tlast exit code = 1\n");
+    assert_eq!(plan_scope(&cx, backends, &want, &state).unwrap().counts(), (0, 1, 0));
+
+    // Not loaded at all, in a session that exists.
+    w.runner.responses.lock().unwrap().retain(|(cmd, _)| !cmd.starts_with("launchctl print"));
+    w.runner.respond("launchctl print gui/501/fspec.t3", Output { status: 113, ..Output::default() });
+    let p = plan_scope(&cx, backends, &want, &state).unwrap();
+    assert_eq!(p.changes[0].action, Action::Drift { notes: vec!["fspec.t3 is not loaded in gui/501".into()] });
 }
 
 #[test]
 fn a_refresh_restart_that_fails_leaves_the_agent_pending() {
     let w = World::darwin();
     stale_t3(&w);
-    let failed = Output { status: 113, stderr: "Could not find service \"fspec.t3\"\n".into(), ..Output::default() };
-    w.runner.respond("launchctl kickstart", failed);
+    let failed = Output {
+        status: 37,
+        stderr: "Bootstrap failed: 37: Operation already in progress\n".into(),
+        ..Output::default()
+    };
+    w.runner.respond("launchctl bootstrap", failed);
     let entries = [Entry { resource: t3(), owner: None, record: serde_json::Map::new() }];
     let cx = w.cx(Scope::User);
     let mut journal = fspec_core::journal::Journal::begin(&cx.state_dir(), 1).unwrap();
     let records = LaunchdBackend.refresh(&cx, &entries, &mut journal).unwrap();
+    let plist = w.paths.home.join("Library/LaunchAgents/fspec.t3.plist");
     assert_eq!(
         records[&t3().key()]["pending"],
-        "`launchctl kickstart -k gui/501/fspec.t3` failed: Could not find service \"fspec.t3\""
+        format!(
+            "`launchctl bootstrap gui/501 {}` exited 37: Bootstrap failed: 37: Operation already in progress",
+            plist.display()
+        )
     );
     journal.finish().unwrap();
 }

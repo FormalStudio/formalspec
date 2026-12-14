@@ -1129,10 +1129,18 @@ manager reads every service at once, whatever their number.
 launchd does the same for fspec's own services: `launchctl print` gives the
 job's `program` and `pid`, and the process's executable is the first text file
 `lsof` lists for it (`ps` prints the `current` link it was started by, which
-already points at the new package). A stale job drifts, and the commit restarts it
-with `launchctl kickstart -k`, since its plist is unchanged; one the same apply
-replaced is restarted the same way in `refresh`, and a failed kickstart leaves
-it pending. A job whose plist changed is booted out and bootstrapped again.
+already points at the new package). A job that is not loaded in a session that
+exists, or has no process although its `KeepAlive` should give it one (`restart =
+"always"`, or `"on_failure"` after a failed run), drifts as well. A stale job is
+reloaded with `launchctl bootout` and `bootstrap` even though its plist is
+unchanged; one the same apply replaced is reloaded the same way in `refresh`, and
+a failed bootstrap leaves it pending. `kickstart -k` is not enough: Background Task
+Management records each job with its executable and, when it rescans the plist
+after the executable changed, replaces that record under a new UUID. The loaded
+job keeps the old UUID, its respawn asks for the launch constraint (LWCR) of a
+record that is gone, and launchd retries that spawn forever. A bootstrap registers
+the plist again and takes the current record. A job whose plist changed is booted
+out and bootstrapped again.
 `bootout` returns before a slow job has exited, and a `bootstrap` in that window
 fails with 5 (EIO), so the bootstrap is retried for up to 10 s.
 

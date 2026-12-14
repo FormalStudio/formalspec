@@ -537,7 +537,9 @@ fn a_shared_session_service_reloads_every_users_session_bus() {
     );
     w.apply(&[portal]).unwrap();
     let reload = |u: &str| {
-        format!("busctl --user -M {u}@ call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig")
+        format!(
+            "busctl --user -M {u}@ call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig"
+        )
     };
     let lines = rec.lines();
     assert!(lines.contains(&reload("ana")) && lines.contains(&reload("bo")), "{lines:?}");

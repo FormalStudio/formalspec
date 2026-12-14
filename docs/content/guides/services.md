@@ -279,6 +279,16 @@ service that runs a package from the system scope. A unit that refuses manual st
 left for its next start. On launchd it covers fspec's own daemons and agents, and the message names
 the job label (`fspec.web runs ...`). The other inits do not restart a service for this.
 
+On launchd a restart boots the job out and bootstraps it again. macOS ties each agent and daemon
+to the executable it was registered with, and a job only restarted in place can keep failing to
+spawn after its program changed. `plan` also reports a job that is not loaded while its account is
+logged in, and one with no process although it should run (`restart = "always"`, or
+`"on_failure"` after a failed run), and `apply` reloads it the same way:
+
+```console
+  ! service:t3code drifted: fspec.t3code is not running (spawn scheduled, last exit code 78: EX_CONFIG)
+```
+
 ## Run a command on a schedule
 
 ```starlark
@@ -335,7 +345,8 @@ shows as drift (`... was edited`), and the next apply writes the file again.
   records the unit as pending. `fspec plan` shows it as `not finished` until an apply starts it,
   and removing its declaration removes it like any other service.
 - **launchd.** System jobs load into the `system` domain, user jobs into `gui/<uid>`, with
-  `launchctl bootstrap`. A change runs `launchctl bootout`, then `bootstrap` again.
+  `launchctl bootstrap`. A change, or a restart after a package update, runs `launchctl bootout`,
+  then `bootstrap` again.
 - **runit.** `runsvdir` picks up a new link within five seconds, so an add runs no command. A
   change runs `sv restart`, a removal `sv down`. User services are scanned by a system service
   `fspec-runsvdir-<user>`, created by the first user service, so that apply needs root. It stays
