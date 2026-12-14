@@ -418,6 +418,10 @@ enum Command {
     /// Print an `apps.json` for the fan-out, run as its account; see `users::read_marker`.
     #[command(hide = true)]
     ReadMarker { path: PathBuf },
+    /// Boot a launchd job out and load it again, the last step of a rollback; see
+    /// `fspec_os::launchd_reload`.
+    #[command(hide = true)]
+    LaunchdReload { domain: String, label: String, plist: PathBuf },
     /// Print what the applies, updates and rollbacks running now are doing, and keep following
     /// them and any that start (see docs/activity.md).
     Activity {
@@ -1092,6 +1096,7 @@ fn main() -> Result<()> {
         Command::App { cmd } => app::run(&paths, &spec_path, cmd),
         Command::Capture { dry_run } => app::capture(&paths, &spec_path, *dry_run),
         Command::ReadMarker { path } => users::read_marker(path).map(|text| print!("{text}")),
+        Command::LaunchdReload { domain, label, plist } => fspec_os::launchd_reload(domain, label, plist),
         Command::Activity { json, once } => activity::print(&fspec_core::activity::dir(), *json, *once),
         Command::Vm { cmd } => vm::run(&fspec_eval::evaluate(&spec_path)?, cmd),
         Command::Try { target, host, keep, cpus, memory, disk, headless, print, list, delete } => {

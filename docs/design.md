@@ -869,8 +869,9 @@ farm links into.
 3. Write a journal of the intended changes.
 4. Apply: files by write-then-rename, generation switch, package manager
    operations, then service reloads last.
-5. On failure, replay the journal backwards. A crash mid-apply is resumed or
-   reverted from the journal on the next run.
+5. On failure, replay the journal backwards, with the steps that need the rest
+   undone first (reloading a launchd job against the restored store) last. A
+   crash mid-apply is resumed or reverted from the journal on the next run.
 
 Each scope's apply holds `<state dir>/apply.lock` from before that recovery to
 the end, with its pid and start time in the file. A second apply of the same
@@ -1129,20 +1130,47 @@ manager reads every service at once, whatever their number.
 launchd does the same for fspec's own services: `launchctl print` gives the
 job's `program` and `pid`, and the process's executable is the first text file
 `lsof` lists for it (`ps` prints the `current` link it was started by, which
-already points at the new package). A job that is not loaded in a session that
-exists, or has no process although its `KeepAlive` should give it one (`restart =
-"always"`, or `"on_failure"` after a failed run), drifts as well. A stale job is
-reloaded with `launchctl bootout` and `bootstrap` even though its plist is
-unchanged; one the same apply replaced is reloaded the same way in `refresh`, and
-a failed bootstrap leaves it pending. `kickstart -k` is not enough: Background Task
+already points at the new package). A job that is not loaded in a GUI session
+that exists drifts as well, and so does one meant to stay up with no process: a
+`KeepAlive` job, or a `"on_failure"` one started only at load whose last run
+ended on a non-zero exit or a signal. Jobs started on demand (`StartInterval`,
+`StartCalendarInterval`, `WatchPaths`, sockets and the like) and raw `KeepAlive`
+dictionaries are not judged. A pid-less job first gets its throttle interval and
+2 s to show a process that lives for a second, so a respawn in launchd's throttle
+is not drift and a job failing at startup is. Agents are probed in `gui/<uid>`
+only: an account with just an ssh login has no such domain, and its agents load
+at the next GUI login.
+
+A stale job is reloaded with `launchctl bootout` and `bootstrap` even though its
+plist is unchanged; the commit samples it again first, and one the same apply
+replaced is reloaded in `refresh`. `kickstart -k` is not enough: Background Task
 Management records each job with its executable and, when it rescans the plist
 after the executable changed, replaces that record under a new UUID. The loaded
 job keeps the old UUID, its respawn asks for the launch constraint (LWCR) of a
 record that is gone, and launchd retries that spawn forever. A bootstrap registers
 the plist again and takes the current record. A job whose plist changed is booted
-out and bootstrapped again.
-`bootout` returns before a slow job has exited, and a `bootstrap` in that window
-fails with 5 (EIO), so the bootstrap is retried for up to 10 s.
+out and bootstrapped again the same way.
+
+A bootout must never leave a job unloaded, so nothing is booted out when launchd
+would refuse the plist (not owned by the domain's user or root, writable by its
+group or others, or labelled for another job; fspec writes plists 0644 whatever
+the umask), or when the apply runs inside the job's process tree or reaches the
+host through it (the local process on the other end of a loopback ssh
+connection, such as a userspace tailscaled). The second case is the common one:
+an agent on a CanaryCode server that a job runs applies the spec. Such a job is
+left running and marked pending with the commands to run from outside, since a
+helper started from inside cannot be shown to outlive the job's teardown; a
+removal from inside fails the apply before anything changes. After the bootout,
+the bootstrap waits for the old registration to go, retrying 5 (EIO) and 37
+(EINPROGRESS) until the job's exit timeout and 30 s more have passed, and ends
+only once `print` shows the job registered. A probe or bootout that fails for
+another reason (a permission error) is an error, never a missing job or a
+logout. A reload that booted a job out and could not load it again fails the
+apply, in the commit or in the refresh; one that touched nothing leaves the
+service pending. The undo of every reload and removal is an `Undo::Late` step,
+which a rollback runs after all the others, once the plist and the store's
+`current` link are back: `fspec launchd-reload`, by the store path of the fspec
+that recorded it, reloads the job with the same checks and waits.
 
 A timer's `schedule` is a five-field cron expression or one of `@hourly`,
 `@daily`, `@weekly` and `@monthly`. Timers become systemd timers, cron entries or launchd

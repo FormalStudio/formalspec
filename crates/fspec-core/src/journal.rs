@@ -18,6 +18,9 @@ pub enum Undo {
     Move { from: PathBuf, to: PathBuf },
     /// Reverse a package manager, init or bootc operation.
     Run { cmd: Cmd },
+    /// A command that needs every other step undone first, run after them: loading a launchd job
+    /// again once the plist and the store's `current` link are back.
+    Late { cmd: Cmd },
 }
 
 /// The undo log for one apply in one scope, at `<state dir>/journal.json`.
@@ -119,10 +122,13 @@ impl Journal {
         self.record(Undo::RestorePath { path: path.into(), backup })
     }
 
-    /// Replay the steps backwards. Keeps going past a failing step and reports all of them.
+    /// Replay the steps backwards, [`Undo::Late`] ones last. Keeps going past a failing step and
+    /// reports all of them.
     pub fn rollback(self, runner: &dyn Runner) -> Result<()> {
         let mut errors = Vec::new();
-        for step in self.steps.iter().rev() {
+        let late = |s: &&Undo| matches!(s, Undo::Late { .. });
+        let steps = self.steps.iter().rev();
+        for step in steps.clone().filter(|s| !late(s)).chain(steps.filter(late)) {
             if let Err(e) = undo(step, runner) {
                 errors.push(format!("{e:#}"));
             }
@@ -181,7 +187,7 @@ fn undo(step: &Undo, runner: &dyn Runner) -> Result<()> {
             }
             Ok(())
         }
-        Undo::Run { cmd } => runner.check(cmd).map(drop),
+        Undo::Run { cmd } | Undo::Late { cmd } => runner.check(cmd).map(drop),
     }
 }
 
@@ -264,6 +270,20 @@ mod tests {
         assert_eq!(runner.lines(), ["flatpak uninstall -y x"]);
         assert!(!state.join("journal.json").exists());
         assert!(!Journal::recover(&state, &runner).unwrap());
+    }
+
+    #[test]
+    fn late_steps_run_after_every_other_step_even_after_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let mut j = Journal::begin(&state, 1).unwrap();
+        j.record(Undo::Run { cmd: Cmd::new("a") }).unwrap();
+        j.record(Undo::Late { cmd: Cmd::new("reload") }).unwrap();
+        j.record(Undo::Run { cmd: Cmd::new("c") }).unwrap();
+        drop(j);
+        let runner = RecordingRunner::default();
+        assert!(Journal::recover(&state, &runner).unwrap());
+        assert_eq!(runner.lines(), ["c", "a", "reload"]);
     }
 
     #[test]

@@ -272,7 +272,9 @@ service:web: restarted, fspec-web.service runs 1a2b3c4d-web-1.4.0, the store now
 ```
 
 A restart that fails does not undo the apply, even when the package moved in the same apply: fspec
-warns, keeps the rest, and leaves the service pending, so the next apply restarts it again.
+warns, keeps the rest, and leaves the service pending, so the next apply restarts it again. On
+launchd that holds for a restart that changed nothing; one that unloaded the job and could not load
+it again rolls the apply back, which loads the job again.
 
 On systemd this covers fspec's own services and distro units, system and user, including a user
 service that runs a package from the system scope. A unit that refuses manual starts or stops is
@@ -281,13 +283,28 @@ the job label (`fspec.web runs ...`). The other inits do not restart a service f
 
 On launchd a restart boots the job out and bootstraps it again. macOS ties each agent and daemon
 to the executable it was registered with, and a job only restarted in place can keep failing to
-spawn after its program changed. `plan` also reports a job that is not loaded while its account is
-logged in, and one with no process although it should run (`restart = "always"`, or
-`"on_failure"` after a failed run), and `apply` reloads it the same way:
+spawn after its program changed. `plan` also reports a job that is not loaded while its account has
+a GUI session, and one meant to stay up that has no process (`restart = "always"`, or
+`"on_failure"` after a failed run, for a job not started by a schedule, watched paths or sockets),
+and `apply` reloads it the same way:
 
 ```console
   ! service:t3code drifted: fspec.t3code is not running (spawn scheduled, last exit code 78: EX_CONFIG)
 ```
+
+A job that is restarting in launchd's throttle gets that interval to come back before it counts.
+Agents are checked in your GUI session (`gui/<uid>`) only: an ssh login alone has none, so an
+agent there waits for your next desktop login.
+
+Apply never restarts a job it depends on. When the apply runs inside the job (an agent on a
+CanaryCode server the job runs) or its ssh connection comes through it (a userspace tailscaled),
+the job keeps running and stays pending:
+
+```console
+fspec: service:t3code is not finished: fspec.t3code was not reloaded, since this apply runs inside it or reaches the host through it (pid 61385); apply from another host, or run `launchctl bootout gui/502/fspec.t3code` and `launchctl bootstrap gui/502 /Users/you/Library/LaunchAgents/fspec.t3code.plist` from a shell outside it
+```
+
+Run `fspec apply --host <host>` from another machine to finish it.
 
 ## Run a command on a schedule
 

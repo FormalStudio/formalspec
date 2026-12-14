@@ -104,107 +104,6 @@ fn check_rejects_systemd_extras_and_bad_schedules() {
 }
 
 #[test]
-fn daemon_command_sequences() {
-    let w = World::darwin();
-    let backends: &[&dyn Backend] = &[&LaunchdBackend];
-    let plist = w.paths.root.join("Library/LaunchDaemons/fspec.web.plist");
-    let p = plist.display();
-    let svc = |exec: &str| resource(json!({"kind": "service", "name": "web", "exec": exec}));
-
-    apply_scope(&w.cx(Scope::System), backends, &[desired(svc("/bin/web"))]).unwrap();
-    assert!(plist.exists());
-    assert_eq!(w.runner.lines(), [format!("launchctl bootstrap system {p}")]);
-
-    w.runner.calls.lock().unwrap().clear();
-    apply_scope(&w.cx(Scope::System), backends, &[desired(svc("/bin/web2"))]).unwrap();
-    assert_eq!(
-        w.runner.lines(),
-        ["launchctl bootout system/fspec.web".to_string(), format!("launchctl bootstrap system {p}")]
-    );
-
-    w.runner.calls.lock().unwrap().clear();
-    apply_scope(&w.cx(Scope::System), backends, &[]).unwrap();
-    assert_eq!(w.runner.lines(), ["launchctl bootout system/fspec.web"]);
-    assert!(!plist.exists());
-}
-
-#[test]
-fn user_agents_use_the_gui_domain() {
-    let w = World::darwin();
-    w.runner.respond("id -u", Output { stdout: "501\n".into(), ..Output::default() });
-    apply_scope(&w.cx(Scope::User), &[&LaunchdBackend], &[desired(agent())]).unwrap();
-    let plist = w.paths.home.join("Library/LaunchAgents/fspec.syncthing.plist");
-    assert!(plist.exists());
-    assert_eq!(
-        w.runner.lines(),
-        [
-            "id -u".to_string(),
-            "launchctl print gui/501".into(),
-            format!("launchctl bootstrap gui/501 {}", plist.display())
-        ]
-    );
-}
-
-#[test]
-fn an_agent_of_an_account_nobody_is_logged_in_to_waits_for_its_login() {
-    let w = World::darwin();
-    let backends: &[&dyn Backend] = &[&LaunchdBackend];
-    w.runner.respond("id -u", Output { stdout: "503\n".into(), ..Output::default() });
-    w.runner.respond("launchctl print gui/503", Output { status: 113, ..Output::default() });
-    let want = [desired(agent())];
-    apply_scope(&w.cx(Scope::User), backends, &want).unwrap();
-    let plist = w.paths.home.join("Library/LaunchAgents/fspec.syncthing.plist");
-    assert!(plist.exists());
-    assert_eq!(w.runner.lines(), ["id -u", "launchctl print gui/503"]);
-
-    // Not loaded is not drift: the next login loads it.
-    let state = State::load(&w.paths.user_state_dir().join("state.json")).unwrap();
-    assert!(plan_scope(&w.cx(Scope::User), backends, &want, &state).unwrap().changes.is_empty());
-}
-
-#[test]
-fn failed_bootstrap_restores_the_old_plist_and_job() {
-    let w = World::darwin();
-    let backends: &[&dyn Backend] = &[&LaunchdBackend];
-    let plist = w.paths.root.join("Library/LaunchDaemons/fspec.web.plist");
-    let svc = |exec: &str| resource(json!({"kind": "service", "name": "web", "exec": exec}));
-    apply_scope(&w.cx(Scope::System), backends, &[desired(svc("/bin/web"))]).unwrap();
-    let old = fs::read_to_string(&plist).unwrap();
-    w.runner.calls.lock().unwrap().clear();
-
-    w.runner.respond("launchctl bootstrap", Output { status: 5, ..Output::default() });
-    let err = apply_scope(&w.cx(Scope::System), backends, &[desired(svc("/bin/web2"))]).unwrap_err();
-    assert!(format!("{err:#}").contains("apply failed"), "{err:#}");
-    assert_eq!(fs::read_to_string(&plist).unwrap(), old);
-    // Forward: bootout, bootstrap (fails). Undo: bootout the new job, bootstrap the restored plist.
-    let lines = w.runner.lines();
-    assert_eq!(lines.len(), 4, "{lines:?}");
-    assert_eq!(lines[0], "launchctl bootout system/fspec.web");
-    assert!(lines[1].starts_with("launchctl bootstrap system"));
-    assert_eq!(lines[2], "launchctl bootout system/fspec.web");
-    assert!(lines[3].starts_with("launchctl bootstrap system"));
-}
-
-#[test]
-fn a_transient_bootstrap_eio_retries_until_the_job_loads() {
-    let w = World::darwin();
-    let plist = w.paths.root.join("Library/LaunchDaemons/fspec.web.plist");
-    let svc = |exec: &str| resource(json!({"kind": "service", "name": "web", "exec": exec}));
-    let backends: &[&dyn Backend] = &[&LaunchdBackend];
-    apply_scope(&w.cx(Scope::System), backends, &[desired(svc("/bin/web"))]).unwrap();
-    w.runner.calls.lock().unwrap().clear();
-    w.runner.respond_once(
-        "launchctl bootstrap",
-        Output { status: 5, stderr: "Input/output error\n".into(), ..Output::default() },
-    );
-    let cx = w.cx(Scope::System);
-    let bootstrap = Cmd::new("launchctl").args(["bootstrap", "system", plist.to_string_lossy().as_ref()]);
-    let out = load_retry(&cx, &bootstrap, true, false).unwrap();
-    assert_eq!(out.status, 0);
-    assert_eq!(w.runner.lines().iter().filter(|l| l.starts_with("launchctl bootstrap")).count(), 2);
-}
-
-#[test]
 fn drift_reports_an_edited_plist() {
     let w = World::darwin();
     let backends: &[&dyn Backend] = &[&LaunchdBackend];
@@ -242,9 +141,168 @@ fn a_timer_carries_its_environment() {
     assert!(text.contains("<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>VAULT</key>"), "{text}");
 }
 
-/// A user `fspec.t3` agent whose process (pid 42) runs `aaa-t3` while the store's `current` link
-/// now points at `bbb-t3`.
-fn stale_t3(w: &World) {
+/// A launchd that keeps state: which jobs are registered and what `print` answers for each, how
+/// long a booted-out job takes to go, and what the next bootstraps of a label return.
+#[derive(Default)]
+struct Launchd {
+    s: std::sync::Mutex<Fake>,
+}
+
+#[derive(Default)]
+struct Fake {
+    jobs: std::collections::BTreeMap<String, FakeJob>,
+    /// gui domains with a session; `system` always has one.
+    sessions: Vec<String>,
+    /// Per label, what the next bootstraps return: 0 loads the job, anything else is the exit status.
+    bootstraps: std::collections::BTreeMap<String, std::collections::VecDeque<i32>>,
+    /// Probes a booted-out job stays registered for.
+    teardown: u32,
+    print_fails: Option<i32>,
+    domain_fails: Option<i32>,
+    bootout_fails: Option<i32>,
+    ps: String,
+    /// `lsof` answers by their arguments.
+    lsof: std::collections::BTreeMap<String, String>,
+    /// The link whose target each bootstrap records, as the store's `current/bin/t3`.
+    link: Option<std::path::PathBuf>,
+    loads: Vec<String>,
+    boot_outs: u32,
+    next_pid: u32,
+}
+
+struct FakeJob {
+    /// The `print` bodies answered in turn; the last one repeats.
+    samples: std::collections::VecDeque<String>,
+    leaving: Option<u32>,
+}
+
+impl Launchd {
+    fn with_session() -> Launchd {
+        let l = Launchd::default();
+        l.s.lock().unwrap().sessions.push("gui/501".into());
+        l
+    }
+
+    fn set(&self, target: &str, samples: &[String]) {
+        let job = FakeJob { samples: samples.iter().cloned().collect(), leaving: None };
+        self.s.lock().unwrap().jobs.insert(target.into(), job);
+    }
+
+    fn pid(&self, target: &str) -> Option<String> {
+        let s = self.s.lock().unwrap();
+        let j = s.jobs.get(target)?;
+        prop(j.samples.back()?, "pid").map(str::to_owned)
+    }
+
+    fn registered(&self, target: &str) -> bool {
+        self.s.lock().unwrap().jobs.get(target).is_some_and(|j| j.leaving.is_none())
+    }
+}
+
+fn running(pid: u32) -> String {
+    format!("\tstate = running\n\tprogram = /opt/fspec/current/bin/t3\n\tpid = {pid}\n\texit timeout = 5\n")
+}
+
+const DEAD: &str = "\tstate = spawn scheduled\n\tprogram = /opt/fspec/current/bin/t3\n\texit timeout = 5\n\
+    \tlast exit code = 78: EX_CONFIG\n\tLWCR = {\n\t\tpid = 9\n\t}\n";
+
+impl fspec_core::runner::Runner for Launchd {
+    fn run(&self, cmd: &Cmd) -> Result<Output> {
+        let a: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+        if let ["launchd-reload", domain, label, plist] = a.as_slice() {
+            let job = Job { domain: (*domain).into(), label: (*label).into(), plist: plist.into(), owner: None };
+            let done = reload::reload(self, false, &job)?;
+            let status = if done == Reloaded::Done { 0 } else { 1 };
+            return Ok(Output { status, stderr: format!("{done:?}"), ..Output::default() });
+        }
+        let mut s = self.s.lock().unwrap();
+        let out = |status: i32, stdout: String| Ok(Output { status, stdout, ..Output::default() });
+        match (cmd.program.as_str(), a.as_slice()) {
+            ("id", ["-u"]) => out(0, "501\n".into()),
+            ("launchctl", ["print", t]) if t.contains("/fspec.") => {
+                if let Some(code) = s.print_fails {
+                    return out(code, String::new());
+                }
+                let domain = t.rsplit_once('/').unwrap().0;
+                if domain != "system" && !s.sessions.iter().any(|d| d == domain) {
+                    return out(112, String::new());
+                }
+                let Some(j) = s.jobs.get_mut(*t) else { return out(113, String::new()) };
+                match j.leaving {
+                    Some(0) => {
+                        s.jobs.remove(*t);
+                        return out(113, String::new());
+                    }
+                    Some(n) => j.leaving = Some(n - 1),
+                    None => {}
+                }
+                let body = if j.samples.len() > 1 { j.samples.pop_front().unwrap() } else { j.samples[0].clone() };
+                out(0, format!("{t} = {{\n{body}}}\n"))
+            }
+            ("launchctl", ["print", d]) => match s.domain_fails {
+                Some(code) => out(code, String::new()),
+                None if *d == "system" || s.sessions.iter().any(|x| x == d) => out(0, format!("{d} = {{\n}}\n")),
+                None => out(112, String::new()),
+            },
+            ("launchctl", ["bootout", t]) => {
+                if let Some(code) = s.bootout_fails {
+                    return out(code, String::new());
+                }
+                s.boot_outs += 1;
+                let teardown = s.teardown;
+                match s.jobs.get_mut(*t) {
+                    None => out(3, String::new()),
+                    Some(j) => {
+                        j.leaving.get_or_insert(teardown);
+                        out(0, String::new())
+                    }
+                }
+            }
+            ("launchctl", ["bootstrap", d, path]) => {
+                let label = plist::Value::from_file(path)
+                    .ok()
+                    .and_then(|v| Some(v.as_dictionary()?.get("Label")?.as_string()?.to_owned()))
+                    .unwrap_or_default();
+                let next = s.bootstraps.get_mut(&label).and_then(|q| q.pop_front()).unwrap_or(0);
+                if next != 0 {
+                    return out(next, String::new());
+                }
+                let t = format!("{d}/{label}");
+                if s.jobs.contains_key(&t) {
+                    return out(5, String::new());
+                }
+                s.next_pid += 1;
+                let pid = 100 + s.next_pid;
+                let with = s.link.as_ref().and_then(|l| fs::read_link(l).ok());
+                let with = with.map(|p| p.display().to_string()).unwrap_or_default();
+                s.loads.push(format!("{t} {with}"));
+                s.jobs.insert(t, FakeJob { samples: [running(pid)].into(), leaving: None });
+                out(0, String::new())
+            }
+            ("ps", _) => out(0, s.ps.clone()),
+            ("lsof", _) => out(0, s.lsof.get(&a.join(" ")).cloned().unwrap_or_default()),
+            _ => out(0, String::new()),
+        }
+    }
+}
+
+fn cx<'a>(w: &'a World, l: &'a Launchd, scope: Scope) -> fspec_core::apply::Cx<'a> {
+    let mut cx = w.cx(scope);
+    cx.runner = l;
+    cx
+}
+
+fn t3(restart: &str) -> Resource {
+    service("t3", restart, json!({}))
+}
+
+fn service(name: &str, restart: &str, launchd: serde_json::Value) -> Resource {
+    resource(json!({"kind": "service", "name": name, "exec": "/opt/fspec/current/bin/t3 serve", "user": true,
+        "restart": restart, "launchd": launchd}))
+}
+
+/// The store holds `aaa-t3` and `bbb-t3`, `current` points at `bbb-t3`, and pid 42 runs `aaa-t3`.
+fn store(w: &World, l: &Launchd) {
     let store = w.paths.fspec_root().join("store");
     for id in ["aaa-t3", "bbb-t3"] {
         fs::create_dir_all(store.join(id).join("bin")).unwrap();
@@ -253,145 +311,352 @@ fn stale_t3(w: &World) {
     let bin = w.paths.fspec_root().join("current/bin");
     fs::create_dir_all(&bin).unwrap();
     std::os::unix::fs::symlink("../../store/bbb-t3/bin/t3", bin.join("t3")).unwrap();
-    w.runner.respond("id -u", Output { stdout: "501\n".into(), ..Output::default() });
-    running_t3(w, "aaa-t3", RUNNING);
+    let mut s = l.s.lock().unwrap();
+    s.link = Some(bin.join("t3"));
+    for (pid, package) in [(42, "aaa-t3"), (43, "aaa-t3")] {
+        s.lsof.insert(
+            format!("-a -p {pid} -d txt -Fn"),
+            format!("p{pid}\nftxt\nn/opt/fspec/store/{package}/bin/t3\nftxt\nn/usr/lib/dyld\n"),
+        );
+    }
 }
 
-/// Answers lsof with `package` as the running executable, and `launchctl print` with `print`.
-fn running_t3(w: &World, package: &str, print: &str) {
-    let mut responses = w.runner.responses.lock().unwrap();
-    responses.retain(|(cmd, _)| !cmd.starts_with("lsof") && !cmd.starts_with("launchctl print"));
-    responses.push(("launchctl print gui/501/fspec.t3".into(), Output { stdout: print.into(), ..Output::default() }));
-    responses.push((
-        "lsof -a -p 42 -d txt -Fn".into(),
-        Output {
-            stdout: format!("p42\nftxt\nn/opt/fspec/store/{package}/bin/t3\nftxt\nn/usr/lib/dyld\n"),
-            ..Output::default()
-        },
-    ));
+/// `want` applied, then each job's process replaced by one running the old package.
+fn applied_stale(w: &World, l: &Launchd, want: &[fspec_core::Desired]) -> Vec<Entry> {
+    store(w, l);
+    let cx = cx(w, l, Scope::User);
+    apply_scope(&cx, &[&LaunchdBackend], want).unwrap();
+    for (d, pid) in want.iter().zip([42, 43]) {
+        l.set(&format!("gui/501/{}", label(&d.resource)), &[running(pid)]);
+    }
+    let state = State::load(&cx.state_dir().join("state.json")).unwrap();
+    state.entries.values().cloned().collect()
 }
 
-const RUNNING: &str = "gui/501/fspec.t3 = {\n\tstate = running\n\tprogram = /opt/fspec/current/bin/t3\n\tpid = 42\n\
-    \tendpoints = {\n\t\tpid = 7\n\t}\n}\n";
-
-fn t3() -> Resource {
-    resource(json!({"kind": "service", "name": "t3", "exec": "/opt/fspec/current/bin/t3 serve", "user": true}))
+fn refresh(w: &World, l: &Launchd, entries: &[Entry]) -> Result<Records> {
+    let cx = cx(w, l, Scope::User);
+    let mut journal = fspec_core::journal::Journal::begin(&cx.state_dir(), 99).unwrap();
+    let got = LaunchdBackend.refresh(&cx, entries, &mut journal);
+    journal.finish().unwrap();
+    got
 }
 
 #[test]
-fn an_agent_running_a_replaced_store_package_restarts() {
-    let w = World::darwin();
-    let backends: &[&dyn Backend] = &[&LaunchdBackend];
-    stale_t3(&w);
-    let want = vec![desired(t3())];
-    let cx = w.cx(Scope::User);
-    apply_scope(&cx, backends, &want).unwrap();
-
+fn a_stale_agent_is_reloaded_and_comes_back_on_the_new_package() {
+    let (w, l) = (World::darwin(), Launchd::with_session());
+    let want = [desired(t3("always"))];
+    applied_stale(&w, &l, &want);
+    let cx = cx(&w, &l, Scope::User);
     let state = State::load(&cx.state_dir().join("state.json")).unwrap();
-    let p = plan_scope(&cx, backends, &want, &state).unwrap();
+    let p = plan_scope(&cx, &[&LaunchdBackend], &want, &state).unwrap();
     assert_eq!(
         p.changes[0].action,
         Action::Drift { notes: vec!["fspec.t3 runs aaa-t3, the store now has bbb-t3".into()] }
     );
-    // The plist is unchanged, and the job is reloaded rather than kickstarted, which would keep
-    // the Background Task Management record of the old program.
-    let plist = w.paths.home.join("Library/LaunchAgents/fspec.t3.plist");
-    let reload =
-        ["launchctl bootout gui/501/fspec.t3".to_string(), format!("launchctl bootstrap gui/501 {}", plist.display())];
-    w.runner.calls.lock().unwrap().clear();
-    apply_scope(&cx, backends, &want).unwrap();
-    let lines = w.runner.lines();
-    assert!(lines.ends_with(&reload), "{lines:#?}");
-    assert!(!lines.iter().any(|l| l.contains("kickstart")), "{lines:#?}");
+    apply_scope(&cx, &[&LaunchdBackend], &want).unwrap();
+    assert!(l.registered("gui/501/fspec.t3"));
+    assert_ne!(l.pid("gui/501/fspec.t3").as_deref(), Some("42"));
+    assert_eq!(l.s.lock().unwrap().loads.last().unwrap(), "gui/501/fspec.t3 ../../store/bbb-t3/bin/t3");
 
     // A package the same apply replaced is caught by the refresh after the commit.
-    w.runner.calls.lock().unwrap().clear();
-    let state = State::load(&cx.state_dir().join("state.json")).unwrap();
     let entries: Vec<Entry> = state.entries.values().cloned().collect();
+    l.set("gui/501/fspec.t3", &[running(42)]);
+    assert!(refresh(&w, &l, &entries).unwrap().is_empty());
+    assert_ne!(l.pid("gui/501/fspec.t3").as_deref(), Some("42"));
+}
+
+#[test]
+fn a_job_the_apply_runs_in_is_never_booted_out() {
+    let (w, l) = (World::darwin(), Launchd::with_session());
+    let entries = applied_stale(&w, &l, &[desired(t3("always"))]);
+    let me = std::process::id();
+    l.s.lock().unwrap().ps = format!("1 0 /sbin/launchd\n42 1 /opt/fspec/current/bin/t3\n{me} 42 fspec\n");
+    let records = refresh(&w, &l, &entries).unwrap();
+    let why = records[&t3("always").key()]["pending"].as_str().unwrap().to_owned();
+    assert!(why.contains("this apply runs inside it or reaches the host through it (pid 42)"), "{why}");
+    assert!(why.contains("`launchctl bootout gui/501/fspec.t3`"), "{why}");
+    assert_eq!(l.pid("gui/501/fspec.t3").as_deref(), Some("42"));
+    assert_eq!(l.s.lock().unwrap().boot_outs, 0);
+
+    // Through a proxy in front of sshd: the apply's ssh connection comes from loopback port 5555,
+    // which pid 42 holds.
+    {
+        let mut s = l.s.lock().unwrap();
+        s.ps = format!(
+            "1 0 /sbin/launchd\n42 1 /opt/fspec/current/bin/t3\n300 1 /usr/libexec/sshd-session\n{me} 300 fspec\n"
+        );
+        s.lsof.insert("-nP -a -p 300 -iTCP -Fn".into(), "p300\nf5\nn127.0.0.1:22->127.0.0.1:5555\n".into());
+        s.lsof.insert("-nP -t -iTCP@127.0.0.1:5555".into(), "300\n42\n".into());
+    }
+    let records = refresh(&w, &l, &entries).unwrap();
+    assert!(records[&t3("always").key()]["pending"].as_str().unwrap().contains("(pid 42)"));
+    assert_eq!(l.pid("gui/501/fspec.t3").as_deref(), Some("42"));
+
+    // A changed plist is written, and the job keeps running until an apply from outside it.
+    let changed = service("t3", "always", json!({"ThrottleInterval": 5}));
+    let cx = cx(&w, &l, Scope::User);
+    apply_scope(&cx, &[&LaunchdBackend], &[desired(changed.clone())]).unwrap();
+    assert!(
+        fs::read_to_string(w.paths.home.join("Library/LaunchAgents/fspec.t3.plist"))
+            .unwrap()
+            .contains("ThrottleInterval")
+    );
+    assert_eq!(l.pid("gui/501/fspec.t3").as_deref(), Some("42"));
+    assert_eq!(l.s.lock().unwrap().boot_outs, 0);
+
+    // Nor is it removed from inside: the apply fails before the bootout and rolls back.
+    let err = apply_scope(&cx, &[&LaunchdBackend], &[]).unwrap_err();
+    assert!(format!("{err:#}").contains("fspec.t3 was not removed"), "{err:#}");
+    assert!(w.paths.home.join("Library/LaunchAgents/fspec.t3.plist").exists());
+    assert_eq!(l.pid("gui/501/fspec.t3").as_deref(), Some("42"));
+    assert_eq!(l.s.lock().unwrap().boot_outs, 0);
+}
+
+#[test]
+fn a_reload_waits_out_the_old_registration_and_refused_bootstraps() {
+    let (w, l) = (World::darwin(), Launchd::with_session());
+    let entries = applied_stale(&w, &l, &[desired(t3("always"))]);
+    {
+        let mut s = l.s.lock().unwrap();
+        s.teardown = 6;
+        s.bootstraps.insert("fspec.t3".into(), [37, 5, 37].into());
+    }
+    assert!(refresh(&w, &l, &entries).unwrap().is_empty());
+    assert!(l.registered("gui/501/fspec.t3"));
+    assert_ne!(l.pid("gui/501/fspec.t3").as_deref(), Some("42"));
+
+    // A job still unloading past its exit timeout and 30 s fails the apply, and the rollback
+    // loads it once it is gone.
+    l.set("gui/501/fspec.t3", &[running(42)]);
+    l.s.lock().unwrap().teardown = 200;
+    let cx = cx(&w, &l, Scope::User);
     let mut journal = fspec_core::journal::Journal::begin(&cx.state_dir(), 99).unwrap();
-    assert!(LaunchdBackend.refresh(&cx, &entries, &mut journal).unwrap().is_empty());
-    assert!(w.runner.lines().ends_with(&reload), "{:#?}", w.runner.lines());
-    journal.finish().unwrap();
-
-    // Up to date: nothing to restart.
-    running_t3(&w, "bbb-t3", RUNNING);
-    let state = State::load(&cx.state_dir().join("state.json")).unwrap();
-    assert!(plan_scope(&cx, backends, &want, &state).unwrap().changes.is_empty());
-
-    // A bare command runs through /usr/bin/env, which is not a store path.
-    running_t3(&w, "aaa-t3", "\tprogram = /usr/bin/env\n\tpid = 42\n");
-    assert!(plan_scope(&cx, backends, &want, &state).unwrap().changes.is_empty());
-
-    // A job that is loaded but not running has no pid, which is fine for one that runs once.
-    let dead = "\tprogram = /opt/fspec/current/bin/t3\n\tstate = spawn scheduled\n\tlast exit code = 78: EX_CONFIG\n";
-    running_t3(&w, "aaa-t3", dead);
-    assert!(plan_scope(&cx, backends, &want, &state).unwrap().changes.is_empty());
+    let err = LaunchdBackend.refresh(&cx, &entries, &mut journal).unwrap_err();
+    assert!(format!("{err:#}").contains("is not loaded after 35s"), "{err:#}");
+    assert!(!l.registered("gui/501/fspec.t3"));
+    journal.rollback(&l).unwrap();
+    assert!(l.registered("gui/501/fspec.t3"));
 }
 
 #[test]
-fn an_agent_launchd_cannot_keep_alive_drifts_and_reloads() {
-    let w = World::darwin();
-    let backends: &[&dyn Backend] = &[&LaunchdBackend];
-    stale_t3(&w);
-    let kept = |restart: &str| {
-        resource(json!({"kind": "service", "name": "t3", "exec": "/opt/fspec/current/bin/t3 serve", "user": true,
-            "restart": restart}))
-    };
-    let want = vec![desired(kept("always"))];
-    let cx = w.cx(Scope::User);
-    apply_scope(&cx, backends, &want).unwrap();
-    let state = State::load(&cx.state_dir().join("state.json")).unwrap();
-
-    // A spawn that launchd keeps failing, as when the launch constraint it asks for is gone.
-    let dead = "\tprogram = /opt/fspec/current/bin/t3\n\tstate = spawn scheduled\n\tlast exit code = 78: EX_CONFIG\n\
-        \tLWCR = {\n\t\tpid = 9\n\t}\n";
-    running_t3(&w, "bbb-t3", dead);
-    let p = plan_scope(&cx, backends, &want, &state).unwrap();
-    assert_eq!(
-        p.changes[0].action,
-        Action::Drift { notes: vec!["fspec.t3 is not running (spawn scheduled, last exit code 78: EX_CONFIG)".into()] }
-    );
-    w.runner.calls.lock().unwrap().clear();
-    apply_scope(&cx, backends, &want).unwrap();
-    assert!(w.runner.lines().contains(&"launchctl bootout gui/501/fspec.t3".to_string()), "{:#?}", w.runner.lines());
-
-    // Restarted on failure only: a clean exit is done, a failed one is drift.
-    let want = vec![desired(kept("on_failure"))];
-    apply_scope(&cx, backends, &want).unwrap();
-    let state = State::load(&cx.state_dir().join("state.json")).unwrap();
-    running_t3(&w, "bbb-t3", "\tstate = not running\n\tlast exit code = 0\n");
-    assert!(plan_scope(&cx, backends, &want, &state).unwrap().changes.is_empty());
-    running_t3(&w, "bbb-t3", "\tstate = not running\n\tlast exit code = 1\n");
-    assert_eq!(plan_scope(&cx, backends, &want, &state).unwrap().counts(), (0, 1, 0));
-
-    // Not loaded at all, in a session that exists.
-    w.runner.responses.lock().unwrap().retain(|(cmd, _)| !cmd.starts_with("launchctl print"));
-    w.runner.respond("launchctl print gui/501/fspec.t3", Output { status: 113, ..Output::default() });
-    let p = plan_scope(&cx, backends, &want, &state).unwrap();
-    assert_eq!(p.changes[0].action, Action::Drift { notes: vec!["fspec.t3 is not loaded in gui/501".into()] });
-}
-
-#[test]
-fn a_refresh_restart_that_fails_leaves_the_agent_pending() {
-    let w = World::darwin();
-    stale_t3(&w);
-    let failed = Output {
-        status: 37,
-        stderr: "Bootstrap failed: 37: Operation already in progress\n".into(),
-        ..Output::default()
-    };
-    w.runner.respond("launchctl bootstrap", failed);
-    let entries = [Entry { resource: t3(), owner: None, record: serde_json::Map::new() }];
-    let cx = w.cx(Scope::User);
-    let mut journal = fspec_core::journal::Journal::begin(&cx.state_dir(), 1).unwrap();
-    let records = LaunchdBackend.refresh(&cx, &entries, &mut journal).unwrap();
+fn a_plist_launchd_would_refuse_is_never_booted_out() {
+    use std::os::unix::fs::PermissionsExt;
+    let (w, l) = (World::darwin(), Launchd::with_session());
+    let entries = applied_stale(&w, &l, &[desired(t3("always"))]);
     let plist = w.paths.home.join("Library/LaunchAgents/fspec.t3.plist");
+    fs::set_permissions(&plist, fs::Permissions::from_mode(0o666)).unwrap();
+    let records = refresh(&w, &l, &entries).unwrap();
+    let why = records[&t3("always").key()]["pending"].as_str().unwrap().to_owned();
+    assert!(why.contains("is writable by its group or others (mode 666)"), "{why}");
+    assert_eq!(l.pid("gui/501/fspec.t3").as_deref(), Some("42"));
+    assert_eq!(l.s.lock().unwrap().boot_outs, 0);
+
+    fs::set_permissions(&plist, fs::Permissions::from_mode(0o644)).unwrap();
+    let uid = std::os::unix::fs::MetadataExt::uid(&fs::metadata(&plist).unwrap());
+    let job = |owner, label: &str| Job { domain: "gui/501".into(), label: label.into(), plist: plist.clone(), owner };
+    let other = reload::reload(&l, false, &job(Some(uid + 1), "fspec.t3")).unwrap();
+    assert!(matches!(&other, Reloaded::Skipped(w) if w.contains(&format!("owned by uid {uid}"))), "{other:?}");
+    let label = reload::reload(&l, false, &job(Some(uid), "fspec.other")).unwrap();
+    assert!(matches!(&label, Reloaded::Skipped(w) if w.contains("is labelled fspec.t3")), "{label:?}");
+    assert_eq!(l.s.lock().unwrap().boot_outs, 0);
+}
+
+#[test]
+fn a_rollback_loads_jobs_again_after_the_store_is_restored() {
+    let (w, l) = (World::darwin(), Launchd::with_session());
+    let entries = applied_stale(&w, &l, &[desired(t3("always"))]);
+    let link = w.paths.fspec_root().join("current/bin/t3");
+    let cx = cx(&w, &l, Scope::User);
+
+    // The store moved `current` from aaa-t3 to bbb-t3 earlier in the same apply.
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("../../store/aaa-t3/bin/t3", &link).unwrap();
+    let mut journal = fspec_core::journal::Journal::begin(&cx.state_dir(), 99).unwrap();
+    journal.backup(&link).unwrap();
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("../../store/bbb-t3/bin/t3", &link).unwrap();
+
+    assert!(LaunchdBackend.refresh(&cx, &entries, &mut journal).unwrap().is_empty());
+    assert_eq!(l.s.lock().unwrap().loads.last().unwrap(), "gui/501/fspec.t3 ../../store/bbb-t3/bin/t3");
+    // A transient refusal during the rollback is waited out too.
+    l.s.lock().unwrap().bootstraps.insert("fspec.t3".into(), [5].into());
+    journal.rollback(&l).unwrap();
+    assert!(l.registered("gui/501/fspec.t3"));
+    assert_eq!(l.s.lock().unwrap().loads.last().unwrap(), "gui/501/fspec.t3 ../../store/aaa-t3/bin/t3");
+}
+
+#[test]
+fn a_failure_after_an_earlier_reload_leaves_both_jobs_loaded() {
+    let (w, l) = (World::darwin(), Launchd::with_session());
+    let want = [desired(t3("always")), desired(service("web", "always", json!({})))];
+    applied_stale(&w, &l, &want);
+    let cx = cx(&w, &l, Scope::User);
+    {
+        let mut s = l.s.lock().unwrap();
+        s.bootstraps.insert("fspec.t3".into(), [0, 5].into());
+        s.bootstraps.insert("fspec.web".into(), [78].into());
+    }
+    // Both drifted, so both are reloaded in the commit; web's bootstrap fails outright.
+    let err = apply_scope(&cx, &[&LaunchdBackend], &want).unwrap_err();
+    assert!(format!("{err:#}").contains("rolled back"), "{err:#}");
+    assert!(l.registered("gui/501/fspec.t3"));
+    assert!(l.registered("gui/501/fspec.web"));
+}
+
+#[test]
+fn launchd_errors_are_not_read_as_a_missing_job_or_a_logout() {
+    let (w, l) = (World::darwin(), Launchd::with_session());
+    let want = [desired(t3("always"))];
+    let entries = applied_stale(&w, &l, &want);
+    let cx = cx(&w, &l, Scope::User);
+    let state = State::load(&cx.state_dir().join("state.json")).unwrap();
+
+    l.s.lock().unwrap().print_fails = Some(1);
+    let err = plan_scope(&cx, &[&LaunchdBackend], &want, &state).unwrap_err();
+    assert!(format!("{err:#}").contains("`launchctl print gui/501/fspec.t3` exited 1"), "{err:#}");
+    let records = refresh(&w, &l, &entries).unwrap();
+    assert!(records[&t3("always").key()]["pending"].as_str().unwrap().contains("exited 1"));
+
+    let mut s = l.s.lock().unwrap();
+    (s.print_fails, s.domain_fails) = (None, Some(1));
+    drop(s);
+    let err = apply_scope(&cx, &[&LaunchdBackend], &[desired(service("web", "always", json!({})))]).unwrap_err();
+    assert!(format!("{err:#}").contains("`launchctl print gui/501` exited 1"), "{err:#}");
+
+    let mut s = l.s.lock().unwrap();
+    (s.domain_fails, s.bootout_fails) = (None, Some(1));
+    drop(s);
+    let records = refresh(&w, &l, &entries).unwrap();
+    assert!(records[&t3("always").key()]["pending"].as_str().unwrap().contains("bootout gui/501/fspec.t3` exited 1"));
+    assert_eq!(l.pid("gui/501/fspec.t3").as_deref(), Some("42"));
+}
+
+/// Whether a plan finds `r` drifted when `print` answers `samples` in turn.
+fn drifts(r: Resource, samples: &[String]) -> Option<Vec<String>> {
+    let (w, l) = (World::darwin(), Launchd::with_session());
+    store(&w, &l);
+    let cx = cx(&w, &l, Scope::User);
+    let want = [desired(r)];
+    apply_scope(&cx, &[&LaunchdBackend], &want).unwrap();
+    l.set("gui/501/fspec.t3", samples);
+    let state = State::load(&cx.state_dir().join("state.json")).unwrap();
+    let p = plan_scope(&cx, &[&LaunchdBackend], &want, &state).unwrap();
+    p.changes.first().map(|c| match &c.action {
+        Action::Drift { notes } => notes.clone(),
+        other => panic!("{other:?}"),
+    })
+}
+
+#[test]
+fn a_job_meant_to_stay_up_without_a_process_drifts() {
+    let dead = DEAD.to_owned();
     assert_eq!(
-        records[&t3().key()]["pending"],
-        format!(
-            "`launchctl bootstrap gui/501 {}` exited 37: Bootstrap failed: 37: Operation already in progress",
-            plist.display()
-        )
+        drifts(t3("always"), std::slice::from_ref(&dead)).unwrap(),
+        ["fspec.t3 is not running (spawn scheduled, last exit code 78: EX_CONFIG)"]
     );
-    journal.finish().unwrap();
+    let killed = "\tstate = not running\n\tlast terminating signal = Killed: 9\n".to_owned();
+    assert_eq!(
+        drifts(t3("on_failure"), &[killed]).unwrap(),
+        ["fspec.t3 is not running (not running, last terminating signal Killed: 9)"]
+    );
+    // Not loaded in a session that exists.
+    let (w, l) = (World::darwin(), Launchd::with_session());
+    let cx = cx(&w, &l, Scope::User);
+    let want = [desired(t3("always"))];
+    apply_scope(&cx, &[&LaunchdBackend], &want).unwrap();
+    l.s.lock().unwrap().jobs.clear();
+    let state = State::load(&cx.state_dir().join("state.json")).unwrap();
+    let p = plan_scope(&cx, &[&LaunchdBackend], &want, &state).unwrap();
+    assert_eq!(p.changes[0].action, Action::Drift { notes: vec!["fspec.t3 is not loaded in gui/501".into()] });
+    apply_scope(&cx, &[&LaunchdBackend], &want).unwrap();
+    assert!(l.registered("gui/501/fspec.t3"));
+}
+
+#[test]
+fn a_respawn_in_the_throttle_or_a_job_started_on_demand_is_not_drift() {
+    let dead = DEAD.to_owned();
+    // A respawn that shows a process that stays.
+    assert_eq!(drifts(t3("always"), &[dead.clone(), dead.clone(), dead.clone(), running(55)]), None);
+    // A crash loop shows a new short-lived process now and then, which is not one that stays.
+    let flapping: Vec<String> = (0..80).map(|i| if i % 3 == 2 { running(200 + i) } else { dead.clone() }).collect();
+    assert!(drifts(t3("always"), &flapping).is_some());
+
+    let failed = "\tstate = not running\n\tlast exit code = 1\n".to_owned();
+    let done = "\tstate = not running\n\tlast exit code = 0\n".to_owned();
+    assert_eq!(drifts(t3("on_failure"), &[done]), None);
+    assert_eq!(drifts(t3("no"), std::slice::from_ref(&failed)), None);
+    for launchd in [
+        json!({"StartInterval": 300}),
+        json!({"StartCalendarInterval": {"Hour": 3}}),
+        json!({"WatchPaths": ["/Users/u/.claude"]}),
+        json!({"RunAtLoad": false}),
+        json!({"KeepAlive": {"PathState": {"/tmp/x": true}}}),
+    ] {
+        assert_eq!(
+            drifts(service("t3", "on_failure", launchd.clone()), std::slice::from_ref(&failed)),
+            None,
+            "{launchd}"
+        );
+    }
+}
+
+#[test]
+fn a_job_that_recovered_before_the_commit_is_left_alone() {
+    let (w, l) = (World::darwin(), Launchd::with_session());
+    store(&w, &l);
+    let cx = cx(&w, &l, Scope::User);
+    let want = [desired(t3("always"))];
+    apply_scope(&cx, &[&LaunchdBackend], &want).unwrap();
+    // Dead through the plan's whole throttle wait, then up on the current package.
+    let mut samples: Vec<String> = vec![DEAD.to_owned(); 49];
+    samples.push(running(101));
+    l.set("gui/501/fspec.t3", &samples);
+    let state = State::load(&cx.state_dir().join("state.json")).unwrap();
+    let p = plan_scope(&cx, &[&LaunchdBackend], &want, &state).unwrap();
+    assert_eq!(p.counts(), (0, 1, 0));
+    let outs = l.s.lock().unwrap().boot_outs;
+    apply_scope(&cx, &[&LaunchdBackend], &want).unwrap();
+    assert_eq!(l.s.lock().unwrap().boot_outs, outs);
+    assert_eq!(l.pid("gui/501/fspec.t3").as_deref(), Some("101"));
+}
+
+#[test]
+fn an_agent_of_an_account_nobody_is_logged_in_to_waits_for_its_login() {
+    let (w, l) = (World::darwin(), Launchd::default());
+    let cx = cx(&w, &l, Scope::User);
+    let want = [desired(agent())];
+    apply_scope(&cx, &[&LaunchdBackend], &want).unwrap();
+    assert!(w.paths.home.join("Library/LaunchAgents/fspec.syncthing.plist").exists());
+    assert!(l.s.lock().unwrap().loads.is_empty());
+    // Not loaded is not drift: the next login loads it.
+    let state = State::load(&cx.state_dir().join("state.json")).unwrap();
+    assert!(plan_scope(&cx, &[&LaunchdBackend], &want, &state).unwrap().changes.is_empty());
+}
+
+#[test]
+fn daemons_load_change_and_unload() {
+    let (w, l) = (World::darwin(), Launchd::default());
+    let cx = cx(&w, &l, Scope::System);
+    let plist = w.paths.root.join("Library/LaunchDaemons/fspec.web.plist");
+    let svc = |exec: &str| resource(json!({"kind": "service", "name": "web", "exec": exec}));
+
+    apply_scope(&cx, &[&LaunchdBackend], &[desired(svc("/bin/web"))]).unwrap();
+    assert!(l.registered("system/fspec.web"));
+    let first = l.pid("system/fspec.web");
+
+    apply_scope(&cx, &[&LaunchdBackend], &[desired(svc("/bin/web2"))]).unwrap();
+    assert!(fs::read_to_string(&plist).unwrap().contains("/bin/web2"));
+    assert!(l.registered("system/fspec.web"));
+    assert_ne!(l.pid("system/fspec.web"), first);
+
+    // A bootstrap launchd refuses for good rolls back to the old plist, loaded again.
+    l.s.lock().unwrap().bootstraps.insert("fspec.web".into(), [78].into());
+    let err = apply_scope(&cx, &[&LaunchdBackend], &[desired(svc("/bin/web3"))]).unwrap_err();
+    assert!(format!("{err:#}").contains("rolled back"), "{err:#}");
+    assert!(fs::read_to_string(&plist).unwrap().contains("/bin/web2"));
+    assert!(l.registered("system/fspec.web"));
+
+    apply_scope(&cx, &[&LaunchdBackend], &[]).unwrap();
+    assert!(!plist.exists());
+    assert!(!l.registered("system/fspec.web"));
 }

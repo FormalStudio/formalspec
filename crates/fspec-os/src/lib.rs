@@ -30,7 +30,7 @@ use fspec_core::facts::Init;
 
 pub use defaults::DefaultsBackend;
 pub use dinit::DinitBackend;
-pub use launchd::LaunchdBackend;
+pub use launchd::{LaunchdBackend, launchd_reload};
 pub use locale::LocaleBackend;
 pub use openrc::OpenrcBackend;
 pub use runit::RunitBackend;
