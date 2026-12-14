@@ -292,13 +292,14 @@ and `apply` reloads it the same way:
   ! service:t3code drifted: fspec.t3code is not running (spawn scheduled, last exit code 78: EX_CONFIG)
 ```
 
-A job that is restarting in launchd's throttle gets that interval to come back before it counts.
+A job that is restarting in launchd's throttle gets that interval, up to 30 seconds, to come back
+before it counts. A Ctrl-C during a reload takes effect once the job is loaded again.
 Agents are checked in your GUI session (`gui/<uid>`) only: an ssh login alone has none, so an
 agent there waits for your next desktop login.
 
-Apply never restarts a job it depends on. When the apply runs inside the job (an agent on a
-CanaryCode server the job runs) or its ssh connection comes through it (a userspace tailscaled),
-the job keeps running and stays pending:
+Apply never restarts a job it depends on. When the apply runs inside the job or its process group
+(an agent on a CanaryCode server the job runs) or its ssh connection comes through it (a userspace
+tailscaled; a port forward to the job does not count), the job keeps running and stays pending:
 
 ```console
 fspec: service:t3code is not finished: fspec.t3code was not reloaded, since this apply runs inside it or reaches the host through it (pid 61385); apply from another host, or run `launchctl bootout gui/502/fspec.t3code` and `launchctl bootstrap gui/502 /Users/you/Library/LaunchAgents/fspec.t3code.plist` from a shell outside it

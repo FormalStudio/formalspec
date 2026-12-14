@@ -1135,9 +1135,10 @@ that exists drifts as well, and so does one meant to stay up with no process: a
 `KeepAlive` job, or a `"on_failure"` one started only at load whose last run
 ended on a non-zero exit or a signal. Jobs started on demand (`StartInterval`,
 `StartCalendarInterval`, `WatchPaths`, sockets and the like) and raw `KeepAlive`
-dictionaries are not judged. A pid-less job first gets its throttle interval and
-2 s to show a process that lives for a second, so a respawn in launchd's throttle
-is not drift and a job failing at startup is. Agents are probed in `gui/<uid>`
+dictionaries are not judged. A pid-less job first gets its throttle interval (30 s
+at most, so a plan stays quick; the note says when it was cut short) and 2 s to
+show a process that lives for a second, so a respawn in launchd's throttle is not
+drift and a job failing at startup is. Agents are probed in `gui/<uid>`
 only: an account with just an ssh login has no such domain, and its agents load
 at the next GUI login.
 
@@ -1154,16 +1155,26 @@ out and bootstrapped again the same way.
 A bootout must never leave a job unloaded, so nothing is booted out when launchd
 would refuse the plist (not owned by the domain's user or root, writable by its
 group or others, or labelled for another job; fspec writes plists 0644 whatever
-the umask), or when the apply runs inside the job's process tree or reaches the
-host through it (the local process on the other end of a loopback ssh
-connection, such as a userspace tailscaled). The second case is the common one:
+the umask), or when the apply runs inside the job's process tree or process group
+(launchd kills the whole group on bootout) or reaches the host through it: the
+local process on the other end of a loopback connection to the port sshd took
+this session on (the last field of `SSH_CONNECTION`), such as a userspace
+tailscaled. A `-L` or `-R` forward to the job is another sshd connection and does
+not count. The second case is the common one:
 an agent on a CanaryCode server that a job runs applies the spec. Such a job is
 left running and marked pending with the commands to run from outside, since a
 helper started from inside cannot be shown to outlive the job's teardown; a
-removal from inside fails the apply before anything changes. After the bootout,
-the bootstrap waits for the old registration to go, retrying 5 (EIO) and 37
-(EINPROGRESS) until the job's exit timeout and 30 s more have passed, and ends
-only once `print` shows the job registered. A probe or bootout that fails for
+removal from inside fails the apply before anything changes. On macOS 27 a
+bootout returns 0 at once and the job stays registered (`state = SIGTERMed`)
+until its process exits or is killed at its exit timeout; a bootout that exits
+non-zero counts as failed only if the job is still loaded with the same pid and
+no SIG state once the exit timeout and 5 s have passed. The bootstrap then waits
+for the old registration to go, retrying 5 (EIO, what macOS 27 returns until the
+job has exited), 36 (EINPROGRESS) and 37 (EALREADY) until the exit timeout and
+30 s more have passed, and ends only once `print` shows the job registered.
+SIGINT, SIGTERM and SIGHUP are held from the bootout to that point and delivered
+after, so a Ctrl-C or a dropped ssh session cannot leave the job unloaded; the
+handlers are swapped process-wide rather than masked, since a mask is per thread. A probe or bootout that fails for
 another reason (a permission error) is an error, never a missing job or a
 logout. A reload that booted a job out and could not load it again fails the
 apply, in the commit or in the refresh; one that touched nothing leaves the

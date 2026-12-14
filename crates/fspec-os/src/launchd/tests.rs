@@ -159,7 +159,12 @@ struct Fake {
     teardown: u32,
     print_fails: Option<i32>,
     domain_fails: Option<i32>,
-    bootout_fails: Option<i32>,
+    /// The status `bootout` exits with, and whether launchd tears the job down anyway.
+    bootout_fails: Option<(i32, bool)>,
+    /// A signal the fake sends this process from inside `bootout`.
+    bootout_signal: Option<i32>,
+    /// [`SEEN`] at each bootstrap that loaded a job.
+    seen_at_load: Vec<i32>,
     ps: String,
     /// `lsof` answers by their arguments.
     lsof: std::collections::BTreeMap<String, String>,
@@ -236,7 +241,11 @@ impl fspec_core::runner::Runner for Launchd {
                     Some(n) => j.leaving = Some(n - 1),
                     None => {}
                 }
-                let body = if j.samples.len() > 1 { j.samples.pop_front().unwrap() } else { j.samples[0].clone() };
+                let mut body = if j.samples.len() > 1 { j.samples.pop_front().unwrap() } else { j.samples[0].clone() };
+                // As macOS 27 shows a job between SIGTERM and its exit.
+                if j.leaving.is_some() {
+                    body = body.replace("state = running", "state = SIGTERMed");
+                }
                 out(0, format!("{t} = {{\n{body}}}\n"))
             }
             ("launchctl", ["print", d]) => match s.domain_fails {
@@ -245,8 +254,13 @@ impl fspec_core::runner::Runner for Launchd {
                 None => out(112, String::new()),
             },
             ("launchctl", ["bootout", t]) => {
-                if let Some(code) = s.bootout_fails {
-                    return out(code, String::new());
+                if let Some(signal) = s.bootout_signal.take() {
+                    // SAFETY: the test installed a handler for it.
+                    unsafe { libc::raise(signal) };
+                }
+                let (status, goes) = s.bootout_fails.unwrap_or((0, true));
+                if !goes {
+                    return out(status, String::new());
                 }
                 s.boot_outs += 1;
                 let teardown = s.teardown;
@@ -254,7 +268,7 @@ impl fspec_core::runner::Runner for Launchd {
                     None => out(3, String::new()),
                     Some(j) => {
                         j.leaving.get_or_insert(teardown);
-                        out(0, String::new())
+                        out(status, String::new())
                     }
                 }
             }
@@ -276,6 +290,7 @@ impl fspec_core::runner::Runner for Launchd {
                 let with = s.link.as_ref().and_then(|l| fs::read_link(l).ok());
                 let with = with.map(|p| p.display().to_string()).unwrap_or_default();
                 s.loads.push(format!("{t} {with}"));
+                s.seen_at_load.push(SEEN.load(std::sync::atomic::Ordering::SeqCst));
                 s.jobs.insert(t, FakeJob { samples: [running(pid)].into(), leaving: None });
                 out(0, String::new())
             }
@@ -370,7 +385,7 @@ fn a_job_the_apply_runs_in_is_never_booted_out() {
     let (w, l) = (World::darwin(), Launchd::with_session());
     let entries = applied_stale(&w, &l, &[desired(t3("always"))]);
     let me = std::process::id();
-    l.s.lock().unwrap().ps = format!("1 0 /sbin/launchd\n42 1 /opt/fspec/current/bin/t3\n{me} 42 fspec\n");
+    l.s.lock().unwrap().ps = format!("1 0 1 /sbin/launchd\n42 1 42 /opt/fspec/current/bin/t3\n{me} 42 {me} fspec\n");
     let records = refresh(&w, &l, &entries).unwrap();
     let why = records[&t3("always").key()]["pending"].as_str().unwrap().to_owned();
     assert!(why.contains("this apply runs inside it or reaches the host through it (pid 42)"), "{why}");
@@ -383,9 +398,11 @@ fn a_job_the_apply_runs_in_is_never_booted_out() {
     {
         let mut s = l.s.lock().unwrap();
         s.ps = format!(
-            "1 0 /sbin/launchd\n42 1 /opt/fspec/current/bin/t3\n300 1 /usr/libexec/sshd-session\n{me} 300 fspec\n"
+            "1 0 1 /sbin/launchd\n42 1 42 /opt/fspec/current/bin/t3\n300 1 300 /usr/libexec/sshd-session\n\
+             {me} 300 {me} fspec\n"
         );
-        s.lsof.insert("-nP -a -p 300 -iTCP -Fn".into(), "p300\nf5\nn127.0.0.1:22->127.0.0.1:5555\n".into());
+        let conn = format!("p300\nf5\nn127.0.0.1:{}->127.0.0.1:5555\n", reload::ssh_port());
+        s.lsof.insert("-nP -a -p 300 -iTCP -Fn".into(), conn);
         s.lsof.insert("-nP -t -iTCP@127.0.0.1:5555".into(), "300\n42\n".into());
     }
     let records = refresh(&w, &l, &entries).unwrap();
@@ -436,6 +453,82 @@ fn a_reload_waits_out_the_old_registration_and_refused_bootstraps() {
     assert!(!l.registered("gui/501/fspec.t3"));
     journal.rollback(&l).unwrap();
     assert!(l.registered("gui/501/fspec.t3"));
+}
+
+#[test]
+fn an_orphan_in_the_jobs_group_is_protected_and_a_forward_to_the_job_is_not() {
+    let (w, l) = (World::darwin(), Launchd::with_session());
+    let entries = applied_stale(&w, &l, &[desired(t3("always"))]);
+    let me = std::process::id();
+    // A shell the job started and left behind, reparented to launchd, still in the job's group.
+    l.s.lock().unwrap().ps =
+        format!("1 0 1 /sbin/launchd\n42 1 42 /opt/fspec/current/bin/t3\n77 1 42 sh\n{me} 77 42 fspec\n");
+    let records = refresh(&w, &l, &entries).unwrap();
+    assert!(records[&t3("always").key()]["pending"].as_str().unwrap().contains("(pid 42)"));
+    assert_eq!(l.s.lock().unwrap().boot_outs, 0);
+
+    // An ssh session with a `-L` forward to the job: sshd's connection to it is not the one the
+    // session came in on, so the job is reloaded.
+    {
+        let mut s = l.s.lock().unwrap();
+        s.ps = format!(
+            "1 0 1 /sbin/launchd\n42 1 42 /opt/fspec/current/bin/t3\n300 1 300 /usr/libexec/sshd-session\n\
+             {me} 300 {me} fspec\n"
+        );
+        let port = reload::ssh_port();
+        let conns = format!("p300\nf5\nn192.168.1.2:{port}->192.168.1.9:50000\nf9\nn127.0.0.1:50123->127.0.0.1:3774\n");
+        s.lsof.insert("-nP -a -p 300 -iTCP -Fn".into(), conns);
+        s.lsof.insert("-nP -t -iTCP@127.0.0.1:3774".into(), "300\n42\n".into());
+    }
+    assert!(refresh(&w, &l, &entries).unwrap().is_empty());
+    assert!(l.registered("gui/501/fspec.t3"));
+    assert_ne!(l.pid("gui/501/fspec.t3").as_deref(), Some("42"));
+}
+
+#[test]
+fn a_bootout_that_exits_nonzero_while_launchd_unloads_the_job_still_ends_loaded_or_removed() {
+    let (w, l) = (World::darwin(), Launchd::with_session());
+    let entries = applied_stale(&w, &l, &[desired(t3("always"))]);
+    {
+        let mut s = l.s.lock().unwrap();
+        s.teardown = 8;
+        s.bootout_fails = Some((36, true));
+    }
+    assert!(refresh(&w, &l, &entries).unwrap().is_empty());
+    assert!(l.registered("gui/501/fspec.t3"));
+    assert_ne!(l.pid("gui/501/fspec.t3").as_deref(), Some("42"));
+
+    let cx = cx(&w, &l, Scope::User);
+    apply_scope(&cx, &[&LaunchdBackend], &[]).unwrap();
+    assert!(!w.paths.home.join("Library/LaunchAgents/fspec.t3.plist").exists());
+    assert!(!l.registered("gui/501/fspec.t3"));
+}
+
+static SEEN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+extern "C" fn seen(signal: libc::c_int) {
+    SEEN.store(signal, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[test]
+fn a_signal_between_bootout_and_bootstrap_is_delivered_once_the_job_is_loaded() {
+    let (w, l) = (World::darwin(), Launchd::with_session());
+    let entries = applied_stale(&w, &l, &[desired(t3("always"))]);
+    {
+        // Under the lock, so no reload in another test puts back the handler it found.
+        let _held = reload::HOLDING.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the handler only stores to an atomic.
+        unsafe { libc::signal(libc::SIGINT, seen as *const () as libc::sighandler_t) };
+    }
+    {
+        let mut s = l.s.lock().unwrap();
+        (s.teardown, s.bootout_signal) = (4, Some(libc::SIGINT));
+        s.seen_at_load.clear();
+    }
+    assert!(refresh(&w, &l, &entries).unwrap().is_empty());
+    assert!(l.registered("gui/501/fspec.t3"));
+    assert_eq!(l.s.lock().unwrap().seen_at_load, [0]);
+    assert_eq!(SEEN.load(std::sync::atomic::Ordering::SeqCst), libc::SIGINT);
 }
 
 #[test]
@@ -524,7 +617,7 @@ fn launchd_errors_are_not_read_as_a_missing_job_or_a_logout() {
     assert!(format!("{err:#}").contains("`launchctl print gui/501` exited 1"), "{err:#}");
 
     let mut s = l.s.lock().unwrap();
-    (s.domain_fails, s.bootout_fails) = (None, Some(1));
+    (s.domain_fails, s.bootout_fails) = (None, Some((1, false)));
     drop(s);
     let records = refresh(&w, &l, &entries).unwrap();
     assert!(records[&t3("always").key()]["pending"].as_str().unwrap().contains("bootout gui/501/fspec.t3` exited 1"));
@@ -553,6 +646,14 @@ fn a_job_meant_to_stay_up_without_a_process_drifts() {
     assert_eq!(
         drifts(t3("always"), std::slice::from_ref(&dead)).unwrap(),
         ["fspec.t3 is not running (spawn scheduled, last exit code 78: EX_CONFIG)"]
+    );
+    // A long ThrottleInterval is watched for 30 s, not until the respawn.
+    let slow: Vec<String> = (0..200).map(|_| dead.clone()).chain([running(55)]).collect();
+    assert_eq!(
+        drifts(service("t3", "always", json!({"ThrottleInterval": 3600})), &slow).unwrap(),
+        [
+            "fspec.t3 is not running (spawn scheduled, last exit code 78: EX_CONFIG, watched 30s of its 3600s ThrottleInterval)"
+        ]
     );
     let killed = "\tstate = not running\n\tlast terminating signal = Killed: 9\n".to_owned();
     assert_eq!(

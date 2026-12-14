@@ -87,14 +87,11 @@ impl Backend for LaunchdBackend {
                 // Replayed after the plist comes back: the job is loaded again.
                 journal.record(undo_reload(&job))?;
                 journal.backup(&path)?;
-                if session {
-                    let bootout = Cmd::new("launchctl").args(["bootout", &job.target()]);
-                    let out = cx.runner.run(&bootout)?;
-                    if !matches!(out.status, 0 | 3 | 113)
-                        && matches!(reload::probe(cx.runner, &job.target())?, Probe::Loaded(_))
-                    {
-                        bail!("`{bootout}` exited {}: {}", out.status, reload::first_line(&out));
-                    }
+                if session
+                    && let Probe::Loaded(shown) = reload::probe(cx.runner, &job.target())?
+                    && let Some(why) = reload::boot_out(cx.runner, live(cx), &job, &shown)?
+                {
+                    bail!("{why}");
                 }
                 remove_any(&path)?;
                 continue;
@@ -213,7 +210,11 @@ fn stale(cx: &Cx, r: &Resource) -> Result<Option<String>> {
             (None, Some(code)) => format!("last exit code {code}"),
             (None, None) => "never exited".into(),
         };
-        return Ok(Some(format!("{} is not running ({state}, {last})", job.label)));
+        let watched = match throttle(s) {
+            t if t > SETTLE_MAX => format!(", watched {SETTLE_MAX}s of its {t}s ThrottleInterval"),
+            _ => String::new(),
+        };
+        return Ok(Some(format!("{} is not running ({state}, {last}{watched})", job.label)));
     };
     let store = cx.paths.fspec_root().join("store");
     let Some(program) = prop(&shown, "program").filter(|_| store.is_dir()) else { return Ok(None) };
@@ -225,11 +226,11 @@ fn stale(cx: &Cx, r: &Resource) -> Result<Option<String>> {
 }
 
 /// Give a job launchd is about to respawn its throttle interval and two seconds to show a process
-/// that lives for a second, which a job failing at startup does not. Returns that sample.
+/// that lives for a second, which a job failing at startup does not. Returns that sample. A
+/// longer ThrottleInterval is watched for [`SETTLE_MAX`] seconds only, so a plan stays quick.
 fn settle(cx: &Cx, s: &Service, job: &Job) -> Result<Option<String>> {
-    let throttle = s.launchd.get("ThrottleInterval").and_then(|v| v.as_u64()).unwrap_or(10);
     let mut seen: Option<(String, u32)> = None;
-    for _ in 0..(throttle + 2) * 4 {
+    for _ in 0..(throttle(s).min(SETTLE_MAX) + 2) * 4 {
         let Probe::Loaded(shown) = reload::probe(cx.runner, &job.target())? else { return Ok(None) };
         seen = match (seen, prop(&shown, "pid")) {
             (Some((p, n)), Some(q)) if p == q => Some((p, n + 1)),
@@ -244,6 +245,12 @@ fn settle(cx: &Cx, s: &Service, job: &Job) -> Result<Option<String>> {
         }
     }
     Ok(None)
+}
+
+const SETTLE_MAX: u64 = 30;
+
+fn throttle(s: &Service) -> u64 {
+    s.launchd.get("ThrottleInterval").and_then(|v| v.as_u64()).unwrap_or(10)
 }
 
 /// Whether a job is meant to have a process: launchd keeps it alive, or restarts it on failure,
