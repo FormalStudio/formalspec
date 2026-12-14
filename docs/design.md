@@ -1194,7 +1194,9 @@ init (an `env K=V` prefix in a cron entry).
 systemd units are `fspec-<name>.service` (and `.timer`) under
 `/etc/systemd/system` or `~/.config/systemd/user`. An apply writes every new or
 changed unit and reloads once before it enables and starts any, so a unit can
-`Requires=` another from the same apply. A unit that is written and enabled but fails
+`Requires=` another from the same apply. Distro units (a `service` without `exec`)
+are enabled and started after that, so a distro `.path`, `.timer` or `.socket`
+finds the fspec unit it activates whatever their keys sort as. A unit that is written and enabled but fails
 to start or restart is pending: the apply warns
 with `systemctl`'s message and the `journalctl -u` to read, keeps every other
 change, clears the unit's failed state (its `Restart=` retries may have hit the

@@ -383,6 +383,29 @@ fn a_service_without_exec_enables_the_distro_unit() {
 }
 
 #[test]
+fn a_distro_path_unit_starts_after_the_fspec_service_it_activates_is_loaded() {
+    let w = World::linux(Init::Systemd);
+    let backends: &[&dyn Backend] = &[&SystemdBackend];
+    // `service:fspec-uidmap-setuid.path` sorts before `service:uidmap-setuid`.
+    let want = [
+        desired(resource(json!({"kind": "service", "name": "fspec-uidmap-setuid.path"}))),
+        desired(resource(json!({"kind": "service", "name": "uidmap-setuid", "exec": "/bin/strip",
+            "systemd": {"Type": "oneshot"}}))),
+    ];
+    apply_scope(&w.cx(Scope::System), backends, &want).unwrap();
+    assert_eq!(
+        w.runner.lines(),
+        [
+            "systemctl daemon-reload",
+            "systemctl enable fspec-uidmap-setuid.service",
+            "systemctl start fspec-uidmap-setuid.service",
+            "systemctl enable --force fspec-uidmap-setuid.path",
+            "systemctl start fspec-uidmap-setuid.path",
+        ]
+    );
+}
+
+#[test]
 fn a_distro_swap_starts_on_a_running_system_and_retries_until_it_is_active() {
     let w = World::linux(Init::Systemd);
     let backends: &[&dyn Backend] = &[&SystemdBackend];
