@@ -383,24 +383,35 @@ fn a_service_without_exec_enables_the_distro_unit() {
 }
 
 #[test]
-fn a_distro_path_unit_starts_after_the_fspec_service_it_activates_is_loaded() {
+fn distro_units_start_after_the_reload_and_before_the_fspec_units() {
     let w = World::linux(Init::Systemd);
     let backends: &[&dyn Backend] = &[&SystemdBackend];
-    // `service:fspec-uidmap-setuid.path` sorts before `service:uidmap-setuid`.
+    // A `.path` that activates an fspec service, and a mount and a socket an fspec service uses,
+    // with keys on either side of the fspec services'.
+    let distro = |name: &str| desired(resource(json!({"kind": "service", "name": name})));
+    let fspec = |name: &str| desired(resource(json!({"kind": "service", "name": name, "exec": "/bin/x"})));
     let want = [
-        desired(resource(json!({"kind": "service", "name": "fspec-uidmap-setuid.path"}))),
-        desired(resource(json!({"kind": "service", "name": "uidmap-setuid", "exec": "/bin/strip",
-            "systemd": {"Type": "oneshot"}}))),
+        distro("fspec-uidmap-setuid.path"),
+        fspec("app"),
+        distro("srv-data.mount"),
+        fspec("uidmap-setuid"),
+        distro("zz-app.socket"),
     ];
     apply_scope(&w.cx(Scope::System), backends, &want).unwrap();
     assert_eq!(
         w.runner.lines(),
         [
             "systemctl daemon-reload",
-            "systemctl enable fspec-uidmap-setuid.service",
-            "systemctl start fspec-uidmap-setuid.service",
             "systemctl enable --force fspec-uidmap-setuid.path",
             "systemctl start fspec-uidmap-setuid.path",
+            "systemctl enable --force srv-data.mount",
+            "systemctl start srv-data.mount",
+            "systemctl enable --force zz-app.socket",
+            "systemctl start zz-app.socket",
+            "systemctl enable fspec-app.service",
+            "systemctl start fspec-app.service",
+            "systemctl enable fspec-uidmap-setuid.service",
+            "systemctl start fspec-uidmap-setuid.service",
         ]
     );
 }

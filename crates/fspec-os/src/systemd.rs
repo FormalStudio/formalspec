@@ -77,9 +77,10 @@ impl Backend for SystemdBackend {
         let mut distros = Vec::new();
         for op in ops {
             if let Some(s) = distro(op.resource()) {
-                // A distro `.path`, `.timer` or `.socket` can activate an fspec unit of this same
-                // apply, which systemd only finds after the reload below, so distro units are
-                // enabled and started last, whatever their key sorts before.
+                // A distro `.path` or `.timer` can activate an fspec unit of this same apply,
+                // which systemd only finds after the reload below, and an fspec service can need
+                // a distro mount or socket up before it starts. So distro units start between
+                // the two, whatever their keys sort as.
                 if op.is_removal() {
                     crate::distro_unit::commit(cx, Init::Systemd, journal, op, s)?;
                 } else {
@@ -145,6 +146,26 @@ impl Backend for SystemdBackend {
                 cx.runner.check(&ctl(user, &["daemon-reload"]))?;
             }
         }
+        for (op, s) in distros {
+            let mut rec = crate::distro_unit::commit(cx, Init::Systemd, journal, op, s)?;
+            // A service left pending by a failed restart is stopped, so it is not stale
+            // either, and only an explicit restart retries it.
+            // A swap or mount was just started again by the commit itself.
+            let retry = op.current.as_ref().is_some_and(|c| fspec_core::apply::is_pending(&c.record))
+                && !crate::distro_unit::starts(s)
+                && !refuses_manual(op.resource());
+            let failed = if retry {
+                restart(cx, journal, op.resource(), "it was pending")?
+            } else if op.current.is_some() {
+                restart_stale(cx, journal, op.resource())?
+            } else {
+                None
+            };
+            if let Some(why) = failed {
+                fspec_core::apply::pending(&mut rec, why);
+            }
+            records.insert(op.key.clone(), rec);
+        }
         for (op, user, main, manual) in written {
             let ctl = |args: &[&str]| ctl(user, args);
             let start = if op.current.is_some() {
@@ -166,26 +187,6 @@ impl Backend for SystemdBackend {
                 let why = failed(cx, user, &main, &start, &out)?;
                 fspec_core::apply::pending(records.entry(op.key.clone()).or_default(), why);
             }
-        }
-        for (op, s) in distros {
-            let mut rec = crate::distro_unit::commit(cx, Init::Systemd, journal, op, s)?;
-            // A service left pending by a failed restart is stopped, so it is not stale
-            // either, and only an explicit restart retries it.
-            // A swap or mount was just started again by the commit itself.
-            let retry = op.current.as_ref().is_some_and(|c| fspec_core::apply::is_pending(&c.record))
-                && !crate::distro_unit::starts(s)
-                && !refuses_manual(op.resource());
-            let failed = if retry {
-                restart(cx, journal, op.resource(), "it was pending")?
-            } else if op.current.is_some() {
-                restart_stale(cx, journal, op.resource())?
-            } else {
-                None
-            };
-            if let Some(why) = failed {
-                fspec_core::apply::pending(&mut rec, why);
-            }
-            records.insert(op.key.clone(), rec);
         }
         Ok(records)
     }
