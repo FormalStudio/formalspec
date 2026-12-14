@@ -3,9 +3,11 @@ use std::time::Instant;
 
 use super::*;
 
-/// A stream directory under a private temporary one, as [`ready`] checks the parent too.
+/// A stream directory under a private temporary one, as [`ready`] checks the parent too. A
+/// temporary directory takes the umask, which leaves it group-writable under 002.
 fn stream_dir() -> (tempfile::TempDir, PathBuf) {
-    let tmp = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
     let dir = tmp.path().join("activity");
     (tmp, dir)
 }

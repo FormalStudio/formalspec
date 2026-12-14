@@ -163,6 +163,15 @@ fn checked(cmd: &Cmd, out: Output, ok: &[i32]) -> Result<Output> {
     Ok(out)
 }
 
+/// Whether `e` is [`LiveRunner`] failing to start `program` because no such file exists, as
+/// opposed to `program` running and failing.
+pub fn not_found(e: &anyhow::Error, program: &str) -> bool {
+    let started = format!("running `{program}");
+    e.chain().any(|c| c.to_string().starts_with(&started))
+        && e.chain()
+            .any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound))
+}
+
 pub struct LiveRunner;
 
 impl Runner for LiveRunner {
@@ -396,6 +405,17 @@ impl Runner for RecordingRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_that_is_not_installed_is_told_from_one_that_failed() {
+        let missing = LiveRunner.run(&Cmd::new("fspec-no-such-tool").arg("x")).unwrap_err();
+        assert!(not_found(&missing, "fspec-no-such-tool"));
+        assert!(!not_found(&missing, "npm"));
+        let failed = LiveRunner.check(&Cmd::new("sh").args(["-c", "exit 3"])).unwrap_err();
+        assert!(!not_found(&failed, "sh"));
+        let other = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound)).context("patching tool");
+        assert!(!not_found(&other, "npm"));
+    }
 
     #[test]
     fn a_watched_run_streams_every_redraw_and_keeps_what_a_terminal_shows() {

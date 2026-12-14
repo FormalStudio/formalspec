@@ -122,8 +122,20 @@ impl World {
         fs::read_link(self.root().join("current")).unwrap()
     }
 
+    /// Retries "Text file busy": another test thread can fork while it still has a just-written
+    /// executable open, and the file stays busy until that child execs.
     fn run(&self, bin: &str) -> String {
-        let out = std::process::Command::new(self.root().join("current/bin").join(bin)).output().unwrap();
+        let path = self.root().join("current/bin").join(bin);
+        let mut tries = 0;
+        let out = loop {
+            match std::process::Command::new(&path).output() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                out => break out.unwrap(),
+            }
+        };
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 

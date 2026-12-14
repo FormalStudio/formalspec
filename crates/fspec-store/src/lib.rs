@@ -413,7 +413,7 @@ impl Backend for StoreBackend {
                 Some(kept) => Installed { apps: p.apps.clone(), ..kept },
                 None => match install(cx, p, staging, journal) {
                     Ok(inst) => inst,
-                    Err(e) => match awaited_tool(cx, op, p) {
+                    Err(e) => match awaited_tool(cx, op, p).filter(|t| fspec_core::runner::not_found(&e, t)) {
                         Some(tool) => {
                             let why = format!("{tool} is not installed yet, the next apply installs {}", p.name);
                             records.insert(op.key.clone(), fspec_core::apply::deferred(why));
@@ -508,7 +508,7 @@ fn search_path() -> String {
 
 /// The tool a package new to a Mac is still waiting for. Homebrew installs in the user scope,
 /// which runs after this one, so the first apply of a new Mac reaches the store with no npm or
-/// oras yet.
+/// oras yet. Only an install that failed to start that tool waits; any other failure stands.
 fn awaited_tool(cx: &Cx, op: &Op, p: &Pkg) -> Option<&'static str> {
     if cx.facts.os != Os::Darwin || cx.scope != Scope::System || op.current.is_some() {
         return None;
