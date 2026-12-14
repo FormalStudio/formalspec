@@ -1753,6 +1753,46 @@ fn tumbleweed_esp_sync_follows_the_installed_kernels_and_keeps_their_counters() 
 }
 
 #[test]
+fn tumbleweed_esp_sync_removes_a_gone_kernel_before_it_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, esp) = (dir.path().join("root"), dir.path().join("esp"));
+    std::fs::create_dir_all(root.join("etc/kernel")).unwrap();
+    std::fs::create_dir_all(root.join("usr/lib")).unwrap();
+    std::fs::write(root.join("etc/kernel/cmdline"), "root=UUID=u rw\n").unwrap();
+    std::fs::write(root.join("usr/lib/os-release"), "PRETTY_NAME=\"openSUSE Tumbleweed\"\n").unwrap();
+    std::fs::create_dir_all(esp.join("loader/entries")).unwrap();
+    tw_kernel(&root, "6.17.2-1-default");
+    let gone = esp.join("tumbleweed/6.17.1-1-default");
+    std::fs::create_dir_all(&gone).unwrap();
+    std::fs::write(gone.join("initrd"), "initrd 6.17.1").unwrap();
+
+    // Stands in for a full ESP: no copy fits while the gone kernel is still there.
+    let shim = tempfile::tempdir().unwrap();
+    let cp = shim.path().join("cp");
+    std::fs::write(&cp, format!("#!/bin/sh\n[ ! -e '{}' ] || exit 1\nexec /bin/cp \"$@\"\n", gone.display())).unwrap();
+    std::fs::set_permissions(&cp, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    if cfg!(not(target_os = "linux")) {
+        let flock = shim.path().join("flock");
+        std::fs::write(&flock, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&flock, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let out = std::process::Command::new("sh")
+        .args(["-c", crate::tumbleweed::ESP_SYNC, "sh"])
+        .arg(&root)
+        .arg(&esp)
+        .arg("tumbleweed")
+        .env("PATH", format!("{}:{}", shim.path().display(), std::env::var("PATH").unwrap()))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!gone.exists());
+    assert_eq!(
+        std::fs::read_to_string(esp.join("tumbleweed/6.17.2-1-default/initrd")).unwrap(),
+        "initrd 6.17.2-1-default"
+    );
+}
+
+#[test]
 fn tumbleweed_esp_sync_lists_every_boot_entry_under_the_limine_menu() {
     let dir = tempfile::tempdir().unwrap();
     let (root, esp) = (dir.path().join("root"), dir.path().join("esp"));

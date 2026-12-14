@@ -109,6 +109,14 @@ title=$(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$root/usr/lib/o
 mkdir -p "$dir"
 limine=$esp/EFI/limine/limine.conf
 trap 'rm -f "$dir"/*/*.new "$entries/$name"-*.new "$limine.new"' EXIT
+# A kernel the root no longer has goes first. An initrd can be a quarter of a 1 GB ESP, and a
+# copy below needs room for one more beside those that stay.
+for d in "$dir"/*/; do
+	[ -d "$d" ] || continue
+	k=${d%/}
+	k=${k##*/}
+	[ -f "$root/usr/lib/modules/$k/vmlinuz" ] && [ -s "$root/boot/initrd-$k" ] || rm -rf "$d"
+done
 kernels=" "
 for m in "$root"/usr/lib/modules/*/; do
 	k=${m%/}
@@ -152,12 +160,6 @@ for f in "$entries/$name"-*.conf; do
 	k=${k%%+*}
 	k=${k#"$name"-}
 	case $kernels in *" $k "*) ;; *) rm -f "$f" ;; esac
-done
-for d in "$dir"/*/; do
-	[ -d "$d" ] || continue
-	k=${d%/}
-	k=${k##*/}
-	case $kernels in *" $k "*) ;; *) rm -rf "$d" ;; esac
 done
 if [ -f "$root/etc/fspec/limine.conf" ] && [ -d "${limine%/*}" ]; then
 	{
