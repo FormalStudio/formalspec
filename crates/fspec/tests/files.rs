@@ -80,3 +80,43 @@ fn adopt_pulls_an_edit_into_the_repo() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("-  \"theme\""), "{}", String::from_utf8_lossy(&out.stdout));
 }
+
+#[test]
+fn unpushed_commits_warn_on_plan_and_apply_and_change_nothing_else() {
+    let s = Sandbox::new();
+    let git = |cwd: &Path, args: &[&str]| {
+        let out = Command::new("git").current_dir(cwd).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    // Commits take the identity git already has; a machine with none skips the test.
+    let who = Command::new("git").args(["config", "user.email"]).output().unwrap();
+    if who.stdout.is_empty() {
+        eprintln!("skipped: git has no user.email here");
+        return;
+    }
+    let spec = s.dir.path().join("spec");
+    let origin = s.dir.path().join("origin.git");
+    git(s.dir.path(), &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]);
+    git(&spec, &["init", "-q", "-b", "main"]);
+    git(&spec, &["config", "commit.gpgsign", "false"]);
+    git(&spec, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(&spec, &["add", "."]);
+    git(&spec, &["commit", "-q", "-m", "init"]);
+
+    let warned = |out: &Output| String::from_utf8_lossy(&out.stderr).contains("warning: HEAD has");
+
+    // No upstream yet: silent.
+    let applied = s.fspec(&["apply"]);
+    assert!(applied.status.success() && !warned(&applied), "{}", String::from_utf8_lossy(&applied.stderr));
+
+    git(&spec, &["push", "-q", "-u", "origin", "main"]);
+    assert!(!warned(&s.fspec(&["plan"])));
+
+    git(&spec, &["commit", "-q", "--allow-empty", "-m", "local only"]);
+    let plan = s.fspec(&["plan"]);
+    assert!(plan.status.success() && warned(&plan), "{}", String::from_utf8_lossy(&plan.stderr));
+    assert!(String::from_utf8_lossy(&plan.stderr).contains("HEAD has 1 commit its upstream does not have"));
+
+    let apply = s.fspec(&["apply"]);
+    assert!(apply.status.success() && warned(&apply), "{}", String::from_utf8_lossy(&apply.stderr));
+}

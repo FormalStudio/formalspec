@@ -620,6 +620,7 @@ fn main() -> Result<()> {
                 };
                 let spec = fspec_eval::evaluate(&pinned.spec_path)?;
                 if *all {
+                    warn_unpushed(&spec_dir, rev.as_deref());
                     return plan_all(&spec, &paths, &pinned, *dirty);
                 }
                 let host = named(&spec, host.as_deref())?;
@@ -638,6 +639,10 @@ fn main() -> Result<()> {
                     )?
                 {
                     std::process::exit(code);
+                }
+                // After the handoff, so the locked engine is the only one that prints it.
+                if !*local {
+                    warn_unpushed(&spec_dir, rev.as_deref());
                 }
                 let alias = remote_alias(host, &local_hostname(), &paths, *local);
                 let here = alias.is_none();
@@ -852,6 +857,7 @@ fn main() -> Result<()> {
                         std::process::exit(code);
                     }
                 }
+                warn_unpushed(&spec_dir, rev.as_deref());
                 let request = fspec_core::queue::Request {
                     spec_dir: spec_dir.clone(),
                     rev: rev.clone(),
@@ -2211,6 +2217,15 @@ fn check_marker(pinned: &Pinned, applied: &str, whose: &str, strict: bool) -> Re
         return Err(refuse());
     }
     Ok(())
+}
+
+/// Prints [`fspec_remote::unpushed_warning`]. A stderr that rejects the line is ignored, so the
+/// warning can never fail a plan or an apply.
+fn warn_unpushed(spec_dir: &Path, rev: Option<&str>) {
+    use std::io::Write as _;
+    if let Some(warning) = fspec_remote::unpushed_warning(&LiveRunner, spec_dir, rev) {
+        let _ = writeln!(std::io::stderr(), "{warning}");
+    }
 }
 
 /// The spec a plan or apply reads: the working tree, or a snapshot of one commit of it.

@@ -152,6 +152,41 @@ fn dirty_tree_is_refused_unless_allowed() {
     assert!(lines.iter().any(|l| l.contains("-name 'abc123-dirty*' -mmin +60 -exec rm -rf")));
 }
 
+fn upstream(dir: &Path, rev: &str, out: Output) -> RecordingRunner {
+    let runner = RecordingRunner::default();
+    runner.respond(&format!("git -C {} rev-list --count @{{upstream}}..{rev}", dir.display()), out);
+    runner
+}
+
+#[test]
+fn a_checkout_ahead_of_its_upstream_gets_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let runner = upstream(dir.path(), "HEAD", ok("2\n"));
+    let warning = fspec_remote::unpushed_warning(&runner, dir.path(), None).unwrap();
+    assert!(warning.starts_with("fspec: warning: HEAD has 2 commits") && warning.contains("push them"), "{warning}");
+    assert!(!warning.contains('\n'), "{warning}");
+
+    let runner = upstream(dir.path(), "abc123", ok("1\n"));
+    let warning = fspec_remote::unpushed_warning(&runner, dir.path(), Some("abc123")).unwrap();
+    assert!(warning.contains("abc123 has 1 commit its upstream"), "{warning}");
+}
+
+#[test]
+fn a_checkout_level_with_its_upstream_is_silent() {
+    let dir = tempfile::tempdir().unwrap();
+    let runner = upstream(dir.path(), "HEAD", ok("0\n"));
+    assert_eq!(fspec_remote::unpushed_warning(&runner, dir.path(), None), None);
+}
+
+#[test]
+fn no_upstream_detached_head_or_no_repo_is_silent() {
+    let dir = tempfile::tempdir().unwrap();
+    let failed = Output { status: 128, stdout: String::new(), stderr: "fatal: no upstream configured".into() };
+    let runner = upstream(dir.path(), "HEAD", failed);
+    assert_eq!(fspec_remote::unpushed_warning(&runner, dir.path(), None), None);
+    assert_eq!(fspec_remote::unpushed(&runner, dir.path(), "HEAD").unwrap(), 0);
+}
+
 #[test]
 fn a_snapshot_ships_whole_under_its_commit_without_asking_git() {
     let (dir, runner) = fixture(" M spec.star\n");

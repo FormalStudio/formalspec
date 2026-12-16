@@ -77,6 +77,19 @@ pub fn git_rev(spec_dir: &Path, rev: &str) -> Cmd {
         .arg(format!("{rev}^{{commit}}"))
 }
 
+/// The commits of `rev` the current branch's upstream does not have, counted from the last fetch.
+/// Fails when the branch has no upstream, HEAD is detached or `spec_dir` is not in a git repo.
+pub fn git_unpushed(spec_dir: &Path, rev: &str) -> Cmd {
+    Cmd::new("git")
+        .arg("-C")
+        .arg(spec_dir.display().to_string())
+        .args(["rev-list", "--count"])
+        .arg(format!("@{{upstream}}..{rev}"))
+        // A partial clone would fetch missing objects from its promisor remote, and could prompt.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+}
+
 /// Run in the spec dir, `git archive` holds only that directory, at paths relative to it.
 pub fn git_archive(spec_dir: &Path, commit: &str, archive: &Path) -> Cmd {
     Cmd::new("git")

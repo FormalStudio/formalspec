@@ -190,6 +190,34 @@ pub fn snapshot(runner: &dyn Runner, spec_dir: &Path, rev: &str, cache: &Path) -
     Ok(Snapshot { dir, commit })
 }
 
+/// How many commits of `rev` the spec checkout's upstream lacks, going by the last fetch (no
+/// network). 0 when there is nothing to compare against: no upstream, a detached HEAD, or a spec
+/// outside git, which is how a test VM's spec and a `--rev` snapshot look.
+pub fn unpushed(runner: &dyn Runner, spec_dir: &Path, rev: &str) -> Result<usize> {
+    let out = runner.run(&cmd::git_unpushed(spec_dir, rev))?;
+    if out.status != 0 {
+        return Ok(0);
+    }
+    Ok(out.stdout.trim().parse().unwrap_or(0))
+}
+
+fn unpushed_text(rev: &str, n: usize) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    format!("{rev} has {n} commit{s} its upstream does not have (as last fetched)")
+}
+
+/// The stderr line for a plan or apply of `rev` (HEAD by default) that holds unpushed commits:
+/// a host that applies a commit no other machine can fetch drifts from the rest, and their next
+/// plan reads what it added as removals. Never an error.
+pub fn unpushed_warning(runner: &dyn Runner, spec_dir: &Path, rev: Option<&str>) -> Option<String> {
+    let rev = rev.unwrap_or("HEAD");
+    let n = unpushed(runner, spec_dir, rev).ok().filter(|n| *n > 0)?;
+    Some(format!(
+        "fspec: warning: {}; push them so other hosts do not plan those changes as removals",
+        unpushed_text(rev, n)
+    ))
+}
+
 /// `<cache>/rev`, where [`snapshot`]s go.
 pub fn snapshots() -> Option<PathBuf> {
     Some(fspec_core::lock::cache_dir()?.join("rev"))

@@ -2603,7 +2603,12 @@ through the `Runner`:
 2. Refuse a dirty spec tree. Hosts that apply the same commit end up with the
    same software, so uncommitted changes under the spec directory stop the
    apply unless `--dirty` or `--rev` is passed. With `--rev`, the spec is a
-   snapshot of that commit and git is not asked about the working tree.
+   snapshot of that commit and git is not asked about the working tree. A
+   `HEAD` (or `--rev`) with commits its branch's upstream lacks, as last
+   fetched, only prints a warning on stderr, for `plan` and `apply` alike:
+   a host that applies a commit no other machine has makes their next plan
+   remove what it added. No upstream, a detached HEAD or a spec outside git
+   print nothing.
 3. Ship: `git ls-files` in the spec directory plus `fspec.lock` go through
    `tar` and ssh into `~/.cache/fspec/spec/<commit>/` on the remote. A dirty
    tree also ships its untracked files that git does not ignore, and lands in

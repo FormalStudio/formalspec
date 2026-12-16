@@ -148,6 +148,9 @@ fspec apply --host server --dirty
 Use it for experiments. Two hosts that apply the same commit end up with the same software; a
 dirty apply breaks that link, so commit once the change works.
 
+Commits your branch has and its upstream does not (as of the last fetch) are no obstacle, but
+`fspec plan` and `fspec apply` print a warning for them: push, or other hosts will plan what those commits added as removals.
+
 ## Apply a commit while others edit
 
 When someone else (a person, or another agent) has uncommitted edits in the same spec checkout,
