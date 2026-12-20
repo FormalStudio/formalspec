@@ -779,15 +779,19 @@ fn a_job_that_recovered_before_the_commit_is_left_alone() {
 
 #[test]
 fn an_agent_of_an_account_nobody_is_logged_in_to_waits_for_its_login() {
-    let (w, l) = (World::darwin(), Launchd::default());
-    let cx = cx(&w, &l, Scope::User);
-    let want = [desired(agent())];
-    apply_scope(&cx, &[&LaunchdBackend], &want).unwrap();
-    assert!(w.paths.home.join("Library/LaunchAgents/fspec.syncthing.plist").exists());
-    assert!(l.s.lock().unwrap().loads.is_empty());
-    // Not loaded is not drift: the next login loads it.
-    let state = State::load(&cx.state_dir().join("state.json")).unwrap();
-    assert!(plan_scope(&cx, &[&LaunchdBackend], &want, &state).unwrap().changes.is_empty());
+    // 112 is an unknown uid's domain; an account that exists and has no session answers 125.
+    for code in [None, Some(125)] {
+        let (w, l) = (World::darwin(), Launchd::default());
+        (l.s.lock().unwrap().print_fails, l.s.lock().unwrap().domain_fails) = (code, code);
+        let cx = cx(&w, &l, Scope::User);
+        let want = [desired(agent())];
+        apply_scope(&cx, &[&LaunchdBackend], &want).unwrap();
+        assert!(w.paths.home.join("Library/LaunchAgents/fspec.syncthing.plist").exists());
+        assert!(l.s.lock().unwrap().loads.is_empty());
+        // Not loaded is not drift: the next login loads it.
+        let state = State::load(&cx.state_dir().join("state.json")).unwrap();
+        assert!(plan_scope(&cx, &[&LaunchdBackend], &want, &state).unwrap().changes.is_empty());
+    }
 }
 
 #[test]

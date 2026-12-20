@@ -354,7 +354,7 @@ fn session(cx: &Cx, r: &Resource) -> Result<bool> {
     let out = cx.runner.run(&Cmd::new("launchctl").args(["print", &domain]))?;
     match out.status {
         0 => Ok(true),
-        reload::NO_DOMAIN | 113 => Ok(false),
+        reload::NO_DOMAIN | reload::NO_SESSION | 113 => Ok(false),
         s => bail!("`launchctl print {domain}` exited {s}: {}", reload::first_line(&out)),
     }
 }

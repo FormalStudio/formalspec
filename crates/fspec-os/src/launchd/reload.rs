@@ -17,6 +17,8 @@ use fspec_core::runner::{Cmd, Output, Runner};
 const NOT_FOUND: i32 = 113;
 const NOT_LOADED: i32 = 3;
 pub(super) const NO_DOMAIN: i32 = 112;
+/// `print` of `gui/<uid>`, or of a job in it, for an account that exists and has no GUI session.
+pub(super) const NO_SESSION: i32 = 125;
 /// What `bootstrap` returns while the old registration is still there (5, EIO, which macOS 27
 /// gives until the job has exited) or going (36, EINPROGRESS; 37, EALREADY).
 const TRANSIENT: [i32; 3] = [5, 36, 37];
@@ -82,7 +84,7 @@ pub(super) fn probe(runner: &dyn Runner, target: &str) -> Result<Probe> {
         0 if out.stdout.contains(" = {") => Probe::Loaded(out.stdout),
         0 => Probe::Unknown,
         NOT_FOUND => Probe::Missing,
-        NO_DOMAIN => Probe::NoDomain,
+        NO_DOMAIN | NO_SESSION => Probe::NoDomain,
         s => bail!("`launchctl print {target}` exited {s}: {}", first_line(&out)),
     })
 }
