@@ -2548,10 +2548,13 @@ any backend runs; an apply does so before it takes its place in the queue. A
 spec that fails to evaluate on another revision than the lock's (it uses a
 builtin or field this engine lacks) hands over from `fspec.lock` alone and this
 machine's platform, to an installed or CI-built locked engine; building one
-needs the host's builders from the spec, so without either the error stands. It
-leads with the revision mismatch and names `fspec apply --host` from a machine
-on the locked engine as the way to upgrade an fspec from before this. A spec
-that evaluates but does not declare this machine never installs its engine. On another revision it hands the same
+needs the host's builders from the spec, so without either the error stands.
+Such a spec has not shown that it declares this machine, so this handoff also
+needs the checkout's history to hold the spec commit a scope's state file here
+recorded from its last apply; a checkout that is not this machine's spec, or a
+host whose applies recorded no commit (a dirty or unversioned tree), keeps the
+error. The error leads with the revision mismatch and names `fspec apply --host`
+from a machine on the locked engine as the way to upgrade. On another revision it hands the same
 command to the locked engine once: the installed `/usr/local/bin/fspec` when
 that is the locked one, otherwise a pulled or built copy, which is installed to
 `/usr/local/bin/fspec` with sudo first, as a remote apply installs it. The system

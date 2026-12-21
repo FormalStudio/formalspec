@@ -76,8 +76,9 @@ with an older fspec gets the locked one installed over ssh before the apply, onc
 it and `fspec update --cache` recorded it. Without that build the locked revision is built on the
 host's builders, or the host itself when it names none. A stale revision upgrades even when its
 schema number already matches. A direct local plan or apply on another revision than the lock
-hands the command to the locked engine, installing it to `/usr/local/bin/fspec` first, also when
-the spec uses a builtin or field this fspec does not know and fails to evaluate here. On a Mac, which has no `fspec` package, it stays there; on Linux
+hands the command to the locked engine, installing it to `/usr/local/bin/fspec` first. A spec
+using a builtin or field this fspec does not know fails to evaluate here; it still hands over
+when the checkout holds the spec commit this machine last applied. On a Mac, which has no `fspec` package, it stays there; on Linux
 the next apply links that path to the package again. When the spec fails to evaluate on another
 revision than the lock's, the error says so first. An fspec too old to hand over before
 evaluating gets the locked one from `fspec apply --host <it>` run on a machine that has it.

@@ -40,12 +40,31 @@ pub fn run(
 
 /// [`run`] for a spec this engine failed to evaluate, from the lock alone, for this machine's
 /// platform: a spec using a builtin or field this engine lacks never reaches the handoff after
-/// evaluation.
-/// Building the locked engine needs the host's builders from the spec, so without an installed
-/// one or a CI build this hands over nothing and leaves that to [`run`].
-pub fn early(runner: &dyn Runner, paths: &Paths, spec_dir: &Path, args: &[String]) -> Result<Option<i32>> {
+/// evaluation. Building the locked engine needs the host's builders from the spec, so without an
+/// installed one or a CI build this hands over nothing. A spec that did not evaluate has not
+/// shown it declares this machine, so it hands over only when `checkout` holds a spec commit
+/// this machine applied.
+pub fn early(
+    runner: &dyn Runner,
+    paths: &Paths,
+    checkout: &Path,
+    spec_dir: &Path,
+    args: &[String],
+) -> Result<Option<i32>> {
+    if !applied_here(runner, paths, checkout) {
+        return Ok(None);
+    }
     let (platform, _) = fspec_core::Facts::probe_local();
     resolve(runner, paths, spec_dir, &platform, None, args, false)
+}
+
+/// Whether `checkout`'s history holds the spec commit a scope's last apply recorded here. The
+/// state files are this machine's, so a checkout cannot vouch for itself.
+fn applied_here(runner: &dyn Runner, paths: &Paths, checkout: &Path) -> bool {
+    [paths.system_state_dir(), paths.user_state_dir()]
+        .iter()
+        .filter_map(|dir| fspec_core::State::rev_at(&dir.join("state.json")))
+        .any(|rev| runner.run(&fspec_remote::cmd::git_contains(checkout, &rev, "HEAD")).is_ok_and(|o| o.status == 0))
 }
 
 fn resolve(
@@ -213,6 +232,26 @@ mod tests {
         assert!(note.contains("340bc3c4dfac") && note.contains("be2ba3fa1d8a"), "{note}");
         assert!(note.contains("fspec apply --host"), "{note}");
         assert!(stale_note("same", "same").is_none());
+    }
+
+    #[test]
+    fn only_a_checkout_holding_an_applied_commit_hands_over_before_evaluating() {
+        use fspec_core::runner::{Output, RecordingRunner};
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::new(root.path().into(), root.path().join("home"));
+        let checkout = Path::new("/spec");
+        let runner = RecordingRunner::default();
+        assert!(!applied_here(&runner, &paths, checkout), "no state file, no applied commit");
+        assert!(runner.lines().is_empty());
+
+        let state = paths.system_state_dir();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("state.json"), r#"{"rev": "abc"}"#).unwrap();
+        runner.respond("git -C /spec merge-base --is-ancestor abc HEAD", Output { status: 1, ..Output::default() });
+        assert!(!applied_here(&runner, &paths, checkout));
+        let runner = RecordingRunner::default();
+        assert!(applied_here(&runner, &paths, checkout));
+        assert_eq!(runner.lines(), ["git -C /spec merge-base --is-ancestor abc HEAD"]);
     }
 
     #[test]

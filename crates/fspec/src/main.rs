@@ -2434,8 +2434,7 @@ fn names_this_machine(host: Option<&str>) -> bool {
 
 /// Evaluate the spec, and when that fails and `early` says the command is for this machine, hand
 /// it to the locked engine, which may know a builtin or field this one does not. A spec that
-/// evaluates goes through the usual handoff after `named` has found this machine in it, so a
-/// checkout that does not declare it never installs its locked engine.
+/// evaluates goes through the usual handoff after `named` has found this machine in it.
 fn evaluate_or_hand_over(
     paths: &Paths,
     spec_path: &Path,
@@ -2447,7 +2446,8 @@ fn evaluate_or_hand_over(
         spec => return spec,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(code) = bootstrap::early(&LiveRunner, paths, &spec_dir()?, &args)? {
+    let checkout = spec_path.parent().context("spec has no parent directory")?;
+    if let Some(code) = bootstrap::early(&LiveRunner, paths, checkout, &spec_dir()?, &args)? {
         std::process::exit(code);
     }
     Err(err)
