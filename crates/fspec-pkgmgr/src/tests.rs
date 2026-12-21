@@ -3,6 +3,7 @@ use std::fs;
 use fspec_core::apply::{Backend, Cx, apply_scope, plan_scope, state_dir};
 use fspec_core::facts::Facts;
 use fspec_core::fetch::MapFetch;
+use fspec_core::journal::Journal;
 use fspec_core::lock::{Artifact, Lock, LockedPkg, LockedZypper};
 use fspec_core::plan::{Action, Plan};
 use fspec_core::resource::{Desired, Distro, Image, Resource, Scope, System};
@@ -2357,11 +2358,37 @@ fn aurora_installs_the_x86_64_ref_of_a_flatpak_under_fex_and_moves_to_the_arm_on
 }
 
 #[test]
-fn aurora_keeps_what_fex_needs_when_no_package_needs_it_any_more() {
+fn aurora_never_removes_a_package_of_its_repo() {
     let w = aurora();
-    w.apply(Scope::System, &[aurora_res(&["fex-emu"])]).unwrap();
+    w.apply(Scope::System, &[aurora_res(&["mesa-aurora", "upower-aurora", "htop"])]).unwrap();
     w.take();
-    w.answer("pacman -Q fex-emu", 0, "fex-emu 2610-2\n");
+    w.answer("pacman -Q", 0, "mesa-aurora 1:27.0-1\nupower-aurora 1.91-8\nhtop 3.4.1-1\n");
+    w.answer("pacman -Q mesa-aurora", 0, "mesa-aurora 1:27.0-1\n");
+    w.answer("pacman -Q upower-aurora", 0, "upower-aurora 1.91-8\n");
+    w.answer("pacman -Q htop", 0, "htop 3.4.1-1\n");
     w.apply(Scope::System, &[aurora_res(&[])]).unwrap();
+    assert_eq!(pacman_changes(&w), ["pacman -R --noconfirm htop"]);
+
+    // Negated: refused by the plan, and kept by the removal ahead of a conflicting install.
+    let plan = w.plan(Scope::System, &[aurora_res(&["!mesa-aurora", "mesa-git"])]).unwrap();
+    assert!(plan.unsupported[0].contains("`!mesa-aurora` would remove a package of Aurora's repo"), "{plan}");
+    w.take();
+    let mut journal = Journal::begin(&state_dir(&w.paths, Scope::System), 9).unwrap();
+    let names = |n: &[&str]| n.iter().map(ToString::to_string).collect::<Vec<_>>();
+    for adds in [&["mesa-git"][..], &[]] {
+        let gone = names(&["mesa-aurora", "htop"]);
+        crate::pacman::remove_negated(&w.cx(Scope::System), &mut journal, &gone, &names(adds)).unwrap();
+        let removed = pacman_changes(&w).remove(0);
+        assert!(removed.starts_with("pacman -R") && removed.ends_with("--noconfirm htop"), "{removed}");
+    }
+}
+
+#[test]
+fn aurora_installs_no_stock_name_when_its_repo_cannot_be_listed() {
+    let w = aurora();
+    w.answer("pacman -Q mesa", 1, "");
+    w.answer("pacman -Slq aurora", 1, "");
+    let err = w.apply(Scope::System, &[aurora_res(&["mesa"])]).unwrap_err();
+    assert!(format!("{err:#}").contains("pacman -Slq aurora"), "{err:#}");
     assert_eq!(pacman_changes(&w), Vec::<String>::new());
 }

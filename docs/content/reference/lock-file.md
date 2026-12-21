@@ -37,6 +37,7 @@ bins = ["ripgrep-15.2.0-aarch64-apple-darwin/rg"]
 | `parts` | For `pkg(parts = ...)`: an artifact per path |
 | `<platform>` | One artifact per platform a host declares, or `any` for platform-independent ones (npm tarballs, Flatpak commits, a Mac app from an appcast or a URL) |
 | `aarch64-linux-fex` | The x86_64 artifact a Mac on Aurora Silicon runs under FEX, because there is no ARM one |
+| `aarch64-linux-aurora` | The ARM build such a Mac installs in place of the x86_64 file the spec names. Other ARM hosts use their own artifact |
 
 Each artifact has some of these keys:
 
@@ -50,7 +51,9 @@ Each artifact has some of these keys:
 | `bins` | Executables inside the artifact, relative to its root. `<command>=<path>` names a command differently |
 | `requirements` | For `pypi(...)`: the hashed requirement lines uv compiled |
 | `elf` | On Aurora Silicon: what the package's programs were built for, read from the file: `aarch64`, `x86_64`, or `none` for scripts and data |
+| `elf_of` | On Aurora Silicon: which `bins`, `links` and `build` that was read for, eight hex digits |
 | `fex` | On Aurora Silicon: why this artifact runs under FEX |
+| `parts` | On Aurora Silicon: the ARM builds of the package's `parts` that go with this artifact, for the ones whose URL is x86_64 |
 
 A package with patches that no longer hash to `patches` is refused with
 `patches changed, run fspec update`.

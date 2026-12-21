@@ -560,14 +560,16 @@ pub fn locked_for<'a>(dev: &'a Dev, lock: &'a Lock, manager: &str) -> Vec<(Strin
         .collect()
 }
 
-/// What a missing dependency is installed with on this machine.
-pub fn install_hint(manager: &str, pkgs: &[String]) -> String {
+/// What a missing dependency is installed with on a machine with `hardware`
+/// ([`fspec_core::aurora::probe`]). Aurora's packages only work at the versions its repo ships together.
+pub fn install_hint(manager: &str, hardware: Option<&str>, pkgs: &[String]) -> String {
     let quoted: Vec<String> =
         pkgs.iter().map(|p| if p.contains(['(', ')']) { format!("'{p}'") } else { p.clone() }).collect();
     let cmd = match manager {
         "apt" => "sudo apt-get install",
         "dnf" => "sudo dnf install",
         "zypper" => "sudo zypper install",
+        "pacman" if hardware == Some(fspec_core::aurora::HARDWARE) => "sudo pacman -Syu",
         "pacman" => "sudo pacman -S",
         "xbps" => "sudo xbps-install",
         "moss" => "sudo moss install",
@@ -720,7 +722,9 @@ mod tests {
         assert_eq!(capability("dnf", &want(Kind::Lib, "gtk4")), "pkgconfig(gtk4)");
         assert_eq!(capability("dnf", &want(Kind::Bin, "cmake")), "/usr/bin/cmake");
         assert_eq!(capability("moss", &want(Kind::Bin, "cmake")), "binary(cmake)");
-        assert_eq!(install_hint("dnf", &["pkgconfig(gtk4)".into()]), "sudo dnf install 'pkgconfig(gtk4)'");
+        assert_eq!(install_hint("dnf", None, &["pkgconfig(gtk4)".into()]), "sudo dnf install 'pkgconfig(gtk4)'");
+        assert_eq!(install_hint("pacman", None, &["gtk4".into()]), "sudo pacman -S gtk4");
+        assert_eq!(install_hint("pacman", Some("aurora-silicon"), &["gtk4".into()]), "sudo pacman -Syu gtk4");
         assert_eq!(brew_guesses("dbus-1"), ["dbus-1", "dbus", "dbus1"]);
         assert_eq!(brew_guesses("gtk+-3.0"), ["gtk+-3.0", "gtk+", "gtk+3"]);
         assert_eq!(regex_escape("gtk+-3.0"), "gtk\\+-3\\.0");

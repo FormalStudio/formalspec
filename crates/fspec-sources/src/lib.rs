@@ -46,9 +46,11 @@ pub struct Cx<'a> {
     pub(crate) registry: OnceLock<aqua::Registry>,
     /// Every name in an Aurora host's pacman repos, read once per update, or why it could not be.
     pub(crate) aurora: OnceLock<Result<BTreeSet<String>, String>>,
-    /// What each artifact an Aurora host may run was built for, by hash: read by this update, or
-    /// recorded in the lock it started from.
-    pub(crate) known: Mutex<BTreeMap<String, fspec_store::fex::Machine>>,
+    /// What each artifact an Aurora host may run was built for: read by this update, or recorded in
+    /// the lock it started from.
+    pub(crate) known: Mutex<BTreeMap<fex::Read, fspec_store::fex::Machine>>,
+    /// The GitHub releases this update resolved to.
+    pub(crate) releases: Mutex<Vec<github::Release>>,
     /// The catalogs an unresolved name is searched in for suggestions; `None` suggests nothing.
     pub catalog: Option<catalog::Catalog>,
 }
@@ -64,6 +66,7 @@ impl<'a> Cx<'a> {
             registry: OnceLock::new(),
             aurora: OnceLock::new(),
             known: Mutex::default(),
+            releases: Mutex::default(),
             catalog: None,
         }
     }
@@ -123,9 +126,7 @@ pub fn resolve_from(
         ));
     }
     let result = match (repos, &pkg.source) {
-        (PacmanRepos::Aurora, s) if fex::concerns(s) || pkg.fex == Some(true) => {
-            fex::resolve(pkg, cutoff, cx, &mut locked)
-        }
+        (PacmanRepos::Aurora, s) if fex::concerns(s) || pkg.fex => fex::resolve(pkg, cutoff, cx, &mut locked),
         _ => by_source(pkg, platforms, cutoff, repos, cx, &mut locked),
     };
     result.map_err(|e| match e.downcast_ref::<aqua::NotFound>().and_then(|nf| catalog::suggest(&nf.0, cx)) {

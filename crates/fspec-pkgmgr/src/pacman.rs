@@ -9,6 +9,7 @@ use fspec_core::cachyos::{KEY, KEYSERVER, PACMAN_CONF, pacman_conf, repos};
 use fspec_core::journal::{Journal, Undo};
 use fspec_core::runner::Cmd;
 
+use crate::aurora;
 use crate::family::Family;
 use crate::pkgs::{install, live_versions, reinstall_cmds};
 
@@ -67,7 +68,7 @@ pub(crate) fn configure(cx: &Cx, journal: &mut Journal, march: Option<&str>) -> 
 /// removal keeps pacman's dependency check and is undone with the rest of the apply.
 pub(crate) fn remove_negated(cx: &Cx, journal: &mut Journal, gone: &[String], adds: &[String]) -> Result<()> {
     let live = live_versions(cx, Family::Pacman, gone)?;
-    let installed: Vec<String> = gone.iter().filter(|n| live.contains_key(*n)).cloned().collect();
+    let installed = aurora::removable(cx, gone.iter().filter(|n| live.contains_key(*n)).cloned().collect())?;
     if adds.is_empty() {
         if installed.is_empty() {
             return Ok(());

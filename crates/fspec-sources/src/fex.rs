@@ -11,7 +11,7 @@ use fspec_core::lock::{Artifact, Lock, LockedPkg};
 use fspec_core::resource::{Pkg, Source};
 use fspec_core::{fex, lock};
 use fspec_store::archive;
-use fspec_store::fex::{Machine, classify};
+use fspec_store::fex::{Machine, classify, inputs};
 
 use crate::github::{self, sibling};
 use crate::{Cx, PacmanRepos, by_source};
@@ -31,10 +31,16 @@ impl fmt::Display for NoBuild {
 
 impl std::error::Error for NoBuild {}
 
-/// What earlier updates read from each artifact, by hash.
-pub(crate) fn known(old: &Lock) -> BTreeMap<String, Machine> {
+/// What [`classify`] judged: a download by hash, the commands its artifact names, and the package's
+/// own choice among them.
+pub(crate) type Read = (String, Vec<String>, Option<String>);
+
+/// What earlier updates read from each artifact.
+pub(crate) fn known(old: &Lock) -> BTreeMap<Read, Machine> {
     let artifacts = old.pkg.iter().flat_map(|p| p.artifacts.values());
-    artifacts.filter_map(|a| Some((a.hash.clone()?, Machine::parse(a.elf.as_deref()?)?))).collect()
+    let read =
+        |a: &Artifact| Some(((a.hash.clone()?, a.bins.clone(), a.elf_of.clone()), Machine::parse(a.elf.as_deref()?)?));
+    artifacts.filter_map(read).collect()
 }
 
 /// Whether an Aurora host resolves `source` apart from the other hosts.
@@ -53,7 +59,7 @@ fn one(pkg: &Pkg, platform: &str, cutoff: Option<i64>, cx: &Cx, out: &LockedPkg)
 /// [`by_source`] for an Aurora host.
 pub(crate) fn resolve(pkg: &Pkg, cutoff: Option<i64>, cx: &Cx, out: &mut LockedPkg) -> Result<()> {
     if !fex::applies(&pkg.source) {
-        if pkg.fex == Some(true) {
+        if pkg.fex {
             bail!(
                 "fex = True is for github, url, aqua, cargo and flatpak packages, whose upstream has an x86_64 build"
             );
@@ -67,16 +73,20 @@ pub(crate) fn resolve(pkg: &Pkg, cutoff: Option<i64>, cx: &Cx, out: &mut LockedP
     if let Source::Flatpak { id, .. } = &pkg.source {
         return flatpak(id.as_deref().unwrap_or(&pkg.name), pkg, cutoff, cx, out);
     }
+    let parts = match pkg.fex {
+        true => Parts::Arm(BTreeMap::new()),
+        false => arm_parts(pkg, cx)?,
+    };
     let mut answer = String::new();
     // The artifact a glob or url names is the same for both platforms.
     let mut named = None;
-    if pkg.fex != Some(true) {
+    if let (false, Parts::Arm(parts)) = (pkg.fex, &parts) {
         match one(pkg, ARM, cutoff, cx, out) {
             Ok((l, a)) if github::names_x86(file(&a)) => named = Some((l, a)),
             Ok((l, a)) => match machine(pkg, &a, cx)? {
                 Machine::X86 => named = Some((l, a)),
                 m => {
-                    native(out, l, a, m, pkg);
+                    native(out, l, a, m, pkg, parts);
                     return Ok(());
                 }
             },
@@ -88,39 +98,66 @@ pub(crate) fn resolve(pkg: &Pkg, cutoff: Option<i64>, cx: &Cx, out: &mut LockedP
     }
     let (l, x86) = match named {
         Some(found) => found,
-        None => one(pkg, X86, cutoff, cx, out).map_err(|e| match pkg.fex {
-            Some(true) => e,
-            _ => e.context(format!("it has no ARM build ({answer}), and no x86_64 one")),
+        None => one(pkg, X86, cutoff, cx, out).map_err(|e| match answer.is_empty() {
+            true => e,
+            false => e.context(format!("it has no ARM build ({answer}), and no x86_64 one")),
         })?,
     };
-    if pkg.fex != Some(true)
-        && let Some(arm) = arm_sibling(pkg, &x86, cx)?
+    if let (false, Parts::Arm(parts), Some(url)) = (pkg.fex, &parts, &x86.url)
+        && let Some(arm) = arm_build(url, cx)?
     {
         let m = machine(pkg, &arm, cx)?;
         if m != Machine::X86 {
-            native(out, l, arm, m, pkg);
+            out.version = l.version;
+            out.artifacts.insert(fex::ARM_KEY.into(), Artifact { parts: parts.clone(), ..judged(arm, m, pkg) });
             return Ok(());
         }
     }
-    match machine(pkg, &x86, cx)? {
-        Machine::X86 => {}
-        _ if pkg.fex == Some(true) => bail!("fex = True, but {} holds no x86_64 program", file(&x86)),
-        m => {
-            native(out, l, x86, m, pkg);
+    let m = machine(pkg, &x86, cx)?;
+    let why = match (&parts, m) {
+        _ if pkg.fex && m != Machine::X86 => bail!("fex = True, but {} holds no x86_64 program", file(&x86)),
+        _ if pkg.fex => ASKED.into(),
+        (Parts::X86(part), Machine::Arm) => {
+            bail!("{} is an ARM program, and its part {part} has only an x86_64 build", file(&x86))
+        }
+        (Parts::X86(part), _) => format!("its part {part} is x86_64, and has no ARM build"),
+        (Parts::Arm(_), Machine::X86) => {
+            format!("{} is x86_64, and {} has no ARM build of it", file(&x86), short(&pkg.source))
+        }
+        (Parts::Arm(parts), _) => {
+            native(out, l, x86, m, pkg, parts);
             return Ok(());
         }
-    }
-    let why = match pkg.fex {
-        Some(true) => ASKED.into(),
-        _ => format!("{} is x86_64, and {} has no ARM build of it", file(&x86), short(&pkg.source)),
     };
-    if pkg.fex == Some(false) {
-        bail!("{why}, while fex = False allows only an ARM one");
-    }
     out.version = l.version;
-    let x86 = Artifact { elf: Some(Machine::X86.name().into()), fex: Some(why), ..x86 };
-    out.artifacts.insert(fex::KEY.into(), x86);
+    out.artifacts.insert(fex::KEY.into(), Artifact { fex: Some(why), ..judged(x86, m, pkg) });
     Ok(())
+}
+
+/// What the `parts` of a package allow: its ARM build, with the ones to swap, or only its x86_64
+/// one, for a part that has no other.
+enum Parts {
+    Arm(BTreeMap<String, Artifact>),
+    X86(String),
+}
+
+/// Looks up each part whose url names x86_64 for ARM. A program and its parts load into each other,
+/// so all of them are ARM's or none is.
+fn arm_parts(pkg: &Pkg, cx: &Cx) -> Result<Parts> {
+    let mut found = BTreeMap::new();
+    for (dest, part) in &pkg.parts {
+        let Source::Url { url } = part else { continue };
+        let names_x86 = arm_urls(url).next().is_some()
+            || github::release_asset(url).is_some_and(|(_, _, name)| github::names_x86(name));
+        if !names_x86 {
+            continue;
+        }
+        match arm_build(url, cx).with_context(|| format!("part {dest}"))? {
+            Some(arm) => found.insert(dest.clone(), arm),
+            None => return Ok(Parts::X86(url.clone())),
+        };
+    }
+    Ok(Parts::Arm(found))
 }
 
 const ASKED: &str = "the spec asks for it with fex = True";
@@ -133,46 +170,52 @@ fn short(source: &Source) -> String {
     }
 }
 
-/// A url's artifact without a program is every host's, as on any other platform.
-fn native(out: &mut LockedPkg, l: LockedPkg, a: Artifact, m: Machine, pkg: &Pkg) {
+/// Locks the source's own artifact as the one to run here. A url's without a program is every
+/// host's, as on any other platform, and one with ARM parts is this host's alone.
+fn native(out: &mut LockedPkg, l: LockedPkg, a: Artifact, m: Machine, pkg: &Pkg, parts: &BTreeMap<String, Artifact>) {
     out.version = l.version;
-    let shared = matches!(&pkg.source, Source::Url { url } if a.url.as_ref() == Some(url)) && m == Machine::None;
-    let (key, elf) = if shared { ("any", None) } else { (ARM, Some(m.name().to_string())) };
-    out.artifacts.insert(key.into(), Artifact { elf, ..a });
+    if !parts.is_empty() {
+        out.artifacts.insert(fex::ARM_KEY.into(), Artifact { parts: parts.clone(), ..judged(a, m, pkg) });
+    } else if matches!(pkg.source, Source::Url { .. }) && m == Machine::None {
+        out.artifacts.insert("any".into(), a);
+    } else {
+        out.artifacts.insert(ARM.into(), judged(a, m, pkg));
+    }
+}
+
+/// `a` with what [`machine`] read from it.
+fn judged(a: Artifact, m: Machine, pkg: &Pkg) -> Artifact {
+    Artifact { elf: Some(m.name().into()), elf_of: inputs(pkg), ..a }
 }
 
 fn file(a: &Artifact) -> &str {
     a.url.as_deref().and_then(|u| u.split(['?', '#']).next()?.rsplit('/').next()).unwrap_or_default()
 }
 
-/// Reads the artifact itself, once per hash.
+/// Reads the artifact itself, once for each choice of commands from it.
 fn machine(pkg: &Pkg, a: &Artifact, cx: &Cx) -> Result<Machine> {
     let (Some(url), Some(hash)) = (&a.url, &a.hash) else { bail!("the source gave no url and hash") };
-    if let Some(m) = cx.known.lock().unwrap().get(hash) {
+    let read: Read = (hash.clone(), a.bins.clone(), inputs(pkg));
+    if let Some(m) = cx.known.lock().unwrap().get(&read) {
         return Ok(*m);
     }
     let body = cx.fetch.get(url)?;
     archive::verify(&body, hash).with_context(|| format!("verifying {url}"))?;
-    let scratch = lock::cache_dir().unwrap_or_else(std::env::temp_dir).join("fex");
+    let scratch = lock::cache_dir().unwrap_or_else(std::env::temp_dir);
     let found = classify(&body, pkg, a, &scratch).with_context(|| format!("reading {url}"))?;
     let found = found.unwrap_or(if github::names_x86(file(a)) { Machine::X86 } else { Machine::None });
-    cx.known.lock().unwrap().insert(hash.clone(), found);
+    cx.known.lock().unwrap().insert(read, found);
     Ok(found)
 }
 
-/// The same file for ARM next to an x86_64 one: the asset of that GitHub release whose name
-/// differs in the architecture only, or the url with the architecture spelled for ARM.
-fn arm_sibling(pkg: &Pkg, x86: &Artifact, cx: &Cx) -> Result<Option<Artifact>> {
-    let Some(url) = &x86.url else { return Ok(None) };
-    // Its parts would stay x86_64.
-    if pkg.parts.values().any(|p| matches!(p, Source::Url { url } if arm_urls(url).next().is_some())) {
-        return Ok(None);
-    }
-    if let Some((repo, tag, name)) = release_asset(url) {
-        let release = match github::release(repo, tag, cx) {
-            Err(e) if is_not_found(&e) => return Ok(None),
-            r => r?,
-        };
+/// The same file for ARM as the x86_64 one at `url`: the asset of that GitHub release whose name
+/// differs in the architecture only, or the url with the architecture spelled for ARM. None when
+/// there is no such file, which a request that failed otherwise does not say.
+fn arm_build(url: &str, cx: &Cx) -> Result<Option<Artifact>> {
+    let unsure =
+        |what: &str| format!("cannot tell whether {what} exists; fex = True takes the x86_64 build without asking");
+    if let Some(release) = github::release_of(url, cx).with_context(|| unsure(&format!("an ARM build of {url}")))? {
+        let name = url.rsplit('/').next().unwrap_or_default();
         return sibling(&release.assets, name).map(|a| github::artifact(a, cx)).transpose();
     }
     for candidate in arm_urls(url) {
@@ -182,22 +225,10 @@ fn arm_sibling(pkg: &Pkg, x86: &Artifact, cx: &Cx) -> Result<Option<Artifact>> {
                 return Ok(Some(Artifact { url: Some(candidate), hash, ..Default::default() }));
             }
             Err(e) if is_not_found(&e) => {}
-            Err(e) => {
-                return Err(e.context(format!(
-                    "cannot tell whether {candidate} exists; fex = True takes the x86_64 build without asking"
-                )));
-            }
+            Err(e) => return Err(e.context(unsure(&candidate))),
         }
     }
     Ok(None)
-}
-
-/// `(owner/repo, tag, asset)` of a GitHub release download.
-fn release_asset(url: &str) -> Option<(&str, &str, &str)> {
-    let path = url.strip_prefix("https://github.com/")?;
-    let (repo, rest) = path.split_once("/releases/download/")?;
-    let (tag, name) = rest.split_once('/')?;
-    Some((repo, tag, name))
 }
 
 /// `url` with each spelling of x86_64 in its path replaced by one of ARM's. None when it has none.
@@ -239,7 +270,7 @@ fn flatpak(id: &str, pkg: &Pkg, cutoff: Option<i64>, cx: &Cx, out: &mut LockedPk
     let explicit = id.split('/').nth(1);
     let mut why = match (explicit, pkg.fex) {
         (Some("x86_64"), _) => Some("the spec names its x86_64 ref".to_string()),
-        (_, Some(true)) => Some(ASKED.to_string()),
+        (_, true) => Some(ASKED.to_string()),
         _ => None,
     };
     if why.is_none() {
@@ -254,9 +285,6 @@ fn flatpak(id: &str, pkg: &Pkg, cutoff: Option<i64>, cx: &Cx, out: &mut LockedPk
         }
     }
     let (l, a) = one(pkg, X86, cutoff, cx, out)?;
-    if pkg.fex == Some(false) {
-        bail!("{}, while fex = False allows only an ARM one", why.unwrap_or_default());
-    }
     out.version = l.version;
     out.artifacts.insert(fex::KEY.into(), Artifact { fex: why, ..a });
     Ok(())
@@ -306,7 +334,7 @@ mod tests {
     #[test]
     fn github_release_urls_split() {
         let url = "https://github.com/NixOS/nixfmt/releases/download/v1.5.0/nixfmt";
-        assert_eq!(release_asset(url), Some(("NixOS/nixfmt", "v1.5.0", "nixfmt")));
-        assert_eq!(release_asset("https://example/releases/download/v1/x"), None);
+        assert_eq!(github::release_asset(url), Some(("NixOS/nixfmt", "v1.5.0", "nixfmt")));
+        assert_eq!(github::release_asset("https://example/releases/download/v1/x"), None);
     }
 }

@@ -60,6 +60,12 @@ fn of_file(path: &Path) -> Option<Machine> {
     of_elf(&head)
 }
 
+/// Of the commands a package links, x86_64 when any of them is: that one needs FEX.
+fn of_commands<'a>(rels: impl Iterator<Item = &'a String>, tree: &Path) -> Machine {
+    rels.filter_map(|rel| of_file(&tree.join(rel)))
+        .fold(Machine::None, |all, m| if all == Machine::X86 { all } else { m })
+}
+
 /// ARM when any of them is: a tree with both picks its own at run time.
 fn of_files(files: impl Iterator<Item = PathBuf>) -> Machine {
     files.filter_map(|f| of_file(&f)).fold(Machine::None, |all, m| if all == Machine::Arm { all } else { m })
@@ -96,34 +102,40 @@ pub fn classify(body: &[u8], p: &Pkg, artifact: &Artifact, scratch: &Path) -> Re
         return Ok(Some(Machine::None));
     }
     let tree = tempdir(scratch)?;
-    archive::unpack(body, &tree.0, &p.name)?;
+    archive::unpack(body, tree.path(), &p.name)?;
     // A `build` moves things around, so what it links is not known yet.
     if deb.is_none()
         && p.build.is_empty()
-        && let Ok(bins) = bins_of(p, artifact, &tree.0)
+        && let Ok(bins) = bins_of(p, artifact, tree.path())
     {
-        let linked = of_files(bins.values().map(|rel| tree.0.join(rel)));
+        let linked = of_commands(bins.values(), tree.path());
         if linked != Machine::None {
             return Ok(Some(linked));
         }
     }
-    Ok(Some(of_files(walk(&tree.0).into_iter())))
+    Ok(Some(of_files(walk(tree.path()).into_iter())))
 }
 
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+/// A new directory under `dir` that only this user can enter, removed when dropped. `dir` can be the
+/// shared temp dir, where a name others can guess could already be theirs.
+fn tempdir(dir: &Path) -> Result<tempfile::TempDir> {
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let private = fs::Permissions::from_mode(0o700);
+    let made = tempfile::Builder::new().prefix("fex-").permissions(private).tempdir_in(dir);
+    made.with_context(|| format!("creating a directory in {}", dir.display()))
 }
 
-fn tempdir(under: &Path) -> Result<Scratch> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = under.join(format!("{}-{n}", std::process::id()));
-    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    Ok(Scratch(dir))
+/// The commands, links and build `classify` reads a package's machine for, besides the artifact's
+/// own: another package can link other programs of the same download.
+pub fn inputs(p: &Pkg) -> Option<String> {
+    let none = p.bins.is_empty() && p.links.is_empty() && p.build.is_empty();
+    (!none).then(|| archive::hash8(&serde_json::json!([p.bins, p.links, p.build]).to_string()))
+}
+
+/// What the launchers of a tree are made from, for its store path: one more alias is another tree.
+pub(crate) fn launchers(p: &Pkg, artifact: &Artifact) -> String {
+    let commands = serde_json::json!([p.bins, p.links, artifact.bins]).to_string();
+    format!("{LAUNCHERS}-{}", archive::hash8(&commands))
 }
 
 /// The `data.tar.*` member of a `.deb`, which is an `ar` archive.
@@ -154,11 +166,10 @@ pub(crate) fn finish(cx: &Cx, p: &Pkg, artifact: &Artifact, dirname: &str, tree:
     }
     let bins = bins_of(p, artifact, tree)?;
     if artifact.fex.is_none() {
-        let machine = of_files(bins.values().map(|rel| tree.join(rel)));
-        let x86 = bins.iter().find(|(_, rel)| of_file(&tree.join(rel)) == Some(Machine::X86));
-        if let (Machine::X86, Some((name, _))) = (machine, x86) {
+        if let Some((name, _)) = bins.iter().find(|(_, rel)| of_file(&tree.join(rel)) == Some(Machine::X86)) {
             bail!(
-                "pkg {}: `{name}` is an x86_64 program, and fspec.lock does not run it under FEX, run fspec update",
+                "pkg {}: `{name}` is an x86_64 program, and fspec.lock does not run it under FEX; run fspec update, or \
+                 leave the command out with bins = [...]",
                 p.name
             );
         }
@@ -181,6 +192,7 @@ pub(crate) fn finish(cx: &Cx, p: &Pkg, artifact: &Artifact, dirname: &str, tree:
     let dir = tree.join(DIR);
     fs::create_dir_all(dir.join(".exec"))?;
     let live = format!("store/{dirname}");
+    // A script gets one too: it can start the x86_64 programs beside it.
     for (name, rel) in bins.iter().filter(|(_, rel)| of_file(&tree.join(rel)) != Some(Machine::Arm)) {
         // A program that acts on the name it runs as gets that name.
         let start = if rel.rsplit('/').next() == Some(name) {
@@ -214,4 +226,18 @@ pub(crate) fn through_launchers(bins: BTreeMap<String, String>, tree: &Path) -> 
             (name, rel)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_download_is_unpacked_where_nobody_else_can_reach_it() {
+        let shared = tempfile::tempdir().unwrap();
+        let (a, b) = (tempdir(shared.path()).unwrap(), tempdir(shared.path()).unwrap());
+        assert_eq!(fs::metadata(a.path()).unwrap().permissions().mode() & 0o777, 0o700);
+        let name = a.path().file_name().unwrap().to_string_lossy().into_owned();
+        assert!(a.path() != b.path() && !name.contains(&std::process::id().to_string()), "{name}");
+    }
 }

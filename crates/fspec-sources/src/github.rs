@@ -66,6 +66,12 @@ pub fn pick_release(
     asset: Option<&str>,
     cx: &Cx,
 ) -> Result<Release> {
+    let release = newest(repo, cutoff, prefix, asset, cx)?;
+    cx.releases.lock().unwrap().push(release.clone());
+    Ok(release)
+}
+
+fn newest(repo: &str, cutoff: Option<i64>, prefix: Option<&str>, asset: Option<&str>, cx: &Cx) -> Result<Release> {
     let has_asset = |r: &Release| asset.is_none_or(|g| r.assets.iter().any(|a| glob_match(g, &a.name)));
     let mut latest = None;
     if cutoff.is_none() && prefix.is_none() {
@@ -97,9 +103,30 @@ pub fn pick_release(
     })
 }
 
-pub(crate) fn release(repo: &str, tag: &str, cx: &Cx) -> Result<Release> {
+fn release(repo: &str, tag: &str, cx: &Cx) -> Result<Release> {
     let url = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
-    serde_json::from_value(cx.fetch.get_json(&url)?).with_context(|| format!("parsing {url}"))
+    let release: Release =
+        serde_json::from_value(cx.fetch.get_json(&url)?).with_context(|| format!("parsing {url}"))?;
+    cx.releases.lock().unwrap().push(release.clone());
+    Ok(release)
+}
+
+/// `(owner/repo, tag, asset)` of a GitHub release download.
+pub(crate) fn release_asset(url: &str) -> Option<(&str, &str, &str)> {
+    let path = url.strip_prefix("https://github.com/")?;
+    let (repo, rest) = path.split_once("/releases/download/")?;
+    let (tag, name) = rest.split_once('/')?;
+    Some((repo, tag, name))
+}
+
+/// The release the download `url` is in, as this update read it, else asked for by its tag. None
+/// for a url that is no release download.
+pub(crate) fn release_of(url: &str, cx: &Cx) -> Result<Option<Release>> {
+    let has = |r: &&Release| r.assets.iter().any(|a| a.browser_download_url == url);
+    if let Some(read) = cx.releases.lock().unwrap().iter().find(has) {
+        return Ok(Some(read.clone()));
+    }
+    release_asset(url).map(|(repo, tag, _)| release(repo, tag, cx)).transpose()
 }
 
 /// The release a crate version was tagged as (`1.2.3`, `v1.2.3`, `name-v1.2.3`).

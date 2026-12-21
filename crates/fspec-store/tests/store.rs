@@ -17,12 +17,17 @@ use serde_json::json;
 const PLATFORM: &str = "aarch64-darwin";
 
 fn tgz(files: &[(&str, &str, u32)]) -> Vec<u8> {
+    let files: Vec<_> = files.iter().map(|(path, content, mode)| (*path, content.as_bytes(), *mode)).collect();
+    tgz_bytes(&files)
+}
+
+fn tgz_bytes(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
     let mut tar = tar::Builder::new(Vec::new());
     for (path, content, mode) in files {
         let mut h = tar::Header::new_gnu();
         h.set_size(content.len() as u64);
         h.set_mode(*mode);
-        tar.append_data(&mut h, path, content.as_bytes()).unwrap();
+        tar.append_data(&mut h, path, *content).unwrap();
     }
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     gz.write_all(&tar.into_inner().unwrap()).unwrap();
@@ -1168,6 +1173,60 @@ fn an_x86_64_package_starts_through_a_launcher_with_4k_pages() {
     w.lock.pkg[0].artifacts.remove(fspec_core::fex::KEY);
     w.apply(&[aqua("tool")]).unwrap();
     assert_eq!(w.run("tool"), "native");
+}
+
+#[test]
+fn a_new_alias_of_an_x86_64_command_gets_a_launcher() {
+    let mut w = aurora_world();
+    lock_on_aurora(&mut w, tgz(&[("a", &elf('\x3e'), 0o755), ("b", &elf('\x3e'), 0o755)]), true);
+    let launcher = |w: &World| fs::read_to_string(w.root().join("current/bin/alias")).unwrap();
+    w.apply(&[aqua("tool")]).unwrap();
+    for target in ["a", "b"] {
+        w.apply(&[with_fields(aqua("tool"), json!({"links": {"alias": target}}))]).unwrap();
+        assert!(launcher(&w).contains("/usr/bin/userpages 4k"));
+        let started = fs::canonicalize(w.root().join("current/pkgs/tool/.fspec-fex/.exec/alias")).unwrap();
+        assert!(started.ends_with(target), "{}", started.display());
+    }
+}
+
+#[test]
+fn only_the_x86_64_commands_of_a_mixed_package_get_a_launcher() {
+    let mut w = aurora_world();
+    let arm = [b"\x7fELF\x02\x01\x01".as_slice(), &[0; 11], &[183, 0], &[0; 44]].concat();
+    let body = tgz_bytes(&[("arm", &arm, 0o755), ("x86", elf('\x3e').as_bytes(), 0o755)]);
+    lock_on_aurora(&mut w, body.clone(), true);
+    w.apply(&[aqua("tool")]).unwrap();
+    let linked = |name: &str| fs::read(w.root().join("current/bin").join(name)).unwrap();
+    assert_eq!(linked("arm"), arm);
+    assert!(linked("x86").starts_with(b"#!/bin/sh\n"));
+
+    let mut w = aurora_world();
+    lock_on_aurora(&mut w, body, false);
+    let err = w.apply(&[aqua("tool")]).unwrap_err();
+    assert!(format!("{err:#}").contains("`x86` is an x86_64 program"), "{err:#}");
+}
+
+#[test]
+fn an_arm_build_brings_its_own_parts() {
+    let mut w = aurora_world();
+    let (main, part, arm_part) = ("https://e/x64/app.tgz", "https://e/x64/mod.tgz", "https://e/arm64/mod.tgz");
+    let body = tgz(&[("app/run", "#!/bin/sh\n", 0o755)]);
+    let module = |text: &str| tgz(&[("index.js", text, 0o644)]);
+    let locked_part =
+        |url: &str, body: &[u8]| Artifact { url: Some(url.into()), hash: Some(sri_sha256(body)), ..Default::default() };
+    let mut l = locked("app", &format!("url:{main}"), "1", main, &body);
+    let mut a = l.artifacts.remove(PLATFORM).unwrap();
+    a.parts.insert("mod".into(), locked_part(arm_part, &module("arm")));
+    l.artifacts.insert(fspec_core::fex::ARM_KEY.into(), a);
+    l.parts.insert("mod".into(), locked_part(part, &module("x86")));
+    w.lock.upsert(l);
+    w.fetch = MapFetch::default().with(main, body).with(arm_part, module("arm"));
+    w.apply(&[with_fields(
+        pkg("app", json!({"kind": "url", "url": main}), "pinned"),
+        json!({"parts": {"mod": {"kind": "url", "url": part}}}),
+    )])
+    .unwrap();
+    assert_eq!(fs::read_to_string(w.root().join("current/pkgs/app/app/mod/index.js")).unwrap(), "arm");
 }
 
 #[test]

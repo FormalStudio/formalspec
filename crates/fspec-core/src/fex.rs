@@ -9,6 +9,10 @@ use crate::resource::{Desired, Pkg, Resource, Scope, Source};
 /// not on Aurora never installs it, and from `x86_64-linux`, which other hosts share.
 pub const KEY: &str = "aarch64-linux-fex";
 
+/// The lock key of an ARM build that stands in for the x86_64 file the spec names. Another ARM
+/// host does not make that swap, so it keeps what it declared.
+pub const ARM_KEY: &str = "aarch64-linux-aurora";
+
 /// Starts a program in a process tree with 4 KiB pages. The session has 16 KiB ones, with which
 /// FEX starts and the x86 program then fails.
 pub const USERPAGES: &str = "/usr/bin/userpages";
@@ -19,12 +23,6 @@ const BIN: &str = "/opt/fspec/current/bin/";
 
 const RUNTIME: [&str; 3] = ["aurora-userpages", "fex-emu", "mesa-aurora-fex-guest"];
 const FLATPAK_GL: &str = "aurora-flatpak-gl-x86_64";
-
-/// Whether fspec installed `name` for FEX. It stays when no package needs it any more: Aurora's
-/// own packages and Steam use it too.
-pub fn is_runtime(name: &str) -> bool {
-    RUNTIME.contains(&name) || name == FLATPAK_GL
-}
 
 /// Whether a package from `source` can take its upstream's x86_64 build.
 pub fn applies(source: &Source) -> bool {
@@ -120,12 +118,8 @@ pub fn refused(desired: &[Desired], lock: &Lock, scope: Scope) -> Vec<String> {
     for d in desired.iter().filter(|_| scope == Scope::System) {
         let Resource::Pkg(p) = &d.resource else { continue };
         let Some(locked) = lock.pkg(&p.name, &p.source.to_string()) else { continue };
-        if p.fex.is_some_and(|want| want != locked.artifacts.contains_key(KEY)) {
-            let want = if p.fex == Some(true) { "True" } else { "False" };
-            out.push(format!(
-                "pkg:{} has fex = {want}, which fspec.lock does not follow yet, run fspec update",
-                p.name
-            ));
+        if p.fex && !locked.artifacts.contains_key(KEY) {
+            out.push(format!("pkg:{} has fex = True, which fspec.lock does not follow yet, run fspec update", p.name));
         }
     }
     for (p, a) in packages(desired, lock) {
@@ -257,10 +251,9 @@ mod tests {
     }
 
     #[test]
-    fn a_lock_from_before_the_fex_argument_changed_is_refused() {
-        let out = |fex: bool, key: &str| refused(&want(json!([tool(json!({"fex": fex}))])), &lock(key), Scope::System);
-        assert!(out(false, KEY)[0].contains("run fspec update"));
-        assert!(out(true, "aarch64-linux")[0].contains("run fspec update"));
-        assert!(out(true, KEY).is_empty() && out(false, "aarch64-linux").is_empty());
+    fn a_lock_from_before_fex_was_asked_for_is_refused() {
+        let out = |key: &str| refused(&want(json!([tool(json!({"fex": true}))])), &lock(key), Scope::System);
+        assert!(out("aarch64-linux")[0].contains("run fspec update"));
+        assert!(out(KEY).is_empty());
     }
 }

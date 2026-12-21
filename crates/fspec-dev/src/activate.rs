@@ -162,7 +162,9 @@ fn check_natives(dev: &Dev, lock: &Lock, m: &Machine) -> Result<Vec<PathBuf>> {
     prefixes.dedup();
     missing.dedup();
     if !missing.is_empty() {
-        problems.push(format!("not installed, install with: {}", libs::install_hint(manager, &missing)));
+        let hardware = fspec_core::aurora::probe(Path::new("/"));
+        let hint = libs::install_hint(manager, hardware.as_deref(), &missing);
+        problems.push(format!("not installed, install with: {hint}"));
     }
     if !problems.is_empty() {
         bail!("dev.star needs system packages:\n  {}", problems.join("\n  "));

@@ -4,8 +4,9 @@ use std::io::Write;
 use std::sync::Mutex;
 
 use anyhow::{Result, anyhow};
+use fspec_core::facts::Facts;
 use fspec_core::fetch::{Fetch, HttpError, MapFetch};
-use fspec_core::fex::KEY;
+use fspec_core::fex::{ARM_KEY, KEY};
 use fspec_core::lock::{Lock, LockedPkg};
 use fspec_core::resource::Host;
 use fspec_core::runner::RecordingRunner;
@@ -147,8 +148,8 @@ fn a_bare_x86_64_file_whose_name_says_nothing_runs_under_fex_until_an_arm_one_is
 
     let web = Web::default().release("NixOS/nixfmt", "v1.6.0", &[("nixfmt", x86()), ("nixfmt-aarch64", arm())]);
     let next = run(&hosts, &first.lock, &web);
-    assert_eq!(keys(&next.lock.pkg[0]), [ARM, "x86_64-linux"]);
-    assert!(next.lock.pkg[0].artifacts[ARM].url.as_deref().unwrap().ends_with("/nixfmt-aarch64"));
+    assert_eq!(keys(&next.lock.pkg[0]), [ARM_KEY, "x86_64-linux"]);
+    assert!(next.lock.pkg[0].artifacts[ARM_KEY].url.as_deref().unwrap().ends_with("/nixfmt-aarch64"));
     assert_eq!(next.changes, ["nixfmt 1.5.0 -> 1.6.0, now its ARM build instead of x86_64 under FEX"]);
 }
 
@@ -169,7 +170,7 @@ fn a_glob_naming_x86_64_takes_the_arm_file_beside_it() {
     );
     let kopuz = github("kopuz", "Kopuz-org/kopuz", Some("Kopuz_*_x86_64.AppImage"));
     let l = lock_one(kopuz.clone(), &web);
-    assert!(l.artifacts[ARM].url.as_deref().unwrap().ends_with("Kopuz_1.2_aarch64.AppImage"));
+    assert!(l.artifacts[ARM_KEY].url.as_deref().unwrap().ends_with("Kopuz_1.2_aarch64.AppImage"));
 
     let web = Web::default().release("Kopuz-org/kopuz", "v1.2", &[("Kopuz_1.2_x86_64.AppImage", x86())]);
     assert_eq!(keys(&lock_one(kopuz, &web)), [KEY]);
@@ -211,7 +212,77 @@ fn a_url_keeps_scripts_and_fonts_shared_and_looks_for_arms_spelling() {
     assert_eq!(keys(&lock_one(url("app", app), &web)), [KEY]);
     let web = web.with("https://e/builds/App-4.3-arm64.AppImage", arm());
     let l = lock_one(url("app", app), &web);
-    assert_eq!(l.artifacts[ARM].url.as_deref(), Some("https://e/builds/App-4.3-arm64.AppImage"));
+    assert_eq!(l.artifacts[ARM_KEY].url.as_deref(), Some("https://e/builds/App-4.3-arm64.AppImage"));
+
+    // Another ARM host, which declares the same url, keeps the file that url names.
+    let pi = host("pi", ARM, &[url("app", app)]);
+    let got = run(&[host("mac", ARM, &[url("app", app)]), pi], &Lock::default(), &web).lock.pkg[0].clone();
+    let facts = |h: &Host| Facts::declared(&h.name, &h.platform, h.system.as_ref()).unwrap();
+    let mac = facts(&host("mac", ARM, &[]));
+    let plain = Facts { hardware: None, ..mac.clone() };
+    assert!(got.artifact(&mac).unwrap().url.as_deref().unwrap().ends_with("arm64.AppImage"));
+    assert_eq!(got.artifact(&plain).unwrap().url.as_deref(), Some(app));
+}
+
+#[test]
+fn a_package_with_x86_64_parts_is_arm_only_when_every_part_is() {
+    let (app, part) = ("https://e/linux/x64/app", "https://e/linux/x64/mod");
+    let (arm_app, arm_part) = ("https://e/linux/arm64/app", "https://e/linux/arm64/mod");
+    let mut p = url("app", app);
+    p["parts"] = json!({"mod": {"kind": "url", "url": part}, "data": {"kind": "url", "url": "https://e/data"}});
+    let web = |down: &[&str]| {
+        let web = Web { down: down.iter().map(|u| u.to_string()).collect(), ..Default::default() };
+        web.with(app, x86()).with(part, "x").with("https://e/data", "d").with(arm_app, arm())
+    };
+    let l = lock_one(p.clone(), &web(&[]).with(arm_part, "arm"));
+    assert_eq!(keys(&l), [ARM_KEY]);
+    let parts = &l.artifacts[ARM_KEY].parts;
+    assert_eq!(parts.keys().collect::<Vec<_>>(), ["mod"]);
+    assert_eq!(parts["mod"].url.as_deref(), Some(arm_part));
+    assert_eq!(l.parts["mod"].url.as_deref(), Some(part), "what other hosts unpack");
+
+    let l = lock_one(p.clone(), &web(&[]));
+    assert_eq!(keys(&l), [KEY], "the part is a 404");
+    assert_eq!(
+        l.artifacts[KEY].fex.as_deref(),
+        Some("its part https://e/linux/x64/mod is x86_64, and has no ARM build")
+    );
+    let err = fails(p, &web(&[arm_part]));
+    assert!(err.contains("part mod: cannot tell whether https://e/linux/arm64/mod exists; fex = True"), "{err}");
+}
+
+#[test]
+fn the_release_already_read_names_the_arm_asset() {
+    let release = |assets: &[(&str, Vec<u8>)]| {
+        let mut web = Web::default().release("o/t", "v1", assets);
+        web.map.bodies.remove("https://api.github.com/repos/o/t/releases/tags/v1");
+        web
+    };
+    let web = release(&[("t_x86_64.AppImage", x86()), ("t_aarch64.AppImage", arm())]);
+    assert_eq!(keys(&lock_one(github("t", "o/t", Some("t_x86_64.AppImage")), &web)), [ARM_KEY]);
+    // A url(...) has no release read for it, and GitHub not finding one is no answer about ARM.
+    let err = fails(url("t", "https://github.com/o/t/releases/download/v1/t_x86_64.AppImage"), &web);
+    assert!(err.contains("cannot tell whether an ARM build of https://github.com/o/t/"), "{err}");
+}
+
+#[test]
+fn one_download_is_judged_by_the_commands_each_package_links() {
+    let (a, x) = (arm(), x86());
+    let web = Web::default().release("o/t", "v1", &[("t.tgz", tgz(&[("bin/a", &a, 0o755), ("bin/x", &x, 0o755)]))]);
+    let with = |name: &str, bins: Value| {
+        let mut p = github(name, "o/t", Some("t.tgz"));
+        p["bins"] = bins;
+        p
+    };
+    let hosts = |bins: Value| [host("mac", ARM, &[with("first", json!(["a"])), with("other", bins)])];
+    let first = run(&hosts(json!(["x"])), &Lock::default(), &web).lock;
+    let of = |l: &Lock, name: &str| keys(l.named(name).next().unwrap()).join(" ");
+    assert_eq!((of(&first, "first"), of(&first, "other")), (ARM.into(), KEY.into()));
+    // The next update reads it anew for commands the lock has no answer for.
+    let next = run(&hosts(json!(["a"])), &first, &web).lock;
+    assert_eq!(of(&next, "other"), ARM);
+    // One x86_64 command among ARM ones needs FEX.
+    assert_eq!(of(&run(&hosts(json!([])), &first, &web).lock, "other"), KEY);
 }
 
 #[test]
@@ -223,36 +294,24 @@ fn a_refused_request_never_selects_fex() {
     let mut forced = url("app", app);
     forced["fex"] = true.into();
     assert_eq!(keys(&lock_one(forced, &web)), [KEY]);
-    // An x86_64 part would not fit an ARM build.
-    let mut parted = url("app", app);
-    parted["parts"] = json!({"mod": {"kind": "url", "url": "https://e/linux/x64/mod"}});
-    let web = web.with("https://e/linux/x64/mod", "data");
-    assert_eq!(keys(&lock_one(parted, &web)), [KEY]);
 
     // The entry from before stays when GitHub does not answer.
     let nixfmt = [host("mac", ARM, &[github("nixfmt", "NixOS/nixfmt", Some("nixfmt"))])];
     let web = Web::default().release("NixOS/nixfmt", "v1", &[("nixfmt", arm())]);
     let old = run(&nixfmt, &Lock::default(), &web).lock;
     let mut web = Web::default().release("NixOS/nixfmt", "v2", &[("nixfmt", x86())]);
-    web.down.push("https://api.github.com/repos/NixOS/nixfmt/releases/tags/v2".into());
+    web.down.push("https://api.github.com/repos/NixOS/nixfmt/releases/latest".into());
     let got = run(&nixfmt, &old, &web);
     assert_eq!((got.lock, got.errors.len()), (old, 1));
 }
 
 #[test]
-fn the_fex_argument_forces_or_forbids() {
+fn the_fex_argument_takes_the_x86_64_build() {
     let web = Web::default().release("o/t", "v1", &[("t-linux-arm64", arm()), ("t-linux-amd64", x86())]);
-    let with = |fex: bool| {
-        let mut p = github("t", "o/t", None);
-        p["fex"] = fex.into();
-        p
-    };
-    let l = lock_one(with(true), &web);
+    let mut p = github("t", "o/t", None);
+    p["fex"] = true.into();
+    let l = lock_one(p, &web);
     assert!(l.artifacts[KEY].url.as_deref().unwrap().ends_with("t-linux-amd64"));
-    assert_eq!(keys(&lock_one(with(false), &web)), [ARM]);
-    let web = Web::default().release("o/t", "v1", &[("t-linux-amd64", x86())]);
-    let err = fails(with(false), &web);
-    assert!(err.contains("has no ARM build of it, while fex = False"), "{err}");
     let err = fails(json!({"name": "t", "fex": true, "source": {"kind": "pacman", "names": []}}), &web);
     assert!(err.contains("fex = True is for github, url"), "{err}");
 }

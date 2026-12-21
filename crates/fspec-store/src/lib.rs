@@ -184,14 +184,14 @@ fn target<'a>(cx: &'a Cx, p: &'a Pkg) -> Result<Target<'a>> {
         None => hash.to_string(),
     };
     for (dest, part) in &p.parts {
-        identity = format!("{identity}+{dest}={}", part_hash(p, locked, dest, part)?);
+        identity = format!("{identity}+{dest}={}", locked_part(p, locked, artifact, dest, part)?.1);
     }
     if !p.build.is_empty() {
         identity = format!("{identity}+{}", archive::hash8(&serde_json::to_string(&p.build)?));
     }
     // The launchers are part of the tree, so its x86_64 build under FEX is another tree.
     if artifact.fex.is_some() {
-        identity = format!("{identity}+{}", fex::LAUNCHERS);
+        identity = format!("{identity}+{}", fex::launchers(p, artifact));
     }
     let dirname = format!("{}-{}-{version}", archive::hash8(&identity), p.name);
     Ok(Target {
@@ -622,9 +622,9 @@ fn unpack_parts(cx: &Cx, p: &Pkg, dest: &Path) -> Result<()> {
     }
     let root = patch_root(dest, &p.source);
     let locked = cx.lock.pkg(&p.name, &p.source.to_string()).context("the package is not in fspec.lock")?;
+    let artifact = locked.artifact(cx.facts).context("fspec.lock has no artifact for this platform")?;
     for (rel, part) in &p.parts {
-        let hash = part_hash(p, locked, rel, part)?;
-        let Source::Url { url } = part else { unreachable!("part_hash takes only url parts") };
+        let (url, hash) = locked_part(p, locked, artifact, rel, part)?;
         let body = cx.fetch.get(url)?;
         archive::verify(&body, hash).with_context(|| format!("verifying {url}"))?;
         unpack(cx, &body, &root.join(rel), &p.name).with_context(|| format!("unpacking {url} into {rel}"))?;
@@ -632,14 +632,22 @@ fn unpack_parts(cx: &Cx, p: &Pkg, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The locked hash of the part at `dest`, when the lock has it for the url the spec names.
-fn part_hash<'l>(p: &Pkg, locked: &'l LockedPkg, dest: &str, part: &Source) -> Result<&'l str> {
+/// The url and hash of the part at `dest`, when the lock has it for the url the spec names:
+/// `artifact`'s own build of it, else the declared one.
+fn locked_part<'l>(
+    p: &Pkg,
+    locked: &'l LockedPkg,
+    artifact: &'l Artifact,
+    dest: &str,
+    part: &Source,
+) -> Result<(&'l str, &'l str)> {
     let Source::Url { url } = part else { bail!("pkg {}: parts take url(...) sources", p.name) };
     locked
         .parts
         .get(dest)
         .filter(|a| a.url.as_deref() == Some(url.as_str()))
-        .and_then(|a| a.hash.as_deref())
+        .map(|a| artifact.parts.get(dest).unwrap_or(a))
+        .and_then(|a| Some((a.url.as_deref()?, a.hash.as_deref()?)))
         .with_context(|| format!("pkg {} has no hash for {url} in fspec.lock, run fspec update", p.name))
 }
 

@@ -329,18 +329,9 @@ pub(crate) fn remove(
         if out.status != 0 || other {
             continue;
         }
-        if aurora::here(cx) && fspec_core::aurora::protected(name) {
-            eprintln!("fspec: keeping {name}: this Mac boots, updates or protects its speakers with it");
-            continue;
-        }
-        if aurora::here(cx) && fspec_core::fex::is_runtime(name) {
-            eprintln!(
-                "fspec: keeping {name}: other x86_64 programs may run through it; `pacman -Rs {name}` removes it"
-            );
-            continue;
-        }
         installed.push(name.clone());
     }
+    let installed = aurora::removable(cx, installed)?;
     if installed.is_empty() {
         return Ok(());
     }

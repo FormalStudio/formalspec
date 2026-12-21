@@ -7,9 +7,12 @@ use std::fs;
 
 use anyhow::{Context, Result, bail};
 use fspec_core::apply::Cx;
-use fspec_core::aurora::{self, PACMAN_CONF, REPO, SUFFIX};
+use fspec_core::aurora::{self, PACMAN_CONF, SUFFIX};
 use fspec_core::resource::Distro;
 use fspec_core::runner::Cmd;
+
+use crate::family::Family;
+use crate::pkgs::live_versions;
 
 pub(crate) fn here(cx: &Cx) -> bool {
     cx.facts.is_aurora()
@@ -36,13 +39,40 @@ pub(crate) fn check(cx: &Cx, d: &Distro) -> Result<()> {
              (GRUB)"
         );
     }
-    d.packages.iter().try_for_each(|n| aurora::check_name(n))
+    d.packages.iter().try_for_each(|n| aurora::check_name(n))?;
+    let negated: Vec<String> = d.packages.iter().filter_map(|n| n.strip_prefix('!')).map(str::to_string).collect();
+    let installed = live_versions(cx, Family::Pacman, &negated)?;
+    if installed.is_empty() {
+        return Ok(());
+    }
+    let ours = repo_names(cx)?;
+    match installed.keys().find(|n| ours.contains(*n)) {
+        Some(name) => bail!("`!{name}` would remove a package of Aurora's repo, which fspec never does; leave it out"),
+        None => Ok(()),
+    }
 }
 
-/// Every package name in Aurora's repos.
+/// `installed` without what fspec never removes here: a name that left the spec is only no longer
+/// declared when Aurora ships it, since the desktop and the drivers this Mac runs on come from there.
+pub(crate) fn removable(cx: &Cx, installed: Vec<String>) -> Result<Vec<String>> {
+    if !here(cx) || installed.is_empty() {
+        return Ok(installed);
+    }
+    let ours = repo_names(cx)?;
+    let (kept, gone): (Vec<_>, Vec<_>) = installed.into_iter().partition(|n| aurora::protected(n) || ours.contains(n));
+    for name in kept {
+        match aurora::protected(&name) {
+            true => eprintln!("fspec: keeping {name}: this Mac boots, updates or protects its speakers with it"),
+            false => eprintln!("fspec: keeping {name}: it is from Aurora's repo; `pacman -Rs {name}` removes it"),
+        }
+    }
+    Ok(gone)
+}
+
+/// Every package name in Aurora's repos. Without that list a stock name would replace Aurora's
+/// build, so a query that fails is an error.
 fn repo_names(cx: &Cx) -> Result<BTreeSet<String>> {
-    let repos = conf(cx).map(|c| aurora::repos(&c)).unwrap_or_else(|_| vec![REPO.into()]);
-    let out = cx.runner.run(&Cmd::new("pacman").arg("-Slq").args(&repos))?;
+    let out = cx.runner.check(&Cmd::new("pacman").arg("-Slq").args(aurora::repos(&conf(cx)?)))?;
     Ok(out.stdout.split_whitespace().map(str::to_string).collect())
 }
 

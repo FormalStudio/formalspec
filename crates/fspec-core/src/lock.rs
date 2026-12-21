@@ -132,9 +132,17 @@ pub struct Artifact {
     /// `aarch64`, `x86_64`, or `none` for scripts and data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elf: Option<String>,
+    /// What `elf` was read for: eight hex digits over the package's `bins`, `links` and `build`,
+    /// absent when it has none of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elf_of: Option<String>,
     /// Why this artifact runs under FEX.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fex: Option<String>,
+    /// The ARM builds of the package's `parts` that go with this artifact, for the ones whose
+    /// declared url is x86_64.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parts: BTreeMap<String, Artifact>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -150,11 +158,12 @@ pub struct LockedZypper {
 }
 
 impl LockedPkg {
-    /// What the host of `facts` installs: its platform's artifact, on Aurora the one that runs
-    /// under FEX first, else the platform-independent one.
+    /// What the host of `facts` installs: its platform's artifact, on Aurora one locked for it
+    /// alone first, else the platform-independent one.
     pub fn artifact(&self, facts: &crate::Facts) -> Option<&Artifact> {
-        let fex = facts.is_aurora().then(|| self.artifacts.get(crate::fex::KEY)).flatten();
-        fex.or_else(|| self.artifacts.get(&facts.platform())).or_else(|| self.artifacts.get("any"))
+        let keys = [crate::fex::KEY, crate::fex::ARM_KEY];
+        let ours = facts.is_aurora().then(|| keys.iter().find_map(|k| self.artifacts.get(*k))).flatten();
+        ours.or_else(|| self.artifacts.get(&facts.platform())).or_else(|| self.artifacts.get("any"))
     }
 }
 

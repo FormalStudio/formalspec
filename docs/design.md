@@ -1608,10 +1608,14 @@ and Mesa work only at the versions the repo ships together. For the same reason
 package, a provided name or a group in `[aurora]`, `[asahi-alarm]`, `[core]`,
 `[extra]`, `[alarm]` or `[aur]`, and records no file.
 
-The kernel, Stage 2 (`aura`), U-Boot, the firmware, the boot tools, the speaker
-protection and the keyrings are never removed: `!linux-aurora` fails the plan,
-and dropping such a name from the list leaves it installed with a line saying
-so. Another platform's kernel or boot chain (`linux`, `linux-asahi`,
+No package of Aurora's repos is ever removed, nor the firmware, boot tools and
+keyrings that come from another repo: the desktop, Mesa and the boot chain all
+come from there, and a name can be in the spec without fspec having installed
+it. `!mesa-aurora` fails the plan, and dropping such a name from the list leaves
+it installed with a line saying so. A failed `pacman -Slq` stops the apply,
+since without that list a stock name would replace Aurora's build.
+
+Another platform's kernel or boot chain (`linux`, `linux-asahi`,
 `linux-aarch64`, `m1n1`, `uboot-asahi`) fails the plan when declared, and a
 `pacman -Sp` dry run while preparing catches one arriving as a dependency.
 
@@ -1650,27 +1654,41 @@ to it.
 
 The file decides, not its name. `nixfmt` is an x86_64 program without saying so,
 and a glob that names x86_64 can match a script. So update reads the ELF header
-of the programs the package links, unpacking an archive or a `.deb` for it, and
-records what it found as `elf`; an unchanged hash is not downloaded again. A
-package without programs, such as a font, is never an x86_64 one.
+of each command the package links, unpacking an archive or a `.deb` for it, and
+one x86_64 command is enough to need FEX. When none of them is a program, as with
+scripts, the other files in the archive decide. The answer is locked as `elf`,
+with a digest of the package's `bins`, `links` and `build` in `elf_of`; the same
+hash and the same choice of commands are not downloaded again. A package without
+programs, such as a font, is never an x86_64 one.
 
-Only an answer that there is no ARM build selects FEX: a 404, or a release
-without a matching asset. A 403, a rate limit or a timeout fails that package,
-and its old lock entry stays. Some servers answer 403 for a file that does not
-exist; `fex = True` on the `pkg` takes the x86_64 build without asking, and
-`fex = False` fails rather than take it. The next update that finds an ARM build
-moves the package back.
+A program and its `parts` load into each other, so all of them are ARM builds or
+none is. Update looks up each part whose url names x86_64 the same way, and one
+without an ARM build puts the whole package under FEX.
+
+Only an answer that there is no ARM build selects FEX: a 404 for the respelled
+url, or a release without a matching asset. A 403, a rate limit or a timeout
+fails that package, and its old lock entry stays, and so does any failure to read
+the release that holds the x86_64 file, a 404 included. Some servers answer 403
+for a file that does not exist, and there `fex = True` on the `pkg` is the only
+way out: it takes the x86_64 build without asking. The next update that finds an
+ARM build moves a package without it back.
 
 The lock is where the choice lives. An x86_64 artifact has the key
 `aarch64-linux-fex`, not `x86_64-linux`, so an Aurora host can hold an ARM build
 and a PC its own in one entry, and an ARM host that is not on Aurora never picks
-it up. Its `fex` is the reason. Plan and apply print that reason per package and
-decide nothing.
+it up. Its `fex` is the reason. An ARM build that stands in for the x86_64 file
+the spec names has the key `aarch64-linux-aurora`, with the ARM builds of the
+`parts` beside it, for the same reason: another ARM host does not make that swap
+and keeps the file it declares. Plan and apply print the FEX reason per package
+and decide nothing.
 
 FEX needs 4 KiB pages and an Aurora session has 16 KiB ones, with which FEX
 starts and the program fails. So each command of such a package gets a launcher
 in its store tree, `.fspec-fex/<command>`, which starts the program through
-`/usr/bin/userpages 4k`, and `current/bin` links to that. A process with 4 KiB
+`/usr/bin/userpages 4k`, and `current/bin` links to that. An ARM command among
+them is linked directly; a script does get one, since it can start an x86_64
+program. The command names are part of the store path, so a new alias makes a new
+tree. A process with 4 KiB
 pages cannot serve a FUSE mount on Aurora's kernels, so the launcher also sets
 `APPIMAGE_EXTRACT_AND_RUN`, with which an AppImage unpacks itself at each start
 instead of mounting. A path through `current/pkgs/<name>/` misses the launcher:
@@ -1680,8 +1698,8 @@ download, and waits for the commit when FEX is not installed yet.
 
 `aurora-userpages`, `fex-emu` and `mesa-aurora-fex-guest`, plus
 `aurora-flatpak-gl-x86_64` for a flatpak, join the host's distro packages while
-the lock has an entry under FEX. They stay when the last one goes, because Steam
-and Aurora's own packages use them too.
+the lock has an entry under FEX. They stay when the last one goes, as every
+package of Aurora's repo does: Steam and Aurora's own packages use them too.
 
 FEX runs programs, not parts of the system. A kernel module, a setuid command,
 an `etc` link and a system service or timer that starts an x86_64 package are

@@ -50,7 +50,7 @@ pub fn update(hosts: &[Host], old: &Lock, only: &[String], cx: &Cx) -> Result<Up
             let Resource::Pkg(p) = r else { continue };
             let repos = match p.source {
                 Source::Pacman(_) => PacmanRepos::of(host),
-                _ if host.is_aurora() && (crate::fex::concerns(&p.source) || p.fex.is_some()) => PacmanRepos::Aurora,
+                _ if host.is_aurora() && (crate::fex::concerns(&p.source) || p.fex) => PacmanRepos::Aurora,
                 _ => PacmanRepos::Arch,
             };
             let d = decls

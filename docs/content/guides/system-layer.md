@@ -421,8 +421,10 @@ installer first; `fspec switch`, `fspec forget`, `fspec disk` and the fspec inst
   `[aur]`, the order in Aurora's `pacman.conf`. They lock by name, not by file.
 - **`pacman.conf`** stays Aurora's. Plan and apply stop when `[aurora]` is not the first repository
   or no longer requires signatures.
-- **The boot chain stays.** fspec never removes the kernel, Stage 2, U-Boot, firmware, boot tools,
-  speaker protection or keyrings, and refuses to install another platform's kernel.
+- **Aurora's packages stay.** fspec never removes a package that comes from Aurora's repository, nor
+  the firmware, boot tools and keyrings from other ones. Dropping `mesa-aurora` from the spec only
+  stops declaring it, and `"!mesa-aurora"` fails the plan. Remove one yourself with `pacman -Rs`.
+  fspec also refuses to install another platform's kernel.
 - **Kernel arguments.** `kernel_args` are refused, because Aurora's tools build the command line
   into a file on the ESP. Add the option to `GRUB_CMDLINE_LINUX_DEFAULT` in a file under
   `/etc/default/grub.d`, then run `sudo aurora-limine-update` on Limine or
@@ -447,8 +449,11 @@ $ fspec update
 
 `fspec plan` and `fspec apply` repeat the reason. When a later release has an ARM build, the next
 `fspec update` moves the package to it. This works for `aqua`, `github`, `url`, `cargo` and `flatpak`
-packages. `pkg(..., fex = True)` takes the x86_64 build even when there is an ARM one, and
-`fex = False` fails the update instead of taking it.
+packages. A package with x86_64 `parts` counts as ARM only when each of them has an ARM build too.
+
+Some download servers answer 403 instead of 404 for a file that does not exist. fspec cannot tell
+that from a refused request, so the update of that package fails. Set `fex = True` on it to take the
+x86_64 build without looking for an ARM one.
 
 fspec adds FEX and the packages it needs to the host's distro packages, and leaves them installed
 when no package needs them any more.

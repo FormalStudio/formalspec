@@ -173,7 +173,7 @@ A package. See [Packages](../guides/packages.md).
 | `share` | dict | `{}` | Linux: link a path under `/usr/local/share` to a path inside the package (`"."` is its root). For fonts and themes |
 | `etc` | dict | `{}` | Linux: link a path under `/etc` to a path inside the package |
 | `apps` | list of strings | `[]` | macOS: `.app` bundles inside the package, copied to `/Applications` |
-| `fex` | bool | none | On Aurora Silicon: `True` takes the x86_64 build and runs it under FEX even when there is an ARM one, `False` fails when there is no ARM one. Unset prefers the ARM build. Other hosts ignore it. See [Programs without an ARM build](../guides/system-layer.md#programs-without-an-arm-build) |
+| `fex` | bool | `False` | On Aurora Silicon: `True` takes the x86_64 build and runs it under FEX without looking for an ARM one, for a server that answers 403 when there is none. Other hosts ignore it. See [Programs without an ARM build](../guides/system-layer.md#programs-without-an-arm-build) |
 | `parts` | dict | `{}` | Extra `url(...)` archives unpacked into the package, keyed by the path inside it |
 | `patches` | list of paths | `[]` | Patch files in the spec repository, applied in order |
 | `build` | list of strings | `[]` | For `git(...)`: the build command, replacing recipe detection. For `url(...)`: a command run on the host after download, reading `$FSPEC_SRC` and installing into `$FSPEC_OUT` |
