@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
 use fspec_core::apply::Cx;
@@ -15,6 +16,9 @@ use fspec_core::runner::Cmd;
 use fspec_store::aurora::{Package, database_url, packages};
 
 use crate::step;
+
+/// The publications whose signature this process has checked, by their directory in the cache.
+static VERIFIED: Mutex<BTreeMap<PathBuf, Arc<Publication>>> = Mutex::new(BTreeMap::new());
 
 pub(crate) struct Publication {
     pub tag: String,
@@ -43,23 +47,38 @@ pub(crate) fn at_pin(cx: &Cx) -> Result<bool> {
 }
 
 impl Publication {
-    /// The pinned publication, downloaded once and kept in the cache.
-    pub fn load(cx: &Cx) -> Result<Publication> {
-        let tag = pin(cx)?.to_string();
-        let url = database_url(&tag);
-        let cached = cx.paths.system("/var/cache/fspec/aurora").join(&tag);
-        let [db_file, sig_file] = [cached.join("aurora.db"), cached.join("aurora.db.sig")];
-        if let (Ok(db), Ok(sig)) = (fs::read(&db_file), fs::read(&sig_file))
-            && let Ok(packages) = packages(&db)
-        {
-            return Ok(Publication { tag, db, sig, packages });
+    /// The pinned publication, its signature checked once in this process and the same bytes used
+    /// from then on. The cache spares the download and is trusted no more than one.
+    pub fn load(cx: &Cx) -> Result<Arc<Publication>> {
+        let tag = pin(cx)?;
+        let cached = cx.paths.system("/var/cache/fspec/aurora").join(tag);
+        let mut verified = VERIFIED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(publication) = verified.get(&cached) {
+            return Ok(publication.clone());
         }
-        let (db, sig) = (cx.fetch.get(&url)?, cx.fetch.get(&format!("{url}.sig"))?);
-        verify(cx, &db, &sig).with_context(|| format!("verifying {url}"))?;
-        let packages = packages(&db).with_context(|| format!("reading {url}"))?;
-        // A plan by someone who cannot write the cache downloads it again.
-        let _ = write_synced(&sig_file, &sig).and_then(|()| write_synced(&db_file, &db));
-        Ok(Publication { tag, db, sig, packages })
+        let url = database_url(tag);
+        let [db_file, sig_file] = [cached.join("aurora.db"), cached.join("aurora.db.sig")];
+        let publication = match (fs::read(&db_file), fs::read(&sig_file)) {
+            (Ok(db), Ok(sig)) => Publication::new(cx, tag, db, sig).ok(),
+            _ => None,
+        };
+        let publication = match publication {
+            Some(publication) => publication,
+            None => {
+                let (db, sig) = (cx.fetch.get(&url)?, cx.fetch.get(&format!("{url}.sig"))?);
+                let new = Publication::new(cx, tag, db, sig).with_context(|| format!("verifying {url}"))?;
+                // A plan by someone who cannot write the cache downloads it again.
+                let _ = write_synced(&sig_file, &new.sig).and_then(|()| write_synced(&db_file, &new.db));
+                new
+            }
+        };
+        Ok(verified.entry(cached).or_insert(Arc::new(publication)).clone())
+    }
+
+    fn new(cx: &Cx, tag: &str, db: Vec<u8>, sig: Vec<u8>) -> Result<Publication> {
+        verify(cx, &db, &sig)?;
+        let packages = packages(&db)?;
+        Ok(Publication { tag: tag.to_string(), db, sig, packages })
     }
 
     /// The version it has of the package `name`.
@@ -88,7 +107,10 @@ impl Publication {
 
     /// Makes pacman run on this publication, a hand-run one too. The database goes in with the
     /// server, since `pacman -Sy` keeps its own copy when the server's is not newer.
-    pub fn place(&self, cx: &Cx, journal: &mut Journal) -> Result<()> {
+    ///
+    /// Without a journal only while one is replayed, which puts the files from before the apply back
+    /// at its end.
+    pub fn place(&self, cx: &Cx, journal: Option<&mut Journal>) -> Result<()> {
         let path = cx.paths.system(PACMAN_CONF);
         if fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
             bail!("{PACMAN_CONF} is a symlink; put the file itself there");
@@ -96,8 +118,10 @@ impl Publication {
         let text = aurora::pinned_conf(&conf(cx)?, &self.tag)?;
         let mut files = vec![(path, text.as_bytes())];
         files.extend(self.files(cx));
-        for (path, _) in &files {
-            journal.backup(path)?;
+        if let Some(journal) = journal {
+            for (path, _) in &files {
+                journal.backup(path)?;
+            }
         }
         for (path, bytes) in &files {
             step()?;
@@ -105,6 +129,13 @@ impl Publication {
         }
         step()
     }
+}
+
+/// What a new process starts with.
+#[cfg(test)]
+pub(crate) fn forget(cx: &Cx) {
+    let root = &cx.paths.root;
+    VERIFIED.lock().unwrap_or_else(PoisonError::into_inner).retain(|path, _| !path.starts_with(root));
 }
 
 #[cfg(test)]

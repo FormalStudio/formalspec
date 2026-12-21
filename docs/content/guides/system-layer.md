@@ -422,6 +422,7 @@ installer first; `fspec switch`, `fspec forget`, `fspec disk` and the fspec inst
 - **`pacman.conf`** stays Aurora's, apart from the `Server` line of `[aurora]`. Plan and apply stop
   when `[aurora]` is not the first repository, no longer requires signatures, or reads from a server
   that is not Aurora's. Remove an `[aurora-edge]` overlay first: fspec cannot pin it.
+  A `file` for `/etc/pacman.conf`, or for one it includes for `[aurora]`, fails the plan.
 - **Aurora's packages stay.** fspec never removes a package that comes from Aurora's repository, nor
   the firmware, boot tools and keyrings from other ones. Dropping `mesa-aurora` from the spec only
   stops declaring it, and `"!mesa-aurora"` fails the plan. Remove one yourself with `pacman -Rs`.
@@ -477,7 +478,8 @@ leaves newer packages installed and says so in the plan. `sudo pacman -Syuu` dow
 
 After each change, and after a failed apply is rolled back, apply runs `aurora-limine-check` and
 checks the `previous` entry described below. If either fails, the error says `do not reboot` and
-shows what is wrong. Fix it first: the Mac may not start.
+shows what is wrong. Fix it first: the Mac may not start. Every later apply checks again and
+fails the same way until it passes, also when it has nothing to change.
 
 ### Go back to the previous kernel
 
@@ -488,6 +490,9 @@ That apply stops before it changes a package when the EFI partition has no room 
 when what is installed has not started yet: another kernel, or one whose image was rebuilt since the
 last boot. Reboot first in that case. An M1 or M2 gets no such entry, since Limine starts its kernel
 without a unified image, and neither does an install that GRUB or Omarchy starts.
+
+The snapshot is `/.snapshots/aurora-previous-1` or `-2`. fspec replaces only a snapshot it made
+itself. When something else has the name, apply stops and gives its path: move it away or delete it.
 
 Aurora's own tool writes the menu without this entry, and a pacman hook puts it back right after. A
 power cut between the two leaves only the new kernel in the menu until the next apply.

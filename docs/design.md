@@ -869,6 +869,8 @@ farm links into.
 5. On failure, replay the journal backwards, with the steps that need the rest
    undone first (reloading a launchd job against the restored store) last. A
    crash mid-apply is resumed or reverted from the journal on the next run.
+   Each undo command that ran leaves the journal on disk before the next step,
+   so a crash in a rollback does not run it again.
 
 Each scope's apply holds `<state dir>/apply.lock` from before that recovery to
 the end, with its pid and start time in the file. A second apply of the same
@@ -1605,15 +1607,24 @@ has one it prints a line when a newer publication is out. A host without a pin
 fails the plan.
 
 Everything that depends on what Aurora ships reads the pinned publication's
-database, which fspec downloads once, checks with pacman's keyring and keeps in
-`/var/cache/fspec/aurora`: the versions in the plan, what is never removed, and
-which name to install. Before any backend changes anything, removals included,
-apply points `[aurora]`'s `Server` at that release, touching no other byte of
-the file, and puts the same database in `/var/lib/pacman/sync`. pacman would
+database: the versions in the plan, what is never removed, and which name to
+install. fspec keeps it in `/var/cache/fspec/aurora`, checks its signature with
+pacman's keyring in each run, the cached copy too, and downloads a copy that
+fails again. Before any backend changes anything, removals included, apply
+points `[aurora]`'s `Server` at that release, touching no other byte of the
+file, and puts the same database in `/var/lib/pacman/sync`. pacman would
 otherwise keep its own copy, since `-Sy` skips a database that is not newer.
 Both are journaled first and so undone last: the reinstall that undoes a removal
-runs against the pin too. A `pacman -Syu` by hand is held as well. An install
-refuses to run while the two are not the pin's.
+runs against the pin too. A `pacman -Syu` by hand is held as well.
+
+pacman changes packages in one place on an Aurora host. The runner of an apply
+hands every command to the backends first, whoever gives it, and so do rollback
+and the recovery of a crashed apply. A pacman command other than a query or dry
+run then needs the publication verified in this process, pacman on it, and a
+`previous` entry that works. An undo restores these first. A Mac the spec does
+not declare as one gets no package change at all. What pacman reads decides
+which kernel comes next, so a `file`, `secret` or package that writes
+`/etc/pacman.conf`, or a file it includes for `[aurora]`, fails the plan.
 
 The plan names a pending `linux-aurora`, `aura`, `uboot-aurora` or `mesa-aurora`
 with both versions, and an installed package newer than the pin, which stays.
@@ -1622,9 +1633,13 @@ install, so such a name is left out of every install, and out of a group too.
 Arch Linux ARM's own repos keep no old versions and stay unpinned.
 
 Aurora's hooks write the boot files and can fail without failing pacman. So
-after each transaction, and after a rollback, apply runs `aurora-limine-check
+after each transaction, a rollback's included, apply runs `aurora-limine-check
 --require` and checks the `previous` entry below. A failure stops the apply with
-"do not reboot" and what is wrong, and is not retried.
+"do not reboot" and what is wrong, and is not retried. The packages stay in, and
+a second apply would find nothing to do. So `boot-unconfirmed` in the state
+directory marks a Mac whose pin or packages moved, and every apply that finds
+it, one with an empty plan too, runs the check before it reports success and
+clears the mark.
 
 The kernel package replaces the one before it, and Limine's menu lists installed
 kernels only, so a kernel that does not boot leaves nothing to start. fspec
@@ -1635,15 +1650,18 @@ that snapshot, which in turn holds the image's checksum. It is made while
 preparing, before `pacman.conf` moves, when none works and again before each
 `linux-aurora` change. The new pair is made under other names, read back,
 compared and flushed to disk, and the rename of the image switches both, so a
-failure or power cut halfway leaves a whole pair. fspec deletes only those two
-names, and only when they are subvolumes. Neither matches `fspec-<generation>`,
-so pruning and `fspec gc` pass over them.
+failure or power cut halfway leaves a whole pair. fspec records the UUID of each
+snapshot it makes, in its state and in the snapshot, and deletes one only when
+both match. Anything else under those names stops the apply with its path.
+Neither matches `fspec-<generation>`, so pruning and `fspec gc` pass over them.
 
 Only a system that has started is kept. When the running kernel is not the
 installed one, or the image was rebuilt after the Mac started, apply asks for a
-reboot first. It also stops when the ESP has no room for the copy and for what
-one transaction stages after it: a new Stage 2, and a kernel image up to a
-quarter larger than today's. Nothing has changed at that point.
+reboot first. An image that does not hold the kernel of the modules package, as
+after an install cut off halfway, is refused too. It also stops when the ESP has
+no room for the copy and for what one transaction stages after it: a new Stage
+2, and a kernel image up to a quarter larger than today's. Nothing has changed
+at that point.
 
 `aurora-limine-update` writes the menu anew and leaves the entry out. The pacman
 hook `99-fspec-previous.hook`, which sorts after Aurora's own, appends it again
@@ -2999,31 +3017,34 @@ they run, so an unknown field fails at the line that wrote it. State keys are
 the resource as last applied, the package that owns it, and a `record` object
 whose shape belongs to the backend that applied it.
 
-Backends implement one trait: `handles` claims resources on a host (exactly
-one backend per resource, or `plan` lists it as unsupported and `apply`
-refuses), `drift` reports live divergence for unchanged resources, `prepare`
-fetches and renders into a staging directory (the store also checks there that
-a package holds the `bins`, `links`, `share`, `etc` and `apps` the spec names,
-so a wrong one fails before any phase commits), and `commit` makes changes live,
-journaling an undo step before each mutation. A backend can name the live
-paths a resource writes (`writes`); a removed `file` at one of those paths is
-handed over instead of deleted, and the plan shows it as `>` rather than `-`.
-A file whose `src` moved to another path with the same bytes is checked for
-drift against its new source. The engine commits removals in
-reverse phase order, then adds and updates in phase order (users, files, store,
-packages, services, defaults, system). A backend can then `settle` its adds
-and updates, in the same phase order, for work that needs what later phases
-installed (group membership, a link to a target a package or service creates),
-and `refresh` the entries no change touched,
-for what a change moved under them (a service running a replaced store
-package). The engine writes the new state and
-`generations/<n>.json` only after every commit succeeded. Each scope (system,
-user) is its own transaction with its own journal. A non-root `fspec apply`
-runs the system scope through `sudo fspec apply --scope system`, then the user
-scope as the user. The system scope's lock is `/var/lib/fspec/apply.lock`,
-whichever account runs it, so two people applying one machine never converge
-its system scope at once; each account's user scope locks and keeps its state
-in its own `~/.local/state/fspec`, so users never prune each other.
+Backends implement one trait: `handles` claims resources on a host (exactly one
+backend per resource, or `plan` lists it as unsupported and `apply` refuses),
+`drift` reports live divergence for unchanged resources, `prepare` fetches and
+renders into a staging directory (the store also checks there that a package
+holds the `bins`, `links`, `share`, `etc` and `apps` the spec names, so a wrong
+one fails before any phase commits), and `commit` makes changes live, journaling
+an undo step before each mutation. `open` runs before the first commit, for what
+all of them depend on. Commands go through `run`, where a backend can put rules
+of its own on them, those of a rollback included, and `confirm` has the last
+word before an apply counts as done and after a rollback. No other resource may
+write the paths a backend `guards`. A backend can name the live paths a resource
+writes (`writes`); a removed `file` at one of those paths is handed over instead
+of deleted, and the plan shows it as `>` rather than `-`. A file whose `src`
+moved to another path with the same bytes is checked for drift against its new
+source. The engine commits removals in reverse phase order, then adds and
+updates in phase order (users, files, store, packages, services, defaults,
+system). A backend can then `settle` its adds and updates, in the same phase
+order, for work that needs what later phases installed (group membership, a link
+to a target a package or service creates), and `refresh` the entries no change
+touched, for what a change moved under them (a service running a replaced store
+package). The engine writes the new state and `generations/<n>.json` only after
+every commit succeeded. Each scope (system, user) is its own transaction with
+its own journal. A non-root `fspec apply` runs the system scope through `sudo
+fspec apply --scope system`, then the user scope as the user. The system scope's
+lock is `/var/lib/fspec/apply.lock`, whichever account runs it, so two people
+applying one machine never converge its system scope at once; each account's
+user scope locks and keeps its state in its own `~/.local/state/fspec`, so users
+never prune each other.
 
 The user scope of an account is what that account's `user(..., modules =
 [...])` declared, plus the host's own user-scope resources when the account is

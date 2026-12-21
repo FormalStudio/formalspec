@@ -198,7 +198,7 @@ fn cached_file(cx: &Cx, rec: &Map<String, Value>) -> Option<PathBuf> {
 /// transaction in place.
 const ZYPPER_SCRIPT_FAILED: i32 = fspec_core::zypp::SCRIPT_FAILED;
 
-fn run_all(cx: &Cx, cmds: &[Cmd]) -> Result<()> {
+pub(crate) fn run_all(cx: &Cx, cmds: &[Cmd]) -> Result<()> {
     for c in cmds {
         let ok: &[i32] = if c.program == "zypper" { &[0, ZYPPER_SCRIPT_FAILED] } else { &[0] };
         let out = cx.runner.check_ok(c, ok)?;
@@ -257,7 +257,7 @@ pub(crate) fn syncs(cx: &Cx, fam: Family) -> bool {
     fam == Family::Pacman && (cx.facts.distro == "cachyos" || aurora::here(cx))
 }
 
-fn install_cmds(
+pub(crate) fn install_cmds(
     cx: &Cx,
     fam: Family,
     names: &[String],
@@ -266,13 +266,10 @@ fn install_cmds(
 ) -> Result<Vec<Cmd>> {
     Ok(match cached {
         Some(c) => fam.install_file(&cache_dir(cx).join(&c.file), names),
-        None if aurora::here(cx) && fam == Family::Pacman => {
-            aurora::check_conf(cx)?;
-            match aurora::targets(cx, names)? {
-                none if none.is_empty() => vec![],
-                names => vec![Family::sync_install(&names)],
-            }
-        }
+        None if aurora::here(cx) && fam == Family::Pacman => match aurora::targets(cx, names)? {
+            none if none.is_empty() => vec![],
+            names => vec![Family::sync_install(&names)],
+        },
         None if syncs(cx, fam) => vec![Family::sync_install(names)],
         None => fam.install_names_from(names, repo),
     })
@@ -292,20 +289,11 @@ pub(crate) fn reinstall_cmds(cx: &Cx, fam: Family, names: &[String]) -> Vec<Cmd>
 /// there. Undoing would mean removing every new package, which for a first apply is thousands, and
 /// reinstalling a `!name` the wanted set conflicts with fails anyway.
 pub(crate) fn install(cx: &Cx, fam: Family, names: &[String], cached: Option<&Cached>) -> Result<()> {
-    transact(cx, fam, &install_cmds(cx, fam, names, cached, None)?)
-}
-
-/// [`run_all`], and on Aurora a look at what the Mac boots next.
-pub(crate) fn transact(cx: &Cx, fam: Family, cmds: &[Cmd]) -> Result<()> {
-    run_all(cx, cmds)?;
-    match fam == Family::Pacman && !cmds.is_empty() {
-        true => aurora::check_boot(cx),
-        false => Ok(()),
-    }
+    run_all(cx, &install_cmds(cx, fam, names, cached, None)?)
 }
 
 fn install_want(cx: &Cx, fam: Family, w: &Want) -> Result<()> {
-    transact(cx, fam, &install_cmds(cx, fam, &w.names, w.cached.as_ref(), w.repo.as_deref())?)
+    run_all(cx, &install_cmds(cx, fam, &w.names, w.cached.as_ref(), w.repo.as_deref())?)
 }
 
 /// Installing over an existing package can only be reversed when the previous file is cached.
@@ -348,7 +336,7 @@ pub(crate) fn remove(
         Some(path) => fam.install_file(&path, &installed),
         None => reinstall_cmds(cx, fam, &installed),
     })?;
-    transact(cx, fam, &[fam.remove(&installed)])
+    run_all(cx, &[fam.remove(&installed)])
 }
 
 fn entry_names(fam: Family, e: &Entry) -> Result<Vec<String>> {
@@ -430,6 +418,9 @@ impl PkgEngine {
             let Some(c) = w.cached else { continue };
             cache(cx, &d.resource.key().to_string(), &c)?;
         }
+        if aurora::here(cx) {
+            aurora::prepare(cx, staging)?;
+        }
         if self.0 == Family::Zypper
             && !fresh.is_empty()
             && let Ok(distro) = fs::read_to_string(crate::zypper::staged_adds(staging))
@@ -441,8 +432,8 @@ impl PkgEngine {
         Ok(())
     }
 
-    /// The dry run on Aurora, which needs the pinned publication in place.
-    pub fn open(&self, cx: &Cx, ops: &[Op]) -> Result<()> {
+    /// A removal opens too: what undoes it is an install.
+    pub fn open(&self, cx: &Cx, ops: &[Op], journal: &mut Journal) -> Result<()> {
         if !aurora::here(cx) {
             return Ok(());
         }
@@ -450,7 +441,7 @@ impl PkgEngine {
         for d in ops.iter().filter(|o| o.current.is_none()).filter_map(|o| o.desired.as_ref()) {
             fresh.extend(names(self.0, pkg(&d.resource)?)?);
         }
-        aurora::check_adds(cx, &fresh)
+        aurora::open(cx, journal, &fresh)
     }
 
     /// New packages installed by name go in one transaction, which on zypper or dnf saves a
@@ -594,8 +585,8 @@ macro_rules! family_backend {
                 PkgEngine($fam).prepare(cx, ops, staging)
             }
 
-            fn open(&self, cx: &Cx, ops: &[Op], _journal: &mut Journal) -> Result<()> {
-                PkgEngine($fam).open(cx, ops)
+            fn open(&self, cx: &Cx, ops: &[Op], journal: &mut Journal) -> Result<()> {
+                PkgEngine($fam).open(cx, ops, journal)
             }
 
             fn commit(&self, cx: &Cx, ops: &[Op], _staging: &Path, journal: &mut Journal) -> Result<Records> {

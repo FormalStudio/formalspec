@@ -1,7 +1,7 @@
 //! Advisory locks that agents and people running fspec at once queue on. The holder writes who it
 //! is into the lock file, so a waiter can say what it is waiting for.
 
-use std::fs::{self, File};
+use std::fs::{self, File, FileTimes, Permissions};
 use std::io::{Read, Seek, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -119,18 +119,29 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 pub fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().context("path has no parent")?;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    replace(path, bytes, fs::metadata(path).ok().map(|m| m.permissions()), None)
+}
+
+/// Puts the copy `from` back at `path` as [`write_synced`] writes, with its permissions and time.
+/// The time counts: pacman downloads a database again only when the server's is newer.
+pub(crate) fn restore_synced(from: &Path, path: &Path) -> Result<()> {
+    let meta = fs::metadata(from)?;
+    replace(path, &fs::read(from)?, Some(meta.permissions()), Some(FileTimes::new().set_modified(meta.modified()?)))
+}
+
+/// Writes under a name made for this call alone, so nothing beside `path` is ever touched.
+fn replace(path: &Path, bytes: &[u8], mode: Option<Permissions>, times: Option<FileTimes>) -> Result<()> {
+    let dir = path.parent().context("path has no parent")?;
     let name = path.file_name().context("path has no file name")?.to_string_lossy();
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    let mode = fs::metadata(path).map_or(0o644, |m| m.permissions().mode() & 0o7777);
-    let written = File::create(&tmp).and_then(|mut f| {
-        f.write_all(bytes)?;
-        f.set_permissions(fs::Permissions::from_mode(mode))?;
-        f.sync_all()
-    });
-    if let Err(e) = written.and_then(|()| fs::rename(&tmp, path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("replacing {}", path.display()));
+    let mut tmp = tempfile::Builder::new().prefix(&format!(".{name}.")).suffix(".tmp").tempfile_in(dir)?;
+    let file = tmp.as_file_mut();
+    file.write_all(bytes)?;
+    file.set_permissions(mode.unwrap_or(Permissions::from_mode(0o644)))?;
+    if let Some(times) = times {
+        file.set_times(times)?;
     }
+    file.sync_all()?;
+    tmp.persist(path).with_context(|| format!("replacing {}", path.display()))?;
     File::open(dir)?.sync_all().with_context(|| format!("syncing {}", dir.display()))
 }
 

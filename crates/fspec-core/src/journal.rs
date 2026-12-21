@@ -123,14 +123,21 @@ impl Journal {
     }
 
     /// Replay the steps backwards, [`Undo::Late`] ones last. Keeps going past a failing step and
-    /// reports all of them.
-    pub fn rollback(self, runner: &dyn Runner) -> Result<()> {
+    /// reports all of them. A command that has run leaves the journal on disk before the next step,
+    /// so a crash never runs it again on what later steps restored: a package reinstall ahead of
+    /// the `pacman.conf` it needs would otherwise be replayed against the old one.
+    pub fn rollback(mut self, runner: &dyn Runner) -> Result<()> {
         let mut errors = Vec::new();
-        let late = |s: &&Undo| matches!(s, Undo::Late { .. });
-        let steps = self.steps.iter().rev();
-        for step in steps.clone().filter(|s| !late(s)).chain(steps.filter(late)) {
-            if let Err(e) = undo(step, runner) {
+        self.steps.sort_by_key(|s| !matches!(s, Undo::Late { .. }));
+        while let Some(step) = self.steps.last().cloned() {
+            if let Err(e) = undo(&step, runner) {
                 errors.push(format!("{e:#}"));
+            }
+            self.steps.pop();
+            if matches!(step, Undo::Run { .. } | Undo::Late { .. })
+                && let Err(e) = self.persist()
+            {
+                errors.push(format!("recording that `{step:?}` was undone: {e:#}"));
             }
         }
         self.finish()?;
@@ -144,6 +151,10 @@ impl Journal {
     /// journal whose backups are gone would make `recover` delete the live files.
     pub fn finish(self) -> Result<()> {
         remove_any(&self.path)?;
+        // Back after a power cut, it would undo what was done since.
+        if let Some(dir) = self.path.parent() {
+            fs::File::open(dir)?.sync_all()?;
+        }
         remove_any(&self.backups)
     }
 }
@@ -174,7 +185,9 @@ fn undo(step: &Undo, runner: &dyn Runner) -> Result<()> {
             }
             let is_file = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
             match backup {
-                Some(b) if is_file(b) && is_file(path) => restore_file(b, path),
+                // With a rename, so that a crash in a rollback leaves one of the two: without an
+                // `/etc/pacman.conf` a Mac no longer passes for the host whose journal restores it.
+                Some(b) if is_file(b) && is_file(path) => crate::flock::restore_synced(b, path),
                 Some(b) => {
                     remove_any(path)?;
                     copy_any(b, path)
@@ -191,18 +204,6 @@ fn undo(step: &Undo, runner: &dyn Runner) -> Result<()> {
         }
         Undo::Run { cmd } | Undo::Late { cmd } => runner.check(cmd).map(drop),
     }
-}
-
-/// Puts a file back with a rename, so that a crash in a rollback leaves one of the two: without an
-/// `/etc/pacman.conf` a Mac no longer passes for the host whose journal would restore it.
-fn restore_file(backup: &Path, path: &Path) -> Result<()> {
-    let name = path.file_name().context("path has no file name")?.to_string_lossy();
-    let tmp = path.with_file_name(format!(".{name}.fspec-undo"));
-    remove_any(&tmp)?;
-    copy_any(backup, &tmp)?;
-    fs::File::open(&tmp)?.sync_all()?;
-    fs::rename(&tmp, path)?;
-    Ok(())
 }
 
 /// Rename `from` to `to`, copying across filesystems when a rename cannot.
@@ -277,6 +278,51 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "old");
         assert_eq!(fs::read_to_string(&new).unwrap(), "new");
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), then);
+    }
+
+    #[test]
+    fn a_rollback_touches_nothing_beside_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.conf");
+        fs::write(&path, "old").unwrap();
+        let beside = dir.path().join(".a.conf.fspec-undo");
+        fs::create_dir(&beside).unwrap();
+        fs::write(beside.join("theirs"), "kept").unwrap();
+        let mut j = Journal::begin(&dir.path().join("state"), 1).unwrap();
+        j.backup(&path).unwrap();
+        fs::write(&path, "new").unwrap();
+        j.rollback(&RecordingRunner::default()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+        assert_eq!(fs::read_to_string(beside.join("theirs")).unwrap(), "kept");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    /// Stops like a power cut at the command `cut`.
+    struct Cut(RecordingRunner);
+
+    impl Runner for Cut {
+        fn run(&self, cmd: &Cmd) -> Result<crate::runner::Output> {
+            assert_ne!(cmd.program, "cut");
+            self.0.run(cmd)
+        }
+    }
+
+    #[test]
+    fn a_command_a_cut_off_rollback_ran_is_not_run_on_the_files_it_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, conf) = (dir.path().join("state"), dir.path().join("pacman.conf"));
+        fs::write(&conf, "old").unwrap();
+        let mut j = Journal::begin(&state, 1).unwrap();
+        j.record(Undo::Run { cmd: Cmd::new("cut") }).unwrap();
+        j.backup(&conf).unwrap();
+        j.record(Undo::Run { cmd: Cmd::new("reinstall") }).unwrap();
+        fs::write(&conf, "new").unwrap();
+        let cut = Cut(RecordingRunner::default());
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| j.rollback(&cut))).unwrap_err();
+        assert_eq!((cut.0.lines(), fs::read_to_string(&conf).unwrap()), (vec!["reinstall".to_string()], "old".into()));
+        let runner = RecordingRunner::default();
+        assert!(Journal::recover(&state, &runner).unwrap());
+        assert_eq!(runner.lines(), ["cut"]);
     }
 
     #[test]

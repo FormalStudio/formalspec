@@ -20,7 +20,7 @@ use crate::par;
 use crate::paths::Paths;
 use crate::plan::{Action, Change, Plan, check_unique, plan};
 use crate::resource::{Desired, Key, Pkg, Resource, Scope, Source};
-use crate::runner::Runner;
+use crate::runner::{Cmd, Output, Runner};
 use crate::state::{Entry, State};
 use crate::trash::{data_paths, restore_pkg, trash_paths};
 
@@ -250,9 +250,22 @@ pub trait Backend: Sync {
         Ok(())
     }
 
-    /// Called on every backend once a failed or interrupted apply has been rolled back.
-    fn rolled_back(&self, _cx: &Cx) -> Result<()> {
+    /// Runs `cmd` in place of the runner when this backend has rules for it, `None` otherwise. Every
+    /// command of an apply passes here, whichever backend gives it, and so does every command of a
+    /// rollback or a recovery, with `undoing` set. `cx.runner` is the one behind this.
+    fn run(&self, _cx: &Cx, _cmd: &Cmd, _undoing: bool) -> Option<Result<Output>> {
+        None
+    }
+
+    /// Called on every backend before an apply counts as done, also one with nothing to change, and
+    /// after a rollback. `committing` is set for the first of those, when a failure still undoes it.
+    fn confirm(&self, _cx: &Cx, _committing: bool) -> Result<()> {
         Ok(())
+    }
+
+    /// Live paths no other resource may write on this host.
+    fn guards(&self, _cx: &Cx) -> Vec<PathBuf> {
+        vec![]
     }
 
     /// Make `ops` live. Journal an undo step before each live mutation. Called once with the
@@ -275,6 +288,51 @@ pub trait Backend: Sync {
     }
 }
 
+/// The runner of an apply: each command goes to the backend that has rules for it.
+pub struct Routed<'a> {
+    pub cx: &'a Cx<'a>,
+    pub backends: &'a [&'a dyn Backend],
+    pub undoing: bool,
+}
+
+impl Runner for Routed<'_> {
+    fn run(&self, cmd: &Cmd) -> Result<Output> {
+        let ruled = self.backends.iter().find_map(|b| b.run(self.cx, cmd, self.undoing));
+        ruled.unwrap_or_else(|| self.cx.runner.run(cmd))
+    }
+
+    fn run_watched(&self, cmd: &Cmd, watch: &mut dyn FnMut(Option<&str>)) -> Result<Output> {
+        let ruled = self.backends.iter().find_map(|b| b.run(self.cx, cmd, self.undoing));
+        ruled.unwrap_or_else(|| self.cx.runner.run_watched(cmd, watch))
+    }
+
+    fn github_token(&self) -> Option<String> {
+        self.cx.runner.github_token()
+    }
+}
+
+/// The live paths `r` writes, removes or replaces, besides what its backend knows of.
+fn touched(cx: &Cx, r: &Resource) -> Vec<PathBuf> {
+    match r {
+        Resource::File(f) => cx.resolve(&f.path).into_iter().collect(),
+        Resource::Secret(s) => cx.resolve(&s.path).into_iter().collect(),
+        Resource::Pkg(p) => {
+            let etc = p.etc.keys().map(|dest| cx.paths.system("/etc").join(dest));
+            etc.chain(p.data.iter().filter_map(|d| cx.resolve(d).ok())).collect()
+        }
+        _ => vec![],
+    }
+}
+
+/// `path` with the symlinks and `..` of its directory resolved.
+fn real(path: &Path) -> PathBuf {
+    let path = lexical(path);
+    match (path.parent().and_then(|p| p.canonicalize().ok()), path.file_name()) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => path,
+    }
+}
+
 /// Plan for one scope: the config diff plus drift that backends report on unchanged resources.
 pub fn plan_scope(cx: &Cx, backends: &[&dyn Backend], desired: &[Desired], state: &State) -> Result<Plan> {
     // Keys carry no scope, and the commit looks resources up by key across both.
@@ -289,6 +347,8 @@ pub fn plan_scope(cx: &Cx, backends: &[&dyn Backend], desired: &[Desired], state
     };
     let mut p = plan(&cx.facts.name, &desired, system, user)?;
     let claims = user_claims(cx)?;
+    let guards: Vec<(&str, PathBuf)> =
+        backends.iter().flat_map(|b| b.guards(cx).into_iter().map(|g| (b.name(), real(&g)))).collect();
     for d in &desired {
         if let Resource::Pkg(pkg) = &d.resource {
             for spec in &pkg.data {
@@ -302,6 +362,13 @@ pub fn plan_scope(cx: &Cx, backends: &[&dyn Backend], desired: &[Desired], state
                 }
             }
             Err(e) => p.unsupported.push(e.to_string()),
+        }
+        for (b, guard) in &guards {
+            let written = |path: &PathBuf| guard.starts_with(real(path)) || real(path).starts_with(guard);
+            if touched(cx, &d.resource).iter().any(written) {
+                let path = cx.paths.to_spec(guard);
+                p.unsupported.push(format!("{}: {path} is {}'s alone on this host; leave it out", d.resource.key(), b));
+            }
         }
     }
     let mut moved = BTreeMap::new();
@@ -441,12 +508,10 @@ pub fn apply_held(
     let dir = cx.state_dir();
     let state_path = dir.join("state.json");
     activity::phase(activity::Phase::Planning, Some(cx.scope));
-    let recovered = Journal::recover(&dir, cx.runner);
-    if !matches!(recovered, Ok(false)) {
-        after_rollback(cx, backends, recovered.map(drop)).context("undoing an interrupted apply")?;
-    }
+    recover(cx, backends)?;
     let mut state = State::load(&state_path)?;
-    let cx = &Cx { generation: state.generation + 1, ..*cx };
+    let direct = &Cx { generation: state.generation + 1, ..*cx };
+    let cx = &Cx { runner: &Routed { cx: direct, backends, undoing: false }, ..*direct };
     if cx.scope == Scope::User && attribute::refresh(cx, &mut state, desired)? {
         state.save(&state_path)?;
     }
@@ -466,9 +531,10 @@ pub fn apply_held(
             refreshed = true;
         }
     }
-    if p.changes.is_empty() && state.rev != rev {
+    if p.changes.is_empty() {
+        confirm(direct, backends, false)?;
+        refreshed |= state.rev != rev;
         state.rev = rev.clone();
-        refreshed = true;
     }
     if refreshed {
         state.save(&state_path)?;
@@ -524,12 +590,14 @@ pub fn apply_held(
     let mut journal = Journal::begin(&dir, cx.generation)?;
     let result = commit_all(cx, &by_backend, &staging, &mut journal).and_then(|records| {
         let refreshed = refresh_untouched(cx, backends, &state, &p, &mut journal)?;
+        confirm(direct, backends, true)?;
         Ok((records, refreshed))
     });
     let (records, refreshed) = match result {
         Ok(r) => r,
         Err(e) => {
-            let rollback = after_rollback(cx, backends, journal.rollback(cx.runner));
+            let undone = journal.rollback(&Routed { cx: direct, backends, undoing: true });
+            let rollback = after_rollback(direct, backends, undone);
             remove_any(&staging)?;
             return match rollback {
                 Ok(()) => Err(e.context("apply failed and was rolled back")),
@@ -574,9 +642,21 @@ pub fn apply_held(
     Ok(p)
 }
 
+/// Undoes what an interrupted apply of this scope left. The caller holds [`lock_scope`].
+pub fn recover(cx: &Cx, backends: &[&dyn Backend]) -> Result<()> {
+    match Journal::recover(&cx.state_dir(), &Routed { cx, backends, undoing: true }) {
+        Ok(false) => Ok(()),
+        recovered => after_rollback(cx, backends, recovered.map(drop)).context("undoing an interrupted apply"),
+    }
+}
+
+fn confirm(cx: &Cx, backends: &[&dyn Backend], committing: bool) -> Result<()> {
+    backends.iter().try_for_each(|b| b.confirm(cx, committing))
+}
+
 /// Asks the backends about the system a rollback left, also when some of it failed.
 fn after_rollback(cx: &Cx, backends: &[&dyn Backend], rollback: Result<()>) -> Result<()> {
-    match (rollback, backends.iter().try_for_each(|b| b.rolled_back(cx))) {
+    match (rollback, confirm(cx, backends, false)) {
         (Err(r), Err(b)) => Err(r.context(format!("{b:#}"))),
         (rollback, checked) => rollback.and(checked),
     }

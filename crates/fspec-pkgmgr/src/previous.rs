@@ -6,15 +6,20 @@
 //! The image's command line names its snapshot, and the snapshot holds the image's checksum, so
 //! renaming a new image over the old one switches both at once. A failure before that leaves the
 //! old pair whole.
+//!
+//! The two names a snapshot can have say nothing about who made it, so fspec keeps the UUID of each
+//! one it did make, in its state and in the snapshot, and deletes nothing else.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use fspec_core::apply::Cx;
 use fspec_core::aurora::{PREVIOUS_GUARD, on_previous};
+use fspec_core::flock::write_synced;
 use fspec_core::runner::Cmd;
 use sha2::{Digest, Sha256};
 
@@ -39,8 +44,10 @@ const SNAPSHOTS: &str = "/.snapshots";
 /// The only names fspec makes and deletes. Not `fspec-<n>`: those are one per generation, and
 /// pruned.
 const SLOTS: [&str; 2] = ["aurora-previous-1", "aurora-previous-2"];
-/// In a snapshot: the SHA-256 of the image that boots it.
-const CHECKSUM: &str = "etc/fspec/aurora-previous.sha256";
+/// In a snapshot: the SHA-256 of the image that boots it, and its own UUID on the next line.
+const RECORD: &str = "etc/fspec/aurora-previous";
+/// In fspec's state: the subvolumes it made, by name, with their UUID.
+const MADE: &str = "aurora-previous.json";
 
 /// What `aurora-limine-update` keeps free beside the image it stages.
 const MARGIN: u64 = 4 << 20;
@@ -175,12 +182,12 @@ fn booted_slot(cx: &Cx) -> Result<Option<&'static str>> {
     slot.with_context(why).map(Some)
 }
 
-/// `/.snapshots/<slot>`, `None` when nothing has that name. Anything but a subvolume right there
+/// `/.snapshots/<name>`, `None` when nothing has that name. Anything but a subvolume right there
 /// is not fspec's: `btrfs subvolume delete` would follow a symlink out of the directory.
-fn slot(cx: &Cx, slot: &str) -> Result<Option<PathBuf>> {
+fn slot(cx: &Cx, name: &str) -> Result<Option<(PathBuf, Subvolume)>> {
     let dir = cx.paths.system(SNAPSHOTS);
-    let path = dir.join(slot);
-    for (path, name) in [(&dir, SNAPSHOTS.to_string()), (&path, format!("{SNAPSHOTS}/{slot}"))] {
+    let path = dir.join(name);
+    for (path, name) in [(&dir, SNAPSHOTS.to_string()), (&path, format!("{SNAPSHOTS}/{name}"))] {
         match fs::symlink_metadata(path) {
             Ok(m) if m.is_dir() => {}
             Ok(_) => bail!("{name} is not a directory, so fspec leaves it alone; move it away"),
@@ -188,24 +195,75 @@ fn slot(cx: &Cx, slot: &str) -> Result<Option<PathBuf>> {
             Err(e) => return Err(e).with_context(|| format!("reading {name}")),
         }
     }
-    subvolume(cx, slot, &path).map(|_| Some(path))
+    let subvolume = subvolume(cx, name, &path)?;
+    Ok(Some((path, subvolume)))
 }
 
-/// The path of the snapshot `slot` from the top of the filesystem, which the kernel mounts by.
-fn subvolume(cx: &Cx, slot: &str, path: &Path) -> Result<String> {
+struct Subvolume {
+    /// From the top of the filesystem, which the kernel mounts by.
+    path: String,
+    uuid: String,
+}
+
+fn subvolume(cx: &Cx, name: &str, path: &Path) -> Result<Subvolume> {
     let shown = cx.runner.run(&Cmd::new("btrfs").args(["subvolume", "show"]).arg(path.display().to_string()))?;
-    let subvol = shown.stdout.lines().next().unwrap_or_default().trim();
-    if shown.status != 0 || subvol.rsplit('/').next() != Some(slot) || subvol.contains([' ', ',']) {
-        bail!("{SNAPSHOTS}/{slot} is not a snapshot fspec made, so fspec leaves it alone; move it away");
+    let at = shown.stdout.lines().next().unwrap_or_default().trim();
+    let uuid = shown.stdout.lines().find_map(|l| l.trim().strip_prefix("UUID:")).unwrap_or_default().trim();
+    if shown.status != 0 || at.rsplit('/').next() != Some(name) || at.contains([' ', ',']) || uuid.len() < 32 {
+        bail!("{SNAPSHOTS}/{name} is not a snapshot fspec made, so fspec leaves it alone; move it away");
     }
-    Ok(subvol.to_string())
+    Ok(Subvolume { path: at.to_string(), uuid: uuid.to_string() })
 }
 
+type Made = BTreeMap<String, String>;
+
+fn made(cx: &Cx) -> Result<Made> {
+    match fs::read(cx.state_dir().join(MADE)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| format!("parsing {MADE}")),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Made::new()),
+        Err(e) => Err(e).with_context(|| format!("reading {MADE}")),
+    }
+}
+
+fn save(cx: &Cx, made: &Made) -> Result<()> {
+    step()?;
+    write_synced(&cx.state_dir().join(MADE), &serde_json::to_vec_pretty(made)?)?;
+    step()
+}
+
+/// Deletes a slot's snapshot when its UUID is the one fspec recorded, in its state and in there.
 fn delete(cx: &Cx, name: &str) -> Result<()> {
-    let Some(path) = slot(cx, name)? else { return Ok(()) };
+    let Some((path, subvolume)) = slot(cx, name)? else { return Ok(()) };
+    let inside = fs::read_to_string(confined(&path, RECORD)?).unwrap_or_default();
+    let uuid = Some(subvolume.uuid.as_str());
+    if made(cx)?.get(name).map(String::as_str) != uuid || inside.lines().nth(1) != uuid {
+        bail!("{SNAPSHOTS}/{name} is in the way: fspec has no record of making it, so move it away or delete it");
+    }
+    delete_subvolume(cx, &path)
+}
+
+fn delete_subvolume(cx: &Cx, path: &Path) -> Result<()> {
     // systemd-tmpfiles makes subvolumes of its own on a boot of the snapshot.
     let cmd = Cmd::new("btrfs").args(["subvolume", "delete", "--recursive"]).arg(path.display().to_string());
     cx.runner.check(&cmd).map(drop)
+}
+
+/// Deletes what an interrupted [`stage`] left under a name of its own. That name was recorded before
+/// the snapshot was, and no two are the same, so without a UUID yet it is proof enough.
+fn sweep(cx: &Cx) -> Result<()> {
+    let mut made = made(cx)?;
+    let unfinished: Vec<String> = made.keys().filter(|n| !SLOTS.contains(&n.as_str())).cloned().collect();
+    for name in unfinished {
+        if let Some((path, subvolume)) = slot(cx, &name)? {
+            if !made[&name].is_empty() && made[&name] != subvolume.uuid {
+                bail!("{SNAPSHOTS}/{name} is in the way: it is not the snapshot fspec made there");
+            }
+            delete_subvolume(cx, &path)?;
+        }
+        made.remove(&name);
+        save(cx, &made)?;
+    }
+    Ok(())
 }
 
 /// What is wrong with the image and its snapshot.
@@ -213,12 +271,12 @@ fn pair_faults(cx: &Cx) -> Result<Vec<String>> {
     let Some(name) = booted_slot(cx)? else {
         return Ok(vec![format!("the previous boot entry has no {IMAGE}")]);
     };
-    let Some(snapshot) = slot(cx, name)? else {
+    let Some((snapshot, _)) = slot(cx, name)? else {
         return Ok(vec![format!("the previous boot entry has no snapshot {SNAPSHOTS}/{name}")]);
     };
     let image = fs::read(cx.paths.system(IMAGE)).with_context(|| format!("reading {IMAGE}"))?;
-    let written = fs::read_to_string(snapshot.join(CHECKSUM)).unwrap_or_default();
-    Ok(match written.trim() == checksum(&image) {
+    let written = fs::read_to_string(snapshot.join(RECORD)).unwrap_or_default();
+    Ok(match written.lines().next() == Some(&checksum(&image)) {
         true => vec![],
         false => vec![format!("{IMAGE} is not the file fspec wrote for {SNAPSHOTS}/{name}")],
     })
@@ -304,13 +362,14 @@ fn replace(cx: &Cx) -> Result<()> {
     let (image, release) = running_image(cx)?;
     // What an interrupted run left counts against the free space.
     remove_staged(cx)?;
+    sweep(cx)?;
     check_room(cx, image.len() as u64)?;
 
     let (name, old) = if kept == Some(SLOTS[0]) { (SLOTS[1], SLOTS[0]) } else { (SLOTS[0], SLOTS[1]) };
     delete(cx, name)?;
     if let Err(e) = stage(cx, &image, &release, name) {
         let _ = remove_staged(cx);
-        let _ = delete(cx, name);
+        let _ = sweep(cx);
         return Err(e);
     }
     let esp = cx.paths.system(ESP).display().to_string();
@@ -325,7 +384,10 @@ fn replace(cx: &Cx) -> Result<()> {
 }
 
 fn remove_staged(cx: &Cx) -> Result<()> {
-    fspec_core::journal::remove_any(&cx.paths.system(STAGED))
+    match fs::remove_file(cx.paths.system(STAGED)) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e).with_context(|| format!("removing {STAGED}")),
+        _ => Ok(()),
+    }
 }
 
 /// The installed image and its kernel's release, once it is sure that this Mac started from it.
@@ -346,7 +408,10 @@ fn running_image(cx: &Cx) -> Result<(Vec<u8>, String)> {
     if built >= UNIX_EPOCH + Duration::from_secs(boot_time(cx)?) {
         bail!("{INSTALLED} was rebuilt after this Mac started; reboot first, so that one that has booted is kept");
     }
-    for (name, file) in [(".linux", KERNEL), (".initrd", INITRAMFS)] {
+    // The modules package brings its own copy of the kernel, which an install cut off halfway lacks,
+    // and Aurora's check passes without it.
+    let packaged = format!("/usr/lib/modules/{release}/vmlinuz");
+    for (name, file) in [(".linux", packaged.as_str()), (".linux", KERNEL), (".initrd", INITRAMFS)] {
         let installed = read(file)?;
         if installed.is_empty() || part(name)? != installed {
             bail!("{INSTALLED} does not hold {file}; run `sudo /usr/lib/aurora/aurora-limine-update` and reboot");
@@ -388,19 +453,28 @@ fn check_room(cx: &Cx, image: u64) -> Result<()> {
     Ok(())
 }
 
-/// Takes the snapshot `name` and writes the image that boots it to [`STAGED`], both on disk and
-/// read back before this returns.
-fn stage(cx: &Cx, image: &[u8], release: &str, name: &str) -> Result<()> {
+/// Takes the snapshot `slot` and writes the image that boots it to [`STAGED`], both on disk and
+/// read back before this returns. The snapshot is filled under a name of its own, so that `slot` is
+/// never one without a record.
+fn stage(cx: &Cx, image: &[u8], release: &str, slot: &str) -> Result<()> {
     let dir = cx.paths.system(SNAPSHOTS);
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let root = cx.paths.system("/").display().to_string();
-    let snap = dir.join(name);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let name = format!("aurora-previous-new-{now:x}-{}", std::process::id());
+    let snap = dir.join(&name);
     let path = snap.display().to_string();
+    let mut made = made(cx)?;
+    made.insert(name.clone(), String::new());
+    save(cx, &made)?;
     cx.runner.check(&Cmd::new("btrfs").args(["subvolume", "snapshot"]).arg(root).arg(&path))?;
+    let subvolume = subvolume(cx, &name, &snap)?;
+    made.insert(name.clone(), subvolume.uuid.clone());
+    save(cx, &made)?;
     if !snap.join("usr/lib/modules").join(release).is_dir() {
         bail!("{path} does not hold the modules of {release}");
     }
-    let subvol = subvolume(cx, name, &snap)?;
+    let subvol = format!("{}{slot}", subvolume.path.strip_suffix(name.as_str()).unwrap_or_default());
     let line = cmdline_with(&uki::text_of(uki::section(image, ".cmdline")?), &subvol);
     let copy = uki::with_cmdline(image, &line).with_context(|| format!("copying {INSTALLED}"))?;
     uki::verify(image, &copy, &line).with_context(|| format!("copying {INSTALLED}"))?;
@@ -413,20 +487,31 @@ fn stage(cx: &Cx, image: &[u8], release: &str, name: &str) -> Result<()> {
     step()?;
     write(&confined(&snap, PREVIOUS_GUARD.trim_start_matches('/'))?, GUARD_BODY)?;
     step()?;
-    write(&confined(&snap, CHECKSUM)?, &checksum(&copy))?;
-    cx.runner.check(&Cmd::new("sync").arg("-f").arg(&path))?;
+    write(&confined(&snap, RECORD)?, &format!("{}\n{}\n", checksum(&copy), subvolume.uuid))?;
 
     let staged = cx.paths.system(STAGED);
     let parent = staged.parent().context("the image has a directory")?;
     fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     step()?;
-    let mut file = File::create(&staged).with_context(|| format!("creating {STAGED}"))?;
+    let mut file = File::create_new(&staged).with_context(|| format!("creating {STAGED}"))?;
     file.write_all(&copy).and_then(|()| file.sync_all()).with_context(|| format!("writing {STAGED}"))?;
     step()?;
     if fs::read(&staged)? != copy {
         bail!("{STAGED} did not read back as written");
     }
-    Ok(())
+
+    made.insert(slot.to_string(), subvolume.uuid);
+    save(cx, &made)?;
+    if fs::symlink_metadata(dir.join(slot)).is_ok() {
+        bail!("{SNAPSHOTS}/{slot} is in the way: it was made during this apply; move it away");
+    }
+    fs::rename(&snap, dir.join(slot)).with_context(|| format!("renaming {path}"))?;
+    step()?;
+    // The snapshot's own files and its name are in one filesystem, and both have to be there before
+    // the image that boots it is.
+    cx.runner.check(&Cmd::new("sync").arg("-f").arg(dir.join(slot).display().to_string()))?;
+    made.remove(&name);
+    save(cx, &made)
 }
 
 /// `path` inside the snapshot, refused when a symlink on the way could lead out of it: an absolute

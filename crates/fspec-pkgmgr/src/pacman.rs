@@ -11,7 +11,7 @@ use fspec_core::runner::Cmd;
 
 use crate::aurora;
 use crate::family::Family;
-use crate::pkgs::{install, live_versions, reinstall_cmds, transact};
+use crate::pkgs::{install, install_cmds, live_versions, reinstall_cmds, run_all};
 
 /// Whether `/etc/pacman.conf` is the one `cachyos(march = ...)` writes.
 pub(crate) fn conf_current(cx: &Cx, march: Option<&str>) -> bool {
@@ -69,28 +69,24 @@ pub(crate) fn configure(cx: &Cx, journal: &mut Journal, march: Option<&str>) -> 
 pub(crate) fn remove_negated(cx: &Cx, journal: &mut Journal, gone: &[String], adds: &[String]) -> Result<()> {
     let live = live_versions(cx, Family::Pacman, gone)?;
     let installed = aurora::removable(cx, gone.iter().filter(|n| live.contains_key(*n)).cloned().collect())?;
-    if adds.is_empty() {
-        if installed.is_empty() {
-            return Ok(());
-        }
-        for cmd in reinstall_cmds(cx, Family::Pacman, &installed) {
+    if installed.is_empty() {
+        return match adds.is_empty() {
+            true => Ok(()),
+            false => install(cx, Family::Pacman, adds, None),
+        };
+    }
+    let back = reinstall_cmds(cx, Family::Pacman, &installed);
+    let replacing = install_cmds(cx, Family::Pacman, adds, None, None)?;
+    // What Aurora already provides installs nothing, and then nothing replaces what is removed.
+    if adds.is_empty() || replacing.is_empty() {
+        for cmd in back {
             journal.record(Undo::Run { cmd })?;
         }
-        cx.runner.check(&Cmd::new("pacman").args(["-R", "--noconfirm"]).args(&installed))?;
-        return aurora::check_boot(cx);
+        return cx.runner.check(&Family::Pacman.remove(&installed)).map(drop);
     }
-    let replaced = match installed.is_empty() {
-        true => Ok(()),
-        false => {
-            cx.runner.check(&Cmd::new("pacman").args(["-Rdd", "--noconfirm"]).args(&installed))?;
-            aurora::check_boot(cx)
-        }
-    };
-    let Err(e) = replaced.and_then(|()| install(cx, Family::Pacman, adds, None)) else { return Ok(()) };
-    if installed.is_empty() {
-        return Err(e);
-    }
-    match transact(cx, Family::Pacman, &reinstall_cmds(cx, Family::Pacman, &installed)) {
+    let removed = cx.runner.check(&Cmd::new("pacman").args(["-Rdd", "--noconfirm"]).args(&installed));
+    let Err(e) = removed.and_then(|_| run_all(cx, &replacing)) else { return Ok(()) };
+    match run_all(cx, &back) {
         Ok(()) => Err(e),
         Err(back) => Err(e.context(format!("putting {} back: {back:#}", installed.join(" ")))),
     }

@@ -106,6 +106,18 @@ fn releases() -> String {
     format!("https://github.com/{PUBLISHER}/releases/download/")
 }
 
+/// The files a `pacman.conf` can take `[aurora]` from besides itself: what its `Include`s outside
+/// the other repos name, or the directory of one with a wildcard.
+pub fn includes(conf: &str) -> Vec<String> {
+    let ours = sections(conf).into_iter().filter(|(n, _)| n == "options" || is_aurora(n));
+    let named = ours.flat_map(|(_, keys)| keys).filter(|(k, _)| k == "Include").map(|(_, v)| v);
+    let path = |v: String| match v.split_once(['*', '?', '[']) {
+        Some((before, _)) => before.rsplit_once('/').map_or(String::new(), |(dir, _)| dir.to_string()),
+        None => v,
+    };
+    named.map(path).collect()
+}
+
 /// Refuses a tag that is not a publication's: it becomes a path and a line of `pacman.conf`.
 pub fn check_tag(tag: &str) -> Result<()> {
     if !tag.starts_with(PUBLICATION) || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {

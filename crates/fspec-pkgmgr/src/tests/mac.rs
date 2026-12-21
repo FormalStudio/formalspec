@@ -2,12 +2,15 @@
 //! previous boot entry, and what a stop at any point leaves of either.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, UNIX_EPOCH};
 
+use fspec_core::apply::Routed;
 use fspec_core::runner::{Cmd, Runner};
 
 use super::*;
@@ -57,14 +60,21 @@ struct Mac {
     w: World,
     installed: Mutex<BTreeMap<String, String>>,
     publications: BTreeMap<String, BTreeMap<String, String>>,
-    subvolumes: Mutex<BTreeSet<PathBuf>>,
+    /// The UUID of each subvolume, by the inode a rename keeps.
+    subvolumes: Mutex<BTreeMap<u64, String>>,
+    /// Whether this process has checked a signature.
+    verified: AtomicBool,
+    /// Whether packages changed since Aurora's check ran, in this process and at all.
+    unchecked: [AtomicBool; 2],
+    /// What pacman was allowed to do and should not have been.
+    broken: Mutex<Vec<String>>,
     unmounted: &'static str,
     /// Bytes the ESP holds.
     capacity: u64,
     /// Commands that start so exit 1 without doing anything.
     fails: &'static str,
-    /// What Aurora's check prints when it fails, from the nth time it runs.
-    unbootable: Option<usize>,
+    /// The runs of Aurora's check that fail whatever is installed, counted from 1.
+    unbootable: Range<usize>,
     /// Every command, with the publication pacman ran on: its server, and whose database.
     log: Mutex<Vec<(String, String)>>,
 }
@@ -107,6 +117,13 @@ fn image(version: &str) -> Vec<u8> {
     ])
 }
 
+impl Drop for Mac {
+    fn drop(&mut self) {
+        let broken = std::mem::take(&mut *self.broken.lock().unwrap());
+        assert!(std::thread::panicking() || broken.is_empty(), "{broken:#?}");
+    }
+}
+
 impl Runner for Mac {
     fn run(&self, cmd: &Cmd) -> anyhow::Result<Output> {
         let failed = |why: &str| Ok(Output { status: 1, stderr: why.into(), ..Output::default() });
@@ -117,6 +134,9 @@ impl Runner for Mac {
         self.log.lock().unwrap().push((line.clone(), self.on()));
         if !self.fails.is_empty() && line.starts_with(self.fails) {
             return failed("it failed");
+        }
+        if ["pacman -S", "pacman -R", "pacman -U"].iter().any(|c| line.starts_with(c)) && !line.contains(" -Sp ") {
+            self.allow(&line);
         }
         let out = self.answer(cmd, &line)?;
         match step() {
@@ -136,10 +156,13 @@ impl Mac {
             installed: Mutex::default(),
             publications: BTreeMap::new(),
             subvolumes: Mutex::default(),
+            verified: AtomicBool::new(false),
+            unchecked: Default::default(),
+            broken: Mutex::default(),
             unmounted: "-",
             capacity: 1 << 28,
             fails: "",
-            unbootable: None,
+            unbootable: 0..0,
             log: Mutex::default(),
         };
         mac.publish(PIN, &["linux-aurora-7.3-85", "aura-1.0-1", "mesa-aurora-27.0-1", "upower-aurora-1.91-1"]);
@@ -194,18 +217,80 @@ impl Mac {
     /// Installs the kernel's files as its package and Aurora's hooks do.
     fn build(&self, version: &str) {
         let modules = self.w.paths.system("/usr/lib/modules");
+        let unified = !modules.exists() || self.exists(UKI);
         let _ = fs::remove_dir_all(&modules);
         self.put(&format!("/usr/lib/modules/{}/pkgbase", release(version)), "linux-aurora\n");
+        self.put(&format!("/usr/lib/modules/{}/vmlinuz", release(version)), format!("MZ {version}"));
         self.put("/boot/vmlinuz-linux-aurora", format!("MZ {version}"));
         self.put("/boot/initramfs-linux-aurora.img", format!("cpio {version}"));
-        self.put(UKI, image(version));
+        if unified {
+            self.put(UKI, image(version));
+        }
     }
 
-    /// Reboots into what is installed.
+    /// Reboots, into what the kernel image holds.
     fn start(&self) {
-        let uki = fs::File::options().write(true).open(self.w.paths.system(UKI)).unwrap();
-        uki.set_modified(UNIX_EPOCH + Duration::from_secs(BOOTED - 60)).unwrap();
-        self.w.answer("uname -r", 0, &format!("{}\n", release(&self.version("linux-aurora").unwrap())));
+        let uki = self.read(UKI).unwrap();
+        let file = fs::File::options().write(true).open(self.w.paths.system(UKI)).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(BOOTED - 60)).unwrap();
+        self.w.answer("uname -r", 0, &format!("{}\n", uki::text_of(uki::section(&uki, ".uname").unwrap())));
+        self.exit();
+    }
+
+    /// Ends the process: what fspec knows is what is on disk.
+    fn exit(&self) {
+        crate::publication::forget(&self.w.cx(Scope::System));
+        self.verified.store(false, SeqCst);
+        self.unchecked[0].store(false, SeqCst);
+    }
+
+    fn limine(&self) -> bool {
+        ["native\n", "switched\n"].contains(&self.text(STATE).as_str())
+            && !self.exists("/var/lib/omarchy/limine.enabled")
+    }
+
+    /// What has to hold whenever pacman changes something, in every test here.
+    fn allow(&self, line: &str) {
+        let pin = &self.w.lock.aurora["h"].snapshot;
+        let mut broken = Vec::new();
+        if self.on() != format!("{pin}+{pin}") {
+            broken.push(format!("on {}", self.on()));
+        }
+        if !self.verified.load(SeqCst) {
+            broken.push("before the publication was verified".to_string());
+        }
+        if self.limine() && self.exists(UKI) {
+            if catch_unwind(AssertUnwindSafe(|| self.previous())).is_err() {
+                broken.push("without a system to go back to".to_string());
+            }
+            if !self.text(MENU_FILE).ends_with(ENTRY) {
+                broken.push("without the previous entry in the menu".to_string());
+            }
+        }
+        if self.limine() && self.unchecked[0].load(SeqCst) {
+            broken.push("before the change ahead of it was checked".to_string());
+        }
+        self.unchecked.iter().for_each(|u| u.store(true, SeqCst));
+        self.broken.lock().unwrap().extend(broken.into_iter().map(|b| format!("`{line}` ran {b}")));
+    }
+
+    /// Whether what the menu starts by default is what is installed.
+    fn bootable(&self) -> bool {
+        let version = self.version("linux-aurora").unwrap();
+        self.read(UKI).is_none_or(|uki| uki == image(&version))
+            && self.exists(&format!("/usr/lib/modules/{}/vmlinuz", release(&version)))
+    }
+
+    fn uuid(&self, path: &Path) -> Option<String> {
+        let ino = std::os::unix::fs::MetadataExt::ino(&fs::symlink_metadata(path).ok()?);
+        self.subvolumes.lock().unwrap().get(&ino).cloned()
+    }
+
+    fn subvolume(&self, path: &Path) {
+        let ino = std::os::unix::fs::MetadataExt::ino(&fs::symlink_metadata(path).unwrap());
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let uuid = format!("e7a036b7-7ad7-1d4f-971b-{:012x}", NEXT.fetch_add(1, SeqCst));
+        self.subvolumes.lock().unwrap().insert(ino, uuid);
     }
 
     fn put(&self, path: &str, body: impl AsRef<[u8]>) {
@@ -263,10 +348,10 @@ impl Mac {
                 names.iter().for_each(|n| drop(self.installed.lock().unwrap().remove(*n)));
                 ok(String::new())
             }
-            ("pacman", ["-Syu", _, _, _, _, names @ ..]) => {
-                self.transaction(names);
-                ok(String::new())
-            }
+            ("pacman", ["-Syu", _, _, _, _, names @ ..]) => match self.transaction(names) {
+                Ok(()) => ok(String::new()),
+                Err(_) => Ok(Output { status: 1, stderr: "stopped halfway".into(), ..Output::default() }),
+            },
             ("vercmp", [a, b]) => ok(if a == b {
                 "0"
             } else if newer(a, b) {
@@ -293,23 +378,30 @@ impl Mac {
                         copy(&self.w.paths.root.join(dir), &last.join(dir));
                     }
                 }
-                self.subvolumes.lock().unwrap().insert(last);
+                self.subvolume(&last);
                 ok(String::new())
             }
-            ("btrfs", ["subvolume", "show", _]) => match self.subvolumes.lock().unwrap().contains(&last) {
-                true => ok(format!("root/.snapshots/{}\n\tName: x\n", last.file_name().unwrap().display())),
-                false => Ok(Output { status: 1, ..Output::default() }),
+            ("btrfs", ["subvolume", "show", _]) => match self.uuid(&last) {
+                Some(uuid) => {
+                    let name = last.file_name().unwrap().display();
+                    ok(format!(
+                        "root/.snapshots/{name}\n\tName: \t\t\t{name}\n\tUUID: \t\t\t{uuid}\n\tParent UUID: \t\t-\n"
+                    ))
+                }
+                None => Ok(Output { status: 1, ..Output::default() }),
             },
             ("btrfs", ["subvolume", "delete", ..]) => {
                 // The real one follows a symlink.
                 let real = fs::canonicalize(&last)?;
+                let ino = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&real)?);
                 fs::remove_dir_all(&real)?;
-                self.subvolumes.lock().unwrap().remove(&last);
+                self.subvolumes.lock().unwrap().remove(&ino);
                 ok(String::new())
             }
             ("/usr/bin/aurora-limine-check", _) => {
                 let ran = self.log.lock().unwrap().iter().filter(|(l, _)| l == line).count();
-                match self.unbootable.is_some_and(|from| ran >= from) {
+                self.unchecked.iter().for_each(|u| u.store(false, SeqCst));
+                match self.unbootable.contains(&ran) || !self.bootable() {
                     true => Ok(Output {
                         status: 1,
                         stdout: "ok: state native\nFAIL: .linux differs: stale UKI\n".into(),
@@ -317,6 +409,16 @@ impl Mac {
                     }),
                     false => ok(String::new()),
                 }
+            }
+            ("pacman-key", ["--verify", sig, db]) => {
+                let (sig, db) = (fs::read_to_string(sig)?, fs::read(db)?);
+                let signed = |tag: &String| {
+                    let url = format!("{}/aurora.db", fspec_core::aurora::snapshot_url(tag));
+                    self.w.fetch.bodies.get(&url) == Some(&db)
+                };
+                let good = self.publications.keys().any(|tag| signed(tag) && sig == format!("signed {tag}"));
+                self.verified.store(good, SeqCst);
+                Ok(Output { status: i32::from(!good), stderr: "BAD signature".into(), ..Output::default() })
             }
             ("sh", _) => self.shell(&args),
             _ => self.w.runner.run(cmd),
@@ -331,7 +433,7 @@ impl Mac {
 
     /// `pacman -Syu names`: upgrades what is older, and sets a named package to the version of the
     /// repo even when that is a downgrade.
-    fn transaction(&self, names: &[&str]) {
+    fn transaction(&self, names: &[&str]) -> anyhow::Result<()> {
         let kernel = self.version("linux-aurora");
         let on = self.on();
         let (server, db) = on.split_once('+').unwrap();
@@ -348,19 +450,21 @@ impl Mac {
                 installed.insert(name.to_string(), "1".into());
             }
         }
-        if !self.exists(UKI) {
-            return;
-        }
+        step()?;
         let now = self.version("linux-aurora");
         if now != kernel {
             self.build(&now.unwrap());
         }
+        step()?;
         // Aurora's hook writes the menu anew, and fspec's follows by name.
-        self.put(MENU_FILE, MENU);
+        let file = if self.exists(UKI) { "linux.efi" } else { "Image" };
+        self.put(MENU_FILE, MENU.replace("linux.efi", file));
+        step()?;
         if let Some(exec) = self.text(HOOK_FILE).lines().find_map(|l| l.strip_prefix("Exec = /bin/sh ")) {
             let at = |p: &str| self.w.paths.system(p).display().to_string();
             self.shell(&[&at(exec), &at("/boot/efi")]).unwrap();
         }
+        step()
     }
 
     fn cx(&self) -> Cx<'_> {
@@ -368,7 +472,9 @@ impl Mac {
     }
 
     fn apply_all(&self, want: &[Desired]) -> anyhow::Result<Plan> {
-        apply_scope(&self.cx(), &ALL, want)
+        let plan = apply_scope(&self.cx(), &ALL, want)?;
+        assert!(!self.limine() || !self.unchecked[1].load(SeqCst), "done with nothing said about what boots next");
+        Ok(plan)
     }
 
     fn apply(&self, packages: &[&str]) -> anyhow::Result<Plan> {
@@ -402,7 +508,7 @@ impl Mac {
         let line = uki::text_of(uki::section(&bytes, ".cmdline").unwrap());
         let snapshot = line.split("subvol=root").nth(1).unwrap().split(',').next().unwrap().to_string();
         let subvolume = self.w.paths.system(&snapshot);
-        assert!(self.subvolumes.lock().unwrap().contains(&subvolume) && subvolume.is_dir(), "{snapshot} is gone");
+        assert!(self.uuid(&subvolume).is_some() && subvolume.is_dir(), "{snapshot} is gone");
         let version = uki::text_of(uki::section(&bytes, ".uname").unwrap()).replace("-ARCH", "");
         uki::verify(&image(&version), &bytes, &line).unwrap();
         assert!(subvolume.join("usr/lib/modules").join(release(&version)).is_dir());
@@ -452,7 +558,7 @@ fn a_kernel_change_swaps_the_kept_system_only_once_it_is_on_disk() {
         log.iter().position(|(l, _)| l.starts_with(&part)).unwrap_or_else(|| panic!("{part} in {log:#?}"))
     };
     let order = [
-        at(&format!("btrfs subvolume snapshot ROOT/ ROOT{TWO}")),
+        at("btrfs subvolume snapshot ROOT/ ROOT/.snapshots/aurora-previous-new-"),
         at(&format!("sync -f ROOT{TWO}")),
         at("sync -f ROOT/boot/efi"),
         at(&format!("btrfs subvolume delete --recursive ROOT{ONE}")),
@@ -468,72 +574,358 @@ fn a_kernel_change_swaps_the_kept_system_only_once_it_is_on_disk() {
     assert_eq!((mac.previous().as_str(), mac.exists(TWO)), (ONE, false));
 }
 
-/// Applies the next kernel with a stop at each step in turn, and hands each Mac to `check` with
-/// whether the apply still succeeded.
-fn stopped_at_each_step(stop: fn(), check: impl Fn(Mac, bool)) {
-    for n in 0.. {
-        let mac = kept().next();
-        let steps = std::rc::Rc::new(std::cell::Cell::new(0));
-        let taken = steps.clone();
+/// Runs `act` on a Mac from `set` with a stop at each step in turn, and hands each to `check` with
+/// what `act` still returned.
+fn stopped_at_each_step(
+    set: impl Fn() -> Mac + Sync,
+    act: impl Fn(&Mac) -> bool + Sync,
+    stop: fn(),
+    check: impl Fn(Mac, bool) + Sync,
+) {
+    let (next, steps) = (AtomicUsize::new(0), AtomicUsize::new(usize::MAX));
+    let one = |n: usize| {
+        let mac = set();
+        let taken = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = taken.clone();
         let hook = move || {
-            taken.set(taken.get() + 1);
-            if taken.get() == n + 1 {
+            count.set(count.get() + 1);
+            if count.get() == n + 1 {
                 stop();
                 anyhow::bail!("stopped");
             }
             Ok(())
         };
-        let done = catch_unwind(AssertUnwindSafe(|| hooked(hook, || mac.apply(&[]).is_ok())));
+        let done = catch_unwind(AssertUnwindSafe(|| hooked(hook, || act(&mac))));
         HOOK.set(None);
-        if steps.get() <= n {
-            assert!(done.unwrap() && n > 30, "only {n} steps");
-            return;
+        if taken.get() > n {
+            return check(mac, done.unwrap_or(false));
         }
-        check(mac, done.unwrap_or(false));
+        assert!(done.is_ok(), "it fails without a stop");
+        steps.fetch_min(n, SeqCst);
+    };
+    std::thread::scope(|threads| {
+        for _ in 0..8 {
+            threads.spawn(|| {
+                while let n = next.fetch_add(1, SeqCst)
+                    && n < steps.load(SeqCst)
+                {
+                    one(n);
+                }
+            });
+        }
+    });
+    assert!(steps.load(SeqCst) > 15, "only {steps:?} steps");
+}
+
+fn kernel_of(mac: &Mac) -> String {
+    let uki = mac.read(IMAGE).unwrap();
+    uki::text_of(uki::section(&uki, ".uname").unwrap())
+}
+
+/// Applies until it works, as the errors say to.
+fn recovered(mac: &Mac, want: &[Desired]) {
+    if !mac.bootable() {
+        let err = format!("{:#}", mac.apply_all(want).unwrap_err());
+        assert!(err.contains("do not reboot") || err.contains("reboot first"), "{err}");
+        // aurora-limine-update, by hand.
+        mac.build(&mac.version("linux-aurora").unwrap());
+        mac.start();
     }
+    mac.apply_all(want).unwrap();
+    mac.previous();
+    let pin = &mac.w.lock.aurora["h"].snapshot;
+    assert!(mac.bootable() && mac.on() == format!("{pin}+{pin}"));
+    assert!(mac.text(MENU_FILE).ends_with(ENTRY));
+    assert!(!mac.w.paths.system("/var/lib/fspec/boot-unconfirmed").exists());
 }
 
 #[test]
 fn a_failure_at_any_step_leaves_a_previous_system_and_the_old_pacman() {
     stopped_at_each_step(
+        || kept().next(),
+        |mac| mac.apply(&[]).is_ok(),
         || {},
         |mac, done| {
-            let slot = mac.previous();
-            if done {
-                return;
+            mac.previous();
+            if !done {
+                assert_eq!(kernel_of(&mac), release("7.3-85"));
+                assert_eq!((mac.text(CONF).as_str(), mac.on()), (AURORA_CONF, format!("{PIN}+{PIN}")));
             }
-            let kernel = uki::text_of(uki::section(&mac.read(IMAGE).unwrap(), ".uname").unwrap());
-            assert_eq!(kernel, release("7.3-85"), "{slot}");
-            assert_eq!((mac.text(CONF).as_str(), mac.on()), (AURORA_CONF, format!("{PIN}+{PIN}")));
-            // Nothing of the failure stops the next one.
-            if mac.version("linux-aurora").as_deref() == Some("7.3-85") {
-                mac.apply(&[]).unwrap();
-                mac.previous();
-                assert_eq!(mac.text(CONF), Mac::conf_of(NEXT));
-            }
+            recovered(&mac, &[aurora_res(&[])]);
         },
     );
 }
 
+fn power_cut() {
+    // Without the message a panic prints.
+    std::panic::resume_unwind(Box::new("power cut"))
+}
+
+/// After a cut the Mac starts what is installed or the previous system, and the next apply gets
+/// it to `want`.
+fn survives(mac: Mac, want: &[Desired]) {
+    mac.previous();
+    assert!(mac.bootable() || mac.text(MENU_FILE).ends_with(ENTRY), "nothing in the menu starts");
+    let conf = mac.text(CONF);
+    assert!(fspec_core::aurora::check_conf(&conf).is_ok(), "{conf}");
+    assert!(mac.read(DB).is_none_or(|db| crate::publication::is_whole(&db)));
+    mac.start();
+    recovered(&mac, want);
+}
+
 #[test]
-fn a_power_cut_at_any_step_leaves_a_previous_system_and_a_whole_pacman_conf() {
-    stopped_at_each_step(
-        || panic!("power cut"),
-        |mac, _| {
-            mac.previous();
-            let conf = mac.text(CONF);
-            assert!(conf == AURORA_CONF || conf == Mac::conf_of(NEXT), "{conf}");
-            assert!(mac.read(DB).is_some_and(|db| crate::publication::is_whole(&db)));
-            let committed = mac.w.state(Scope::System).generation == 2;
-            Journal::recover(&state_dir(&mac.w.paths, Scope::System), &mac).unwrap();
-            let tag = if committed { NEXT } else { PIN };
-            assert_eq!((mac.text(CONF), mac.on()), (Mac::conf_of(tag), format!("{tag}+{tag}")));
-            mac.start();
-            mac.apply(&[]).unwrap();
-            mac.previous();
-            assert_eq!(mac.version("linux-aurora").as_deref(), Some("7.3-86"));
-        },
-    );
+fn a_power_cut_at_any_step_of_a_kernel_change_is_recovered() {
+    let act = |mac: &Mac| mac.apply(&[]).is_ok();
+    stopped_at_each_step(|| kept().next(), act, power_cut, |mac, _| survives(mac, &[aurora_res(&[])]));
+}
+
+fn named(name: &str) -> Desired {
+    pkg(name, json!({"kind": "pacman"}), "pinned")
+}
+
+const BTOP: &str = "pacman -Syu --noconfirm --needed --overwrite /etc/* btop";
+
+/// Two packages to remove and one that does not install, on the first apply that pins.
+fn failing() -> Mac {
+    let mac = kept();
+    mac.apply_all(&[aurora_res(&[]), named("htop"), named("jq")]).unwrap();
+    mac.put(CONF, AURORA_CONF.replace(&fspec_core::aurora::snapshot_url(PIN), FEED));
+    mac.delete(DB);
+    mac.delete(SIG);
+    let mut mac = mac.next();
+    mac.fails = BTOP;
+    mac.take();
+    mac
+}
+
+#[test]
+fn a_power_cut_at_any_step_of_an_apply_that_rolls_back_is_recovered() {
+    let want = [aurora_res(&[]), named("btop")];
+    let act = |mac: &Mac| mac.apply_all(&want).is_ok();
+    stopped_at_each_step(failing, act, power_cut, |mut mac, _| {
+        mac.fails = "";
+        survives(mac, &want);
+    });
+}
+
+#[test]
+fn a_power_cut_at_any_step_of_a_recovery_is_recovered() {
+    let want = [aurora_res(&[]), named("htop"), named("jq")];
+    let cut = || {
+        let mac = failing();
+        let journal = mac.w.paths.system("/var/lib/fspec/journal.json");
+        // With both removals done and their undo on record.
+        let hook = move || {
+            let steps = fs::read_to_string(&journal).unwrap_or_default();
+            assert!(steps.matches("-Syu").count() < 2 || !HALT.get());
+            Ok(())
+        };
+        HALT.set(true);
+        assert!(catch_unwind(AssertUnwindSafe(|| hooked(hook, || mac.apply_all(&want[..1])))).is_err());
+        HALT.set(false);
+        HOOK.set(None);
+        mac.start();
+        mac
+    };
+    let act = |mac: &Mac| mac.apply_all(&want).is_ok();
+    stopped_at_each_step(cut, act, power_cut, |mac, _| survives(mac, &want));
+}
+
+thread_local! {
+    static HALT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[test]
+fn a_rollback_to_generation_zero_changes_packages_on_the_pin_with_a_system_to_go_back_to() {
+    let installed = || {
+        let mac = kept();
+        mac.apply_all(&[aurora_res(&[]), named("htop"), named("jq")]).unwrap();
+        mac.take();
+        mac.next()
+    };
+    let mac = installed();
+    mac.apply_all(&[]).unwrap();
+    let on = format!("{NEXT}+{NEXT}");
+    let removed = ["htop", "jq"].map(|n| (format!("pacman -R --noconfirm {n}"), on.clone()));
+    let ran = mac.transactions();
+    assert!(removed.iter().all(|r| ran.contains(r)), "{ran:#?}");
+
+    let mut mac = installed();
+    mac.fails = "pacman -R --noconfirm jq";
+    let err = format!("{:#}", mac.apply_all(&[]).unwrap_err());
+    assert!(err.contains("rolled back"), "{err}");
+    // The undo took the pinned kernel, and the one that ran before it is kept.
+    assert!(mac.transactions().contains(&(format!("{UPGRADE} htop"), format!("{NEXT}+{NEXT}"))));
+    assert_eq!((mac.version("linux-aurora").as_deref(), mac.previous().as_str()), (Some("7.3-86"), TWO));
+
+    let act = |mac: &Mac| mac.apply_all(&[]).is_ok();
+    stopped_at_each_step(installed, act, power_cut, |mac, _| survives(mac, &[aurora_res(&[]), named("jq")]));
+}
+
+#[test]
+fn a_second_removal_is_undone_only_after_the_first_was_checked() {
+    let mut mac = failing();
+    // Both removals pass, the install of btop fails without a change, then the undos.
+    mac.unbootable = 4..6;
+    let err = format!("{:#}", mac.apply_all(&[aurora_res(&[]), named("btop")]).unwrap_err());
+    assert_eq!(err.matches("do not reboot").count(), 2, "{err}");
+    let log: Vec<String> = mac.take().into_iter().map(|(l, _)| l).collect();
+    let undo = |n: &str| log.iter().rposition(|l| *l == format!("{UPGRADE} {n}")).unwrap();
+    let (first, second) = (undo("htop").min(undo("jq")), undo("htop").max(undo("jq")));
+    assert!(log[first..second].iter().any(|l| l.contains("limine-check")), "{log:#?}");
+}
+
+#[test]
+fn a_mac_that_failed_its_boot_check_is_not_done_until_it_passes() {
+    let mut mac = kept().next();
+    // The check ahead of the kernel's own replacement passes.
+    mac.unbootable = 2..99;
+    assert!(mac.error(&[]).contains("do not reboot"));
+    assert_eq!(mac.transactions().len(), 1);
+    // The packages are in, so pacman has nothing to do, and the default entry is as broken.
+    mac.unbootable = 1..99;
+    assert!(mac.error(&[]).contains("do not reboot"));
+    assert_eq!(mac.transactions(), []);
+    // The same with nothing to apply at all.
+    mac.pin(PIN);
+    assert!(mac.plan(&[]).changes.is_empty());
+    assert!(mac.error(&[]).contains("do not reboot"));
+    mac.pin(NEXT);
+    mac.unbootable = 0..0;
+    recovered(&mac, &[aurora_res(&[])]);
+}
+
+#[test]
+fn a_damaged_cache_is_downloaded_again_and_never_used() {
+    let cached = |f: &str| format!("/var/cache/fspec/aurora/{NEXT}/{f}");
+    let other = || aurora_db(&["linux-aurora-7.3-99", "htop-1-1"]);
+    let damage: [(&str, Vec<u8>); 3] =
+        [("aurora.db.sig", vec![]), ("aurora.db.sig", b"signed testing-20261221.8".to_vec()), ("aurora.db", other())];
+    for (file, bytes) in damage {
+        let mut mac = kept().next();
+        let good = [cached("aurora.db"), cached("aurora.db.sig")];
+        crate::aurora_lines(&mac.cx());
+        let before = good.each_ref().map(|f| mac.read(f).unwrap());
+        mac.exit();
+        mac.put(&cached(file), &bytes);
+        let fetch = std::mem::take(&mut mac.w.fetch);
+        assert!(mac.error(&[]).contains(NEXT), "offline, there is nothing to run on");
+        assert_eq!((mac.transactions(), mac.text(CONF).as_str()), (vec![], AURORA_CONF));
+        mac.w.fetch = fetch;
+        mac.apply(&[]).unwrap();
+        assert_eq!(good.each_ref().map(|f| mac.read(f).unwrap()), before);
+    }
+}
+
+#[test]
+fn a_snapshot_fspec_has_no_record_of_is_never_deleted() {
+    let foreign = |mac: &Mac| {
+        fs::create_dir(mac.w.paths.system(TWO)).unwrap();
+        mac.subvolume(&mac.w.paths.system(TWO));
+    };
+    // Someone's snapshot of the one fspec made, which has its record inside.
+    let copied = |mac: &Mac| {
+        copy(&mac.w.paths.system(ONE), &mac.w.paths.system(TWO));
+        mac.subvolume(&mac.w.paths.system(TWO));
+    };
+    for set in [&foreign as &dyn Fn(&Mac), &copied] {
+        let mac = kept().next();
+        set(&mac);
+        let err = mac.error(&[]);
+        assert!(err.contains(&format!("{TWO} is in the way")), "{err}");
+        assert!(mac.exists(TWO) && mac.previous() == ONE && mac.text(CONF) == AURORA_CONF);
+    }
+    // One fspec made, with either record gone.
+    for record in ["/var/lib/fspec/aurora-previous.json", &format!("{ONE}/etc/fspec/aurora-previous")] {
+        let mac = kept();
+        mac.delete(IMAGE);
+        mac.delete(record);
+        assert!(mac.error(&[]).contains(&format!("{ONE} is in the way")), "{record}");
+        assert!(mac.exists(ONE));
+    }
+}
+
+#[test]
+fn nothing_else_may_write_the_repo_the_pin_holds() {
+    let mac = kept();
+    fs::create_dir_all(mac.w.paths.system("/etc/pacman.d")).unwrap();
+    let backends: Vec<&dyn Backend> = ALL.into_iter().chain([&fspec_files::FileBackend as &dyn Backend]).collect();
+    let refused = |path: &str| {
+        let file = json!({"kind": "file", "path": path, "content": "x"});
+        let file = Desired { resource: serde_json::from_value(file).unwrap(), owner: None };
+        let state = mac.w.state(Scope::System);
+        let plan = plan_scope(&mac.cx(), &backends, &[aurora_res(&[]), file], &state).unwrap();
+        plan.unsupported.iter().any(|u| u.contains("is distro's alone on this host"))
+    };
+    std::os::unix::fs::symlink(mac.w.paths.system("/etc"), mac.w.paths.system("/srv")).unwrap();
+    for path in ["/etc/pacman.conf", "/etc/pacman.d/../pacman.conf", "/srv/pacman.conf"] {
+        assert!(refused(path), "{path}");
+    }
+    assert!(!refused("/etc/pacman.d/mirrorlist") && !refused("/etc/pacman.d/extra.conf"));
+    mac.put(CONF, AURORA_CONF.replacen("[options]", "[options]\nInclude = /etc/pacman.d/*.conf", 1));
+    assert!(refused("/etc/pacman.d/extra.conf") && !refused("/etc/makepkg.conf"));
+
+    // Anything else that moves it, with no install to notice.
+    let mac = kept().next();
+    let (conf, db) = (mac.w.paths.system(CONF), mac.w.paths.system(DB));
+    let new = mac.w.fetch.bodies[&format!("{}/aurora.db", fspec_core::aurora::snapshot_url(NEXT))].clone();
+    mac.has("linux-aurora", "7.3-86");
+    mac.build("7.3-86");
+    mac.start();
+    let hook = move || {
+        if fs::read(&db).is_ok_and(|b| b == new) {
+            fs::write(&conf, AURORA_CONF.replace(&fspec_core::aurora::snapshot_url(PIN), FEED)).unwrap();
+        }
+        Ok(())
+    };
+    let err = format!("{:#}", hooked(hook, || mac.apply(&[])).unwrap_err());
+    assert!(err.contains(&format!("took pacman off {NEXT}")), "{err}");
+    assert_eq!(mac.transactions(), []);
+}
+
+#[test]
+fn a_command_alone_gets_no_package_change_past_the_gate() {
+    // Whatever gave it, and with nothing prepared ahead of it.
+    let remove = Cmd::new("pacman").args(["-R", "--noconfirm", "htop"]);
+    let run = |mac: &Mac, undoing: bool| {
+        let direct = mac.cx();
+        Routed { cx: &direct, backends: &ALL, undoing }.run(&remove).map(drop)
+    };
+    let installed = || {
+        let mac = kept();
+        mac.apply(&["htop"]).unwrap();
+        mac.take();
+        mac
+    };
+    let mac = installed();
+    mac.delete(IMAGE);
+    let err = format!("{:#}", run(&mac, false).unwrap_err());
+    assert!(err.contains("`pacman -R --noconfirm htop` did not run"), "{err}");
+    let mac = installed().next();
+    let err = format!("{:#}", run(&mac, false).unwrap_err());
+    assert!(err.contains(&format!("pacman is not on {NEXT}")), "{err}");
+    assert_eq!(mac.transactions(), []);
+
+    // An undo puts back what it needs first.
+    mac.delete(IMAGE);
+    run(&mac, true).unwrap();
+    mac.previous();
+    assert_eq!(mac.transactions(), [("pacman -R --noconfirm htop".to_string(), format!("{NEXT}+{NEXT}"))]);
+}
+
+#[test]
+fn a_mac_the_spec_does_not_name_as_one_changes_no_package() {
+    let mut w = World::on("arch", &[]);
+    for (path, body) in [("/proc/device-tree/compatible", "apple,j604\0apple,arm-platform\0"), (CONF, AURORA_CONF)] {
+        let path = w.paths.system(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+    w.lock = Lock::default();
+    w.answer("pacman -Q", 1, "");
+    let err = format!("{:#}", w.apply(Scope::System, &[named("htop")]).unwrap_err());
+    assert!(err.contains("declare arch(hardware = \"aurora-silicon\")"), "{err}");
+    assert_eq!(pacman_changes(&w), Vec::<String>::new());
 }
 
 #[test]
@@ -545,11 +937,12 @@ fn only_the_two_snapshots_of_the_entry_are_ever_deleted() {
     let slot = mac.w.paths.system(TWO);
     std::os::unix::fs::symlink(&outside, &slot).unwrap();
     // btrfs itself would answer for the subvolume behind the link.
-    mac.subvolumes.lock().unwrap().insert(slot.clone());
+    mac.subvolume(&slot);
     assert!(mac.error(&[]).contains(&format!("{TWO} is not a directory, so fspec leaves it alone")));
     assert!(outside.is_dir());
     fs::remove_file(&slot).unwrap();
-    mac.subvolumes.lock().unwrap().remove(&slot);
+    let one = mac.uuid(&mac.w.paths.system(ONE));
+    mac.subvolumes.lock().unwrap().retain(|_, uuid| one.as_ref() == Some(uuid));
 
     fs::create_dir(&slot).unwrap();
     assert!(mac.error(&[]).contains(&format!("{TWO} is not a snapshot fspec made")));
@@ -682,9 +1075,7 @@ fn a_missing_or_changed_part_of_the_entry_is_drift_and_comes_back() {
     changed[600] ^= 1;
     mac.put(IMAGE, changed);
     repaired("is not the file fspec wrote", TWO);
-    let slot = mac.w.paths.system(TWO);
-    fs::remove_dir_all(&slot).unwrap();
-    mac.subvolumes.lock().unwrap().remove(&slot);
+    fs::remove_dir_all(mac.w.paths.system(TWO)).unwrap();
     repaired("has no snapshot /.snapshots/aurora-previous-2", ONE);
     mac.delete(IMAGE);
     repaired("has no /boot/efi/fspec/previous.efi", ONE);
@@ -715,6 +1106,13 @@ fn a_kernel_that_has_not_booted_is_never_kept() {
     mac.start();
     mac.put("/boot/vmlinuz-linux-aurora", "MZ other");
     refused(&mac, "does not hold /boot/vmlinuz-linux-aurora");
+    mac.put("/boot/vmlinuz-linux-aurora", "MZ 7.3-85");
+    // An install cut off before the modules package brought its kernel.
+    let packaged = format!("/usr/lib/modules/{}/vmlinuz", release("7.3-85"));
+    mac.put(&packaged, "MZ other");
+    refused(&mac, &format!("does not hold {packaged}"));
+    mac.delete(&packaged);
+    refused(&mac, &format!("reading {packaged}"));
 
     // A rebuilt image is no matter while the kernel stays and one that worked is kept.
     let mac = kept();
@@ -906,7 +1304,7 @@ fn undoing_a_removal_installs_from_the_pin_and_is_checked() {
     mac.fails = "pacman -Syu --noconfirm --needed --overwrite /etc/* btop";
     mac.take();
     // The removal's own check passes, and the one after the rollback does not.
-    mac.unbootable = Some(2);
+    mac.unbootable = 2..9;
     let err = mac.error(&["btop"]);
     assert!(err.contains("rollback was incomplete: do not reboot"), "{err}");
 }
@@ -914,7 +1312,7 @@ fn undoing_a_removal_installs_from_the_pin_and_is_checked() {
 #[test]
 fn a_failed_boot_check_is_neither_retried_nor_swallowed() {
     let mut mac = kept();
-    mac.unbootable = Some(1);
+    mac.unbootable = 1..9;
     let two = ["btop", "htop"].map(|n| pkg(n, json!({"kind": "pacman"}), "pinned"));
     let err = format!("{:#}", mac.apply_all(&[&[aurora_res(&[])][..], &two].concat()).unwrap_err());
     assert!(err.contains("do not reboot") && err.contains("\n  FAIL: .linux differs") && !err.contains("ok:"), "{err}");
@@ -929,30 +1327,41 @@ fn a_failed_boot_check_is_neither_retried_nor_swallowed() {
 
 #[test]
 fn a_removal_ahead_of_an_install_is_checked_like_any_transaction() {
-    let names = |n: &[&str]| n.iter().map(ToString::to_string).collect::<Vec<_>>();
-    let run = |mac: &Mac| {
+    let run = |mac: &Mac, adds: &[&str]| {
         mac.has("jack2", "1");
-        let mut journal = Journal::begin(&state_dir(&mac.w.paths, Scope::System), 9).unwrap();
-        // mesa-aurora already provides the only name to install.
-        crate::pacman::remove_negated(&mac.cx(), &mut journal, &names(&["jack2"]), &names(&["mesa"]))
+        let dir = state_dir(&mac.w.paths, Scope::System);
+        let mut journal = Journal::begin(&dir, 9).unwrap();
+        let direct = mac.cx();
+        let runner = Routed { cx: &direct, backends: &ALL, undoing: false };
+        let adds: Vec<String> = adds.iter().map(ToString::to_string).collect();
+        let cx = Cx { runner: &runner, ..mac.cx() };
+        let done = crate::pacman::remove_negated(&cx, &mut journal, &["jack2".to_string()], &adds);
+        (done, fs::read_to_string(dir.join("journal.json")).unwrap().matches("jack2").count())
     };
-    let checks = |mac: &Mac| {
+    let changes = |mac: &Mac| {
         let relevant =
             |l: &String| l.starts_with("pacman -R") || l.starts_with("pacman -S") || l.contains("limine-check");
         mac.take().into_iter().map(|(l, _)| l).filter(relevant).collect::<Vec<_>>()
     };
     let check = "/usr/bin/aurora-limine-check --require".to_string();
+    let forced = "pacman -Rdd --noconfirm jack2".to_string();
     let mac = kept();
-    run(&mac).unwrap();
-    assert_eq!(checks(&mac), ["pacman -Rdd --noconfirm jack2".to_string(), check.clone()]);
+    run(&mac, &["pipewire-jack"]).0.unwrap();
+    assert_eq!(changes(&mac), [forced.clone(), check.clone(), format!("{UPGRADE} pipewire-jack"), check.clone()]);
+
+    // mesa-aurora provides the only name to install, so nothing replaces jack2: pacman checks what
+    // depends on it, and a rollback puts it back.
+    let mac = kept();
+    let (done, journaled) = run(&mac, &["mesa"]);
+    done.unwrap();
+    assert_eq!((changes(&mac), journaled), (vec!["pacman -R --noconfirm jack2".to_string(), check.clone()], 1));
 
     // Put back, and checked again, when the Mac would not start without it.
     let mut mac = kept();
-    mac.unbootable = Some(1);
-    let err = format!("{:#}", run(&mac).unwrap_err());
+    mac.unbootable = 1..9;
+    let err = format!("{:#}", run(&mac, &["pipewire-jack"]).0.unwrap_err());
     assert!(err.contains("putting jack2 back: do not reboot"), "{err}");
-    let back = format!("{UPGRADE} jack2");
-    assert_eq!(checks(&mac), ["pacman -Rdd --noconfirm jack2".to_string(), check.clone(), back, check]);
+    assert_eq!(changes(&mac), [forced, check.clone(), format!("{UPGRADE} jack2"), check]);
 }
 
 #[test]

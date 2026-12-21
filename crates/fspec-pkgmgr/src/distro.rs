@@ -5,8 +5,8 @@ use anyhow::{Context, Result, bail};
 use fspec_core::apply::{Backend, Cx, Op, Phase, Records};
 use fspec_core::facts::Os;
 use fspec_core::journal::{Journal, Undo};
-use fspec_core::resource::{Distro, Repo, Resource, Scope};
-use fspec_core::runner::Cmd;
+use fspec_core::resource::{Distro, Repo, Resource};
+use fspec_core::runner::{Cmd, Output};
 use fspec_core::state::Entry;
 use serde_json::Value;
 
@@ -326,6 +326,18 @@ impl Backend for DistroBackend {
         Ok(notes)
     }
 
+    fn run(&self, cx: &Cx, cmd: &Cmd, undoing: bool) -> Option<Result<Output>> {
+        aurora::run(cx, cmd, undoing)
+    }
+
+    fn confirm(&self, cx: &Cx, committing: bool) -> Result<()> {
+        aurora::confirm(cx, committing)
+    }
+
+    fn guards(&self, cx: &Cx) -> Vec<PathBuf> {
+        aurora::guards(cx)
+    }
+
     /// Takes the btrfs snapshot here because every backend prepares before any commits, so the
     /// snapshot holds the system from before the `pkg` packages and the new kernel. Repo keys
     /// are fetched and checked here too, before anything changes.
@@ -348,7 +360,7 @@ impl Backend for DistroBackend {
             zypper::check_solvable(cx, &adds)?;
         }
         if aurora::here(cx) {
-            aurora::keep_previous(cx)?;
+            aurora::prepare(cx, staging)?;
         }
         let fstype = cx
             .runner
@@ -372,17 +384,8 @@ impl Backend for DistroBackend {
         if !aurora::here(cx) || ops.iter().all(Op::is_removal) {
             return Ok(());
         }
-        aurora::open(cx, journal)?;
         let adds: Vec<String> = distro_adds(ops)?.into_iter().filter(|n| !n.starts_with('!')).collect();
-        aurora::check_adds(cx, &adds)
-    }
-
-    /// The undo of a removal is an install, with the same hooks behind it as any other.
-    fn rolled_back(&self, cx: &Cx) -> Result<()> {
-        match cx.scope {
-            Scope::System => aurora::check_boot(cx),
-            Scope::User => Ok(()),
-        }
+        aurora::open(cx, journal, &adds)
     }
 
     /// Repos first, then the snapshot, then the base packages, which may come from either.
@@ -444,7 +447,7 @@ impl Backend for DistroBackend {
                 added.retain(|n| !n.starts_with('!'));
                 // A name Aurora's packages already provide starts no transaction to upgrade with.
                 if refresh && aurora::here(cx) && aurora::targets(cx, &added)?.is_empty() {
-                    aurora::upgrade(cx)?;
+                    cx.runner.check(&Family::sync_install(&[]))?;
                 }
                 let gone: Vec<String> = negative.iter().map(|n| n[1..].to_string()).collect();
                 pacman::remove_negated(cx, journal, &gone, &added)?;

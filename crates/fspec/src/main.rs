@@ -2128,7 +2128,7 @@ fn orphans(env: &Env, claim: Option<&[String]>, delete: Option<&str>) -> Result<
                 bail!("{spec} is claimed by a package or covered by a managed file, so it is not an orphan");
             }
             let cx = env.cx(Scope::User, &user);
-            Journal::recover(&dir, cx.runner)?;
+            fspec_core::apply::recover(&cx, &backends::all())?;
             let mut journal = Journal::begin(&dir, cx.generation)?;
             match trash::trash_paths(&cx, &mut journal, None, &[env.paths.resolve(&spec)?]) {
                 Ok(()) => journal.finish()?,
