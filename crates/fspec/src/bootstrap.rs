@@ -38,8 +38,9 @@ pub fn run(
     resolve(runner, paths, spec_dir, &host.platform, Some(&host.builders), args, local_handoff)
 }
 
-/// [`run`] before the spec is evaluated, from the lock alone, for this machine's platform: a spec
-/// using a builtin or field this engine lacks would otherwise fail evaluation before the handoff.
+/// [`run`] for a spec this engine failed to evaluate, from the lock alone, for this machine's
+/// platform: a spec using a builtin or field this engine lacks never reaches the handoff after
+/// evaluation.
 /// Building the locked engine needs the host's builders from the spec, so without an installed
 /// one or a CI build this hands over nothing and leaves that to [`run`].
 pub fn early(runner: &dyn Runner, paths: &Paths, spec_dir: &Path, args: &[String]) -> Result<Option<i32>> {

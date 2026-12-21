@@ -618,10 +618,8 @@ fn main() -> Result<()> {
                     true => Pinned::given(&spec_path, cli.checkout.clone(), cli.commit.clone())?,
                     false => Pinned::new(&spec_path, rev.as_deref())?,
                 };
-                if !*all && !*local && names_this_machine(host.as_deref()) {
-                    early_handoff(&paths, &pinned.spec_dir)?;
-                }
-                let spec = bootstrap::evaluate(&pinned.spec_path)?;
+                let early = !*all && !*local && names_this_machine(host.as_deref());
+                let spec = evaluate_or_hand_over(&paths, &pinned.spec_path, early, || Ok(pinned.spec_dir.clone()))?;
                 if *all {
                     warn_unpushed(&spec_dir, rev.as_deref());
                     return plan_all(&spec, &paths, &pinned, *dirty);
@@ -835,10 +833,10 @@ fn main() -> Result<()> {
             };
             fspec_core::activity::run(op, || {
                 let (wait, skip) = (!*no_wait, *skip_undecryptable_secrets);
-                if !*all && !*local && names_this_machine(host.as_deref()) {
-                    early_handoff(&paths, &Pinned::new(&spec_path, rev.as_deref())?.spec_dir)?;
-                }
-                let spec = bootstrap::evaluate(&spec_path)?;
+                let early = !*all && !*local && names_this_machine(host.as_deref());
+                let spec = evaluate_or_hand_over(&paths, &spec_path, early, || {
+                    Ok(Pinned::new(&spec_path, rev.as_deref())?.spec_dir)
+                })?;
                 if *local {
                     let pinned = Pinned::given(&spec_path, cli.checkout.clone(), cli.commit.clone())?;
                     let host = named(&spec, host.as_deref())?;
@@ -2434,13 +2432,25 @@ fn names_this_machine(host: Option<&str>) -> bool {
     host.is_none_or(|h| h.eq_ignore_ascii_case(&local_hostname()))
 }
 
-/// Hand the command to the locked engine before this one reads a spec it may not understand.
-fn early_handoff(paths: &Paths, spec_dir: &Path) -> Result<()> {
+/// Evaluate the spec, and when that fails and `early` says the command is for this machine, hand
+/// it to the locked engine, which may know a builtin or field this one does not. A spec that
+/// evaluates goes through the usual handoff after `named` has found this machine in it, so a
+/// checkout that does not declare it never installs its locked engine.
+fn evaluate_or_hand_over(
+    paths: &Paths,
+    spec_path: &Path,
+    early: bool,
+    spec_dir: impl FnOnce() -> Result<PathBuf>,
+) -> Result<fspec_eval::Spec> {
+    let err = match bootstrap::evaluate(spec_path) {
+        Err(e) if early => e,
+        spec => return spec,
+    };
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(code) = bootstrap::early(&LiveRunner, paths, spec_dir, &args)? {
+    if let Some(code) = bootstrap::early(&LiveRunner, paths, &spec_dir()?, &args)? {
         std::process::exit(code);
     }
-    Ok(())
+    Err(err)
 }
 
 fn is_root(runner: &dyn Runner) -> Result<bool> {
