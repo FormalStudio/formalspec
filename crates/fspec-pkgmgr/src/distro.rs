@@ -11,8 +11,8 @@ use fspec_core::state::Entry;
 use serde_json::Value;
 
 use crate::family::Family;
-use crate::pkgs::{drift_names, install, live_versions, record_names, recorded_names, remove};
-use crate::{pacman, text, zypper};
+use crate::pkgs::{drift_names, install, live_versions, live_wanted, record_names, recorded_names, remove};
+use crate::{aurora, pacman, text, zypper};
 
 /// The `packages` list of `fedora(...)`, `arch(...)`, `tumbleweed(...)` and the other classic
 /// distros, installed with that distro's package manager, and the `repo(...)` resources it
@@ -276,6 +276,7 @@ impl Backend for DistroBackend {
             {
                 bail!("distro: `!name` packages are for zypper and pacman distros, {} is neither", cx.facts.distro)
             }
+            Resource::Distro(d) if aurora::here(cx) => aurora::check(cx, d),
             Resource::Distro(d) if !d.kernel_args.is_empty() && !ESP_SYNCED.contains(&d.distro.as_str()) => {
                 bail!("distro: kernel_args are for tumbleweed() and cachyos(), whose boot entries fspec writes")
             }
@@ -340,6 +341,10 @@ impl Backend for DistroBackend {
             fs::write(&file, adds.join("\n")).with_context(|| format!("writing {}", file.display()))?;
             zypper::check_solvable(cx, &adds)?;
         }
+        if aurora::here(cx) {
+            let adds: Vec<String> = distro_adds(ops)?.into_iter().filter(|n| !n.starts_with('!')).collect();
+            aurora::check_adds(cx, &adds)?;
+        }
         let fstype = cx
             .runner
             .run(&Cmd::new("findmnt").args(["-no", "FSTYPE"]).arg(cx.paths.system("/").display().to_string()))?;
@@ -400,7 +405,7 @@ impl Backend for DistroBackend {
             // Every declared name not installed, not only the new ones: a removal on another
             // manager can still take a dependent, and drift on a declared package lands here.
             let kept: Vec<String> = want.iter().filter(|n| had.contains(n) && !n.starts_with('!')).cloned().collect();
-            let live = if kept.is_empty() { Default::default() } else { live_versions(cx, fam, &kept)? };
+            let live = if kept.is_empty() { Default::default() } else { live_wanted(cx, fam, &kept)? };
             let mut added: Vec<String> = want
                 .iter()
                 .filter(|n| !had.contains(n) || (kept.contains(n) && !live.contains_key(*n)))

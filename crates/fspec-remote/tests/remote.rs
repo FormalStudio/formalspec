@@ -713,3 +713,23 @@ fn a_host_with_builders_has_them_build_the_locked_engine() {
     assert!(!jobs.is_empty() && jobs.iter().all(|c| c.contains("big.ts")), "{calls:#?}");
     assert!(calls.iter().any(|c| c.contains("g815") && c.contains("engine.new")), "{calls:#?}");
 }
+
+#[test]
+fn an_aurora_host_is_checked_against_the_macs_hardware() {
+    let system = json!({"kind": "distro", "distro": "arch", "init": "systemd", "hardware": "aurora-silicon"});
+    let mac: Host =
+        serde_json::from_value(json!({"name": "mac", "platform": "aarch64-linux", "system": system})).unwrap();
+    let probe = |distro: &str, hardware: Option<&str>, engine: u32| {
+        let v = json!({"hostname": "mac", "platform": "aarch64-linux", "distro": distro, "hardware": hardware,
+                       "engine": engine});
+        serde_json::from_value::<fspec_remote::Probe>(v).unwrap()
+    };
+    let aurora = Some("aurora-silicon");
+    fspec_remote::verify(&mac, &probe("archarm", aurora, ENGINE)).unwrap();
+    let err = |h: &Host, p| format!("{:#}", fspec_remote::verify(h, &p).unwrap_err());
+    assert!(err(&mac, probe("archarm", None, ENGINE)).contains("declared with hardware aurora-silicon"));
+    assert!(err(&mac, probe("arch", aurora, ENGINE)).contains("declared as aarch64-linux/archarm"));
+    // An fspec from before the field is upgraded first and asked again.
+    fspec_remote::verify(&mac, &probe("archarm", None, ENGINE - 1)).unwrap();
+    assert!(err(&host("mac", "aarch64-linux", "arch"), probe("archarm", aurora, ENGINE)).contains("arch but the"));
+}

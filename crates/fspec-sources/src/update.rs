@@ -133,6 +133,9 @@ fn resolve_decl(d: &Decl, cx: &Cx) -> Result<LockedPkg> {
         let new = resolve_from(&pkg, &platforms, d.age, repos, cx)?;
         match &mut merged {
             None => merged = Some(new),
+            // An Aurora host's pacman packages lock by name, beside another host's locked version.
+            Some(m) if new.version.is_none() && new.artifacts.is_empty() && m.rev == new.rev => {}
+            Some(m) if m.version.is_none() && m.artifacts.is_empty() && m.rev == new.rev => *m = new,
             Some(m) if m.version != new.version || m.rev != new.rev => bail!(
                 "{} ({}): hosts lock it at {} and {}; declare one version",
                 new.name,

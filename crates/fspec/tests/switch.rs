@@ -167,3 +167,27 @@ fn rollback_keeps_the_locked_tumbleweed_snapshot() {
     run(&["rollback", "--host", "tw"]);
     assert_eq!(fs::read_to_string(dir.path().join("root/etc/one")).unwrap(), "one\n");
 }
+
+#[test]
+fn a_mac_on_aurora_takes_no_root_from_fspec() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = r#"hosts = [
+    host(name = "mac", platform = "aarch64-linux", system = arch(hardware = "aurora-silicon")),
+    host(name = "arch", platform = "x86_64-linux", system = arch()),
+]
+"#;
+    fs::write(dir.path().join("spec.star"), spec).unwrap();
+    let refused = |args: &[&str]| {
+        let out = fspec(dir.path(), args);
+        assert!(!out.status.success(), "{args:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let by_spec = refused(&["switch", "--distro", "arch", "--host", "mac"]);
+    assert!(by_spec.contains("is a Mac on Aurora Silicon"), "{by_spec}");
+    let tree = dir.path().join("root/proc/device-tree");
+    fs::create_dir_all(&tree).unwrap();
+    fs::write(tree.join("compatible"), b"apple,j604\0apple,arm-platform\0").unwrap();
+    let by_machine = refused(&["switch", "--distro", "arch", "--host", "arch"]);
+    assert!(by_machine.contains("fspec switch does not run on an Apple Silicon Mac"), "{by_machine}");
+    assert!(log(dir.path()).is_empty());
+}

@@ -66,6 +66,7 @@ impl World {
             packages,
             kernel_args: vec![],
             march: None,
+            hardware: None,
         };
         let mut w = World::new("x86_64-linux", Some(System::Distro(distro)));
         if tumbleweed {
@@ -812,6 +813,7 @@ fn dnf_is_left_to_the_image_on_image_hosts() {
             packages: vec![],
             kernel_args: vec![],
             march: None,
+            hardware: None,
         })),
     );
     assert!(!DnfBackend.handles(&arch.cx(Scope::System), &dnf("htop", &[], "pinned").resource));
@@ -1114,6 +1116,7 @@ fn distro_res(distro: &str, packages: &[&str]) -> Desired {
             packages,
             kernel_args: vec![],
             march: None,
+            hardware: None,
         }),
         owner: None,
     }
@@ -1480,6 +1483,7 @@ fn aarch64_tumbleweed_keeps_the_rolling_ports_repos() {
         packages: vec![],
         kernel_args: vec![],
         march: None,
+        hardware: None,
     };
     let w = World::new("aarch64-linux", Some(System::Distro(distro)));
     w.apply(Scope::System, &[distro_res(TW, &[])]).unwrap();
@@ -2222,4 +2226,102 @@ fn flatpak_installs_the_gl_extensions_for_the_loaded_nvidia_driver() {
     w.forget_answers();
     w.answer(INFO, 0, "aaa\n");
     assert!(w.plan(Scope::System, &want).unwrap().changes.is_empty());
+}
+
+const AURORA_CONF: &str = "[options]\nSigLevel = Required DatabaseOptional\n[aurora]\nSigLevel = Required DatabaseRequired\n\
+                           Server = https://a/\n[asahi-alarm]\nServer = https://b/\n[core]\n[extra]\n";
+
+fn aurora_res(packages: &[&str]) -> Desired {
+    let mut d = distro_res("arch", packages);
+    let Resource::Distro(distro) = &mut d.resource else { unreachable!() };
+    distro.hardware = Some(fspec_core::aurora::HARDWARE.into());
+    d
+}
+
+/// A Mac on Aurora Silicon with Aurora's Mesa, on the `pacman.conf` Aurora ships.
+fn aurora() -> World {
+    let Resource::Distro(d) = aurora_res(&[]).resource else { unreachable!() };
+    let w = World::new("aarch64-linux", Some(System::Distro(d)));
+    fs::create_dir_all(w.paths.root.join("etc")).unwrap();
+    fs::write(w.paths.root.join("etc/pacman.conf"), AURORA_CONF).unwrap();
+    w.answer("pacman -Q", 1, "");
+    w.answer("pacman -Q mesa", 0, "mesa-aurora 1:27.0-1\n");
+    w.answer("pacman -Slq aurora", 0, "aura\nfirefox\nlinux-aurora\nmesa-aurora\nupower-aurora\n");
+    w
+}
+
+fn pacman_changes(w: &World) -> Vec<String> {
+    let changes = ["pacman -S --", "pacman -Sy", "pacman -R", "pacman -U"];
+    w.take().into_iter().filter(|l| changes.iter().any(|c| l.starts_with(c))).collect()
+}
+
+#[test]
+fn aurora_upgrades_with_every_install_and_keeps_its_builds_of_stock_packages() {
+    let w = aurora();
+    let want = [aurora_res(&["mesa", "upower", "htop"])];
+    w.apply(Scope::System, &want).unwrap();
+    // mesa-aurora already provides mesa, and upower exists as Aurora's build.
+    assert_eq!(pacman_changes(&w), ["pacman -Syu --noconfirm --needed --overwrite /etc/* upower-aurora htop"]);
+
+    w.answer("pacman -Q htop", 0, "htop 3.4.1-1\n");
+    w.answer("pacman -Q upower", 0, "upower-aurora 1.91-8\n");
+    w.answer("pacman -Q htop mesa upower", 0, "htop 3.4.1-1\nmesa-aurora 1:27.0-1\nupower-aurora 1.91-8\n");
+    let plan = w.plan(Scope::System, &want).unwrap();
+    assert!(plan.changes.is_empty(), "{plan}");
+
+    // Dropping the stock name leaves Aurora's package, which was never installed for it.
+    w.apply(Scope::System, &[aurora_res(&["htop"])]).unwrap();
+    assert_eq!(pacman_changes(&w), Vec::<String>::new());
+}
+
+#[test]
+fn aurora_never_installs_a_locked_file_beside_a_newer_system() {
+    let mut w = aurora();
+    let file =
+        Artifact { url: Some("https://m/htop-1.pkg.tar.zst".into()), hash: Some(sri(b"x")), ..Default::default() };
+    w.lock.upsert(locked("htop", "pacman:", Some("1"), &[("aarch64-linux", file)]));
+    w.apply(Scope::System, &[pkg("htop", json!({"kind": "pacman"}), "pinned")]).unwrap();
+    assert_eq!(pacman_changes(&w), ["pacman -Syu --noconfirm --needed --overwrite /etc/* htop"]);
+}
+
+#[test]
+fn aurora_keeps_its_boot_chain() {
+    let w = aurora();
+    let unsupported = |names: &[&str]| w.plan(Scope::System, &[aurora_res(names)]).unwrap().unsupported.join("\n");
+    assert!(unsupported(&["!linux-aurora"]).contains("would remove part of what this Mac boots"));
+    assert!(unsupported(&["linux-asahi"]).contains("another platform's kernel"));
+    let plan = w.plan(Scope::System, &[pkg("k", json!({"kind": "pacman", "names": ["m1n1"]}), "pinned")]).unwrap();
+    assert!(plan.unsupported[0].contains("another platform's kernel"), "{plan}");
+    let plan = w.plan(Scope::System, &[with_args(aurora_res(&[]), &["quiet"])]).unwrap();
+    assert!(plan.unsupported[0].contains("aurora-limine-update"), "{plan}");
+
+    // Declared once and dropped: it stays installed.
+    w.answer("pacman -Q linux-aurora", 0, "linux-aurora 7.3-1\n");
+    w.apply(Scope::System, &[aurora_res(&["linux-aurora"])]).unwrap();
+    w.take();
+    w.apply(Scope::System, &[aurora_res(&[])]).unwrap();
+    assert_eq!(pacman_changes(&w), Vec::<String>::new());
+}
+
+#[test]
+fn aurora_refuses_a_kernel_pulled_in_as_a_dependency_before_it_changes_anything() {
+    let w = aurora();
+    w.answer("pacman -Sp", 0, "linux-asahi\nsome-module\n");
+    let err = w.apply(Scope::System, &[aurora_res(&["some-module"])]).unwrap_err();
+    assert!(format!("{err:#}").contains("would pull in linux-asahi"), "{err:#}");
+    assert_eq!(pacman_changes(&w), Vec::<String>::new());
+}
+
+#[test]
+fn aurora_installs_nothing_through_a_pacman_conf_that_ranks_or_trusts_its_repo_less() {
+    let w = aurora();
+    let conf = w.paths.root.join("etc/pacman.conf");
+    fs::write(&conf, format!("[extra]\n{AURORA_CONF}")).unwrap();
+    let plan = w.plan(Scope::System, &[aurora_res(&["htop"])]).unwrap();
+    assert!(plan.unsupported[0].contains("lists [extra] before [aurora]"), "{plan}");
+    fs::write(&conf, AURORA_CONF.replace("Required DatabaseRequired", "Optional")).unwrap();
+    // A pkg() on its own checks too, before it installs.
+    let err = w.apply(Scope::System, &[pkg("htop", json!({"kind": "pacman"}), "pinned")]).unwrap_err();
+    assert!(format!("{err:#}").contains("needs `SigLevel"), "{err:#}");
+    assert_eq!(pacman_changes(&w), Vec::<String>::new());
 }

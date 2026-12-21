@@ -62,7 +62,7 @@ The lookup needs the distro's metadata. Arch and Void metadata can be read from 
 Fedora and Debian pins need `fspec update` to run on a machine of that distro and architecture;
 elsewhere those packages lock by name only and install the newest version. `moss` and `zypper`
 packages always lock by name: AerynOS pins whole-system states, and Tumbleweed pins a snapshot
-(below).
+(below). So do `pacman` packages of a Mac on Aurora Silicon, which always moves as a whole.
 
 Homebrew installs only the current version, so a `brew` entry records the version and drift
 reports a mismatch, but an older version cannot be reinstalled.

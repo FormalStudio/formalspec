@@ -17,7 +17,7 @@ pub use cmd::{Target, target};
 /// What this fspec can read, compared against the remote's before shipping it a spec. Bump it
 /// with every builtin, builtin argument, resource field or lock key a spec can use, since an
 /// older fspec fails on them, or worse, ignores an unknown lock key.
-pub const ENGINE: u32 = 23;
+pub const ENGINE: u32 = 24;
 
 /// Shipped beside a spec applied to a host with user passes, or one with `apps.star`: the `fspec
 /// app` commits in its history, one per line, which the remote has no git history to find. Its
@@ -30,6 +30,9 @@ pub struct Probe {
     pub hostname: String,
     pub platform: String,
     pub distro: String,
+    /// `aurora-silicon` on a Mac running Aurora.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<String>,
     /// The remote fspec's [`ENGINE`]; one from before the field prints none, read as 0.
     #[serde(default)]
     pub engine: u32,
@@ -69,25 +72,36 @@ impl Probe {
             system: State::rev_at(&paths.system_state_dir().join("state.json")),
             user: State::rev_at(&paths.user_state_dir().join("state.json")),
         };
-        Probe { hostname, platform, distro, engine: ENGINE, apps, applied }
+        Probe {
+            hostname,
+            platform,
+            distro,
+            hardware: fspec_core::aurora::probe(Path::new("/")),
+            engine: ENGINE,
+            apps,
+            applied,
+        }
     }
 }
 
 /// Fails when the machine is not what the host declares.
 pub fn verify(host: &Host, probe: &Probe) -> Result<()> {
     let facts = Facts::declared(&host.name, &host.platform, host.system.as_ref())?;
-    let declared = (facts.platform(), facts.distro);
-    if declared != (probe.platform.clone(), probe.distro.clone()) {
+    if (facts.platform().as_str(), facts.os_id()) != (probe.platform.as_str(), probe.distro.as_str()) {
         bail!(
             "host {} is declared as {}/{} but the machine is {}/{}",
             host.name,
-            declared.0,
-            declared.1,
+            facts.platform(),
+            facts.os_id(),
             probe.platform,
             probe.distro
         );
     }
-    Ok(())
+    // An older fspec reports no hardware; the locked one installed over it is asked again.
+    if probe.engine < ENGINE {
+        return Ok(());
+    }
+    facts.check_machine(&probe.distro, probe.hardware.as_deref())
 }
 
 /// Only the platform, for `fspec sync`, which touches only the home: a host declared as the

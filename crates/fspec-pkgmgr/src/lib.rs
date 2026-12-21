@@ -4,6 +4,7 @@
 //! Each one journals the inverse command before it changes anything.
 
 mod atoll;
+mod aurora;
 mod brew;
 mod distro;
 mod family;

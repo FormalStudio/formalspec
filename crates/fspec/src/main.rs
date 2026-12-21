@@ -655,7 +655,9 @@ fn main() -> Result<()> {
                     && is_live(&paths)
                 {
                     let running = Facts::probe_local().1;
-                    if d.distro != running {
+                    let declared = Facts::declared(&host.name, &host.platform, host.system.as_ref())?;
+                    // A Mac takes no other distro beside this one, so there `plan_local` refuses.
+                    if declared.os_id() != running && !fspec_core::aurora::apple_silicon(&paths.root) {
                         println!(
                             "host {} declares {} and this machine runs {running}: `fspec switch --distro {}` installs it \
                              beside this root",
@@ -1266,6 +1268,14 @@ fn owner(paths: &Paths, runner: &dyn Runner, m: &fspec_switch::Machine) -> Resul
 
 fn switch(paths: &Paths, spec_path: &Path, host: &Host, opts: &Switch, release: Option<&str>, yes: bool) -> Result<()> {
     let runner = switch_runner(paths)?;
+    fspec_core::aurora::refuse(&paths.root, "fspec switch")?;
+    if host.is_aurora() {
+        bail!(
+            "host {} is a Mac on Aurora Silicon, whose installer and packages set up its disk and boot chain; \
+             fspec switch has no root to install there",
+            host.name
+        );
+    }
     let spec_dir = spec_path.parent().context("spec has no parent directory")?;
     let live = is_live(paths);
     if let Some(distro) = opts.distro {
@@ -1434,7 +1444,7 @@ fn switch(paths: &Paths, spec_path: &Path, host: &Host, opts: &Switch, release: 
 /// classic distro. Reading them mounts filesystems, so only root sees them.
 fn boot_line(paths: &Paths, host: &Host) -> Option<String> {
     let Some(System::Distro(declared)) = &host.system else { return None };
-    if !is_live(paths) || !is_root(&LiveRunner).ok()? {
+    if fspec_core::aurora::apple_silicon(&paths.root) || !is_live(paths) || !is_root(&LiveRunner).ok()? {
         return None;
     }
     let m = fspec_switch::detect(&LiveRunner, paths).ok()?;
@@ -1465,6 +1475,7 @@ fn forget(paths: &Paths, distro: &str) -> Result<()> {
     if !is_live(paths) {
         bail!("forget reads the disk it deletes from, so it only runs on a live system");
     }
+    fspec_core::aurora::refuse(&paths.root, "fspec forget")?;
     let m = fspec_switch::detect(runner.as_ref(), paths)?;
     let plan = fspec_switch::forget(paths, &m, owner(paths, runner.as_ref(), &m)?.as_deref(), distro)?;
     run_plan(paths, runner.as_ref(), &plan)?;
@@ -1530,6 +1541,7 @@ fn disk(paths: &Paths, spec_path: &Path, cmd: &DiskCommand) -> Result<()> {
     if !is_live(paths) {
         bail!("fspec disk works on real disks, so it does not run under --root");
     }
+    fspec_core::aurora::refuse(&paths.root, "fspec disk")?;
     let runner = switch_runner(paths)?;
     let runner = runner.as_ref();
     match cmd {
@@ -2546,15 +2558,12 @@ fn check_platform(host: &Host) -> Result<()> {
     Ok(())
 }
 
-/// The platform and the distro too, for commands that drive the distro's packages and boot.
+/// The platform, the distro and the hardware under it too, for commands that drive the distro's packages and boot.
 fn check_declared(host: &Host) -> Result<()> {
     check_platform(host)?;
     let facts = Facts::declared(&host.name, &host.platform, host.system.as_ref())?;
     let (_, distro) = Facts::probe_local();
-    if facts.distro != distro {
-        bail!("host {} is declared as {} but this machine runs {distro}", host.name, facts.distro);
-    }
-    Ok(())
+    facts.check_machine(&distro, fspec_core::aurora::probe(Path::new("/")).as_deref())
 }
 
 #[cfg(test)]

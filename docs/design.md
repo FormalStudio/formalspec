@@ -473,7 +473,8 @@ for a `cachyos()` host's pacman packages, Arch for an `arch()` host's), it asks 
 own package manager: `dnf repoquery --location`, `pacman -Sddp`,
 `apt-get download --print-uris`, `xbps-query -R --property=...`. Otherwise
 Arch reads the `core.db` and `extra.db` tarballs from `geo.mirror.pkgbuild.com`
-(x86_64 only; Arch Linux ARM has its own mirrors), a `cachyos()` host's pacman
+(x86_64 only), an Aurora Silicon host's packages are looked up in its own repos and
+lock by name (see Aurora Silicon), a `cachyos()` host's pacman
 packages come from the first of its `pacman.conf` repos that lists them (the
 optimized repos of its `march` and `[cachyos]` from `mirror.cachyos.org`, then
 `core`, `extra` and `multilib`), so a CachyOS build wins as it does on the host,
@@ -1569,6 +1570,72 @@ newly trusted key runs `pacman -Syu` with nothing to install. `arch()` keeps
 `pacman -S --needed` and the databases the host last synced.
 Every pacman install passes `--overwrite '/etc/*'`, since the files phase has
 already written the spec's `/etc` files when a package that ships one installs.
+
+### Aurora Silicon
+
+Aurora Silicon is Linux on Apple's M-series Macs. It is not a distro: it ships a
+kernel, a boot chain, firmware and patched builds of some packages, on top of
+Arch Linux ARM, Fedora, Debian, Ubuntu or NixOS. So it is not a builtin beside
+`arch()` but an argument of it: `arch(hardware = "aurora-silicon")`. The value
+carries the full name because Aurora alone is Universal Blue's image here. Only
+`arch()` takes it, since that is the one flavour a host of ours runs; another
+distro builtin accepts it the day its package manager has been worked out.
+
+`host.distro` stays `"arch"`, so a module's Arch branch and package lists apply
+unchanged, and `host.hardware` is `"aurora-silicon"` (`None` anywhere else) for
+the few that must tell. The platform has to be `aarch64-linux`. The machine
+reports `ID=archarm`, which only an Aurora host accepts; plan, apply and a
+remote's `fspec facts` also check that the device tree says
+`apple,arm-platform` and that `pacman.conf` has an `[aurora]` repo. A plain
+`arch()` on that Mac is refused with the argument it misses, because without it
+fspec would upgrade partially.
+
+fspec does not own `pacman.conf` there, unlike CachyOS's: Aurora's channel
+tooling edits it. It reads it before every install and refuses unless `[aurora]`
+comes before every other repo (an overlay named `aurora-*` may precede it) with
+`Required DatabaseRequired`, since another order lets a stock package win.
+
+Aurora's builds of stock packages carry another name: `mesa-aurora` provides and
+conflicts with `mesa`, and `pacman -S mesa` still picks the stock package. So a
+declared name one of Aurora's installed packages provides counts as installed,
+at that package's version, and a name that is not installed while the repo has
+`<name>-aurora` installs that. `tuned-ppd` providing `power-profiles-daemon`
+still does not count: only packages from an `aurora` repo stand in. Every
+install is `pacman -Syu --needed`, `pkg` ones and the undo of a removal too,
+and never `pacman -U` of a locked file, because the kernel, U-Boot, the Stage 2
+and Mesa work only at the versions the repo ships together. For the same reason
+`pacman()` packages lock by name: `fspec update` checks that each name is a
+package, a provided name or a group in `[aurora]`, `[asahi-alarm]`, `[core]`,
+`[extra]`, `[alarm]` or `[aur]`, and records no file.
+
+The kernel, Stage 2 (`aura`), U-Boot, the firmware, the boot tools, the speaker
+protection and the keyrings are never removed: `!linux-aurora` fails the plan,
+and dropping such a name from the list leaves it installed with a line saying
+so. Another platform's kernel or boot chain (`linux`, `linux-asahi`,
+`linux-aarch64`, `m1n1`, `uboot-asahi`) fails the plan when declared, and a
+`pacman -Sp` dry run while preparing catches one arriving as a dependency.
+
+`kernel_args` are refused. Images from before Aurora moved to Limine boot
+through GRUB, whose arguments go in `/etc/default/grub` and
+`grub-mkconfig`; current ones boot Limine, whose tool reads the same files but
+builds the command line into a kernel image it writes to the ESP. fspec writes
+neither the ESP nor the boot policy of a Mac, so the refusal names both
+commands. A drop-in under `/etc/default/grub.d` can be a `file`; Aurora's own
+hook picks it up at the next kernel update.
+
+The btrfs snapshot of `/` is taken as on any distro, and holds less than it
+does elsewhere: `/boot`, the ESP and the Stage 2 on it are other filesystems.
+A root put back from before a kernel update therefore has no modules for the
+kernel `/boot` still starts. `fspec rollback` moves packages the way it does on
+Arch, by name: it installs and removes what the generation declared, runs the
+same `-Syu`, and never downgrades.
+
+`fspec switch`, `fspec forget`, `fspec disk` and the installer refuse on any
+machine whose device tree says `apple,arm-platform`, whatever it declares, and
+`switch`, `disk init --distro` and the installer refuse a host declared with this hardware on
+any other machine: the disk holds macOS's own boot partitions. The engine
+needs nothing special. It is the static `aarch64-linux` build that CI and the
+remote bootstrap already make.
 
 ## Switching distros
 

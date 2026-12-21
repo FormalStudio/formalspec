@@ -84,6 +84,7 @@ impl World {
             packages: vec![],
             kernel_args: vec![],
             march: None,
+            hardware: None,
         });
         let facts = Facts::declared("h", "x86_64-linux", Some(&system)).unwrap();
         World {

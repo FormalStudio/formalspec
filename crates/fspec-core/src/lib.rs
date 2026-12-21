@@ -1,6 +1,7 @@
 pub mod activity;
 pub mod apply;
 pub mod attribute;
+pub mod aurora;
 pub mod cachyos;
 pub mod dev;
 pub mod engine;

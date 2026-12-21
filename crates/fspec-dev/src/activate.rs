@@ -188,6 +188,7 @@ pub(crate) fn with_store<R>(
         distro: "dev".into(),
         init: Init::Systemd,
         image: false,
+        hardware: None,
     };
     let cx = Cx {
         paths,

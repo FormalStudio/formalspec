@@ -95,6 +95,12 @@ pub fn target<'a>(
             host.name
         ),
     }
+    if host.is_aurora() {
+        bail!(
+            "host {} is a Mac on Aurora Silicon; Aurora's own installer sets it up, and fspec applies on top",
+            host.name
+        );
+    }
     let arch = host.platform.split('-').next().unwrap_or_default();
     Ok(Target {
         distro,

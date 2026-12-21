@@ -550,6 +550,12 @@ fn distro_(distro: &str, default_init: &str, kwargs: Value) -> anyhow::Result<Re
             fspec_core::cachyos::MARCHES.map(|m| format!("\"{m}\"")).join(", ")
         ),
     }
+    match map.get("hardware") {
+        Some(Json::Null) | None => {}
+        Some(_) if distro != "arch" => bail!("{distro}(): hardware is for arch()"),
+        Some(Json::String(h)) if h == fspec_core::aurora::HARDWARE => {}
+        Some(other) => bail!("arch(): hardware takes \"{}\" or None, got {other}", fspec_core::aurora::HARDWARE),
+    }
     map.insert("kind".into(), "distro".into());
     map.insert("distro".into(), distro.into());
     map.entry("init").or_insert_with(|| default_init.into());
@@ -722,6 +728,7 @@ fn facts_struct<'v>(heap: Heap<'v>, f: &Facts, user: Option<&str>) -> Value<'v> 
         ("name", heap.alloc(f.name.as_str())),
         ("platform", platform),
         ("distro", heap.alloc(f.distro.as_str())),
+        ("hardware", f.hardware.as_deref().map_or(Value::new_none(), |h| heap.alloc(h))),
         ("init", heap.alloc(f.init.to_string())),
         ("user", user),
     ]))

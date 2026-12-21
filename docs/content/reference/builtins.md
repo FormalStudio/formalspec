@@ -64,6 +64,7 @@ A function in `modules` receives a struct with:
 | `platform.arch` | `"x86_64"` or `"aarch64"` |
 | `platform.is_linux`, `platform.is_darwin` | `True` or `False` |
 | `distro` | `"fedora"`, `"bazzite"`, `"arch"`, `"debian"`, `"ubuntu"`, `"void"`, `"aerynos"`, `"opensuse-tumbleweed"`, `"macos"` |
+| `hardware` | `"aurora-silicon"` on a Mac running Aurora Silicon, else `None` |
 | `init` | `"systemd"`, `"launchd"`, `"runit"`, `"openrc"`, `"dinit"`, `"s6"` |
 | `user` | `None` in the host's own modules; in a user's modules, `name` and `home` (`"/Users/ana"`) |
 
@@ -100,6 +101,7 @@ An image host runs systemd.
 
 ```starlark
 fedora(packages = [], init = "systemd")
+arch(packages = [], hardware = None)
 tumbleweed(packages = [], kernel_args = [])
 cachyos(march = "v3", packages = [], kernel_args = [])
 ```
@@ -123,6 +125,12 @@ A classic distro. All eight take keywords only.
 | `init` | string | per distro | `systemd`, `runit`, `openrc`, `dinit` or `s6` |
 | `kernel_args` | list of strings | `[]` | Tumbleweed and CachyOS only: options kept in `/etc/kernel/cmdline`, one option each, no spaces |
 | `march` | string | none | CachyOS only: `"v3"`, `"v4"` or `"znver4"`, CachyOS's optimized repos ahead of the generic `[cachyos]` one. Unset takes only `[cachyos]` |
+| `hardware` | string | none | `arch()` only: `"aurora-silicon"`, the hardware layer the distro runs on |
+
+`hardware = "aurora-silicon"` is an Apple Silicon Mac running Aurora Silicon on Arch Linux ARM, with
+`platform = "aarch64-linux"`. `host.distro` stays `"arch"`. Every install is `pacman -Syu`, a stock
+name counts as installed when Aurora's build of it is, and `kernel_args` are refused. See
+[Aurora Silicon](../guides/system-layer.md#aurora-silicon).
 
 On a `cachyos()` host fspec owns `/etc/pacman.conf`: `Architecture = auto`, the optimized repos
 of `march`, then `[cachyos]`, `[core]`, `[extra]` and `[multilib]`. It trusts CachyOS's key

@@ -848,3 +848,31 @@ hosts = [host("mac", platform = "aarch64-darwin", users = [user("ana", modules =
     assert!(!mac.desired().iter().any(|d| d.resource.key().to_string() == "pkg:git"));
     assert!(mac.desired_for("ana").iter().any(|d| d.resource.key().to_string() == "pkg:git"));
 }
+
+#[test]
+fn arch_on_aurora_silicon_keeps_the_arch_distro_and_adds_the_hardware_fact() {
+    let host = |platform: &str, system: &str| {
+        let spec = format!(
+            r#"
+def probe(host):
+    return [pkg("x-" + host.distro + "-" + str(host.hardware))]
+
+hosts = [host(name = "mac", platform = "{platform}", system = {system}, modules = [probe])]
+"#
+        );
+        eval_str(&spec, &[])
+    };
+    let spec = host("aarch64-linux", r#"arch(hardware = "aurora-silicon", packages = ["mesa"])"#).unwrap();
+    let mac = spec.host("mac").unwrap();
+    assert!(mac.is_aurora());
+    let declares = |h: &fspec_core::Host, name: &str| h.declared().any(|r| r.key().id == name);
+    assert!(declares(mac, "x-arch-aurora-silicon"));
+    let spec = host("aarch64-linux", "arch()").unwrap();
+    assert!(declares(spec.host("mac").unwrap(), "x-arch-None"));
+
+    let err = |platform: &str, system: &str| format!("{:#}", host(platform, system).unwrap_err());
+    let aurora = r#"arch(hardware = "aurora-silicon")"#;
+    assert!(err("x86_64-linux", aurora).contains("is aarch64-linux, not x86_64-linux"));
+    assert!(err("aarch64-linux", r#"arch(hardware = "aurora")"#).contains("takes \"aurora-silicon\" or None"));
+    assert!(err("aarch64-linux", r#"fedora(hardware = "aurora-silicon")"#).contains("hardware is for arch()"));
+}

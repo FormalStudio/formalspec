@@ -26,6 +26,7 @@ Pick the shape your machine already runs, or the one you want to move to
 | `image(...)` | bootc, with dnf inside the image | systemd | The image digest | `bootc rollback`, or the previous deployment in the boot menu | Vendor-signed shim. Fedora and Universal Blue are on EAC's trust list |
 | `fedora()` | dnf | systemd | Nothing for base packages; `pkg(source = dnf())` pins the `.rpm` | fspec's undo, plus a btrfs snapshot | Vendor-signed. On the EAC list |
 | `arch()` | pacman | systemd | Nothing for base packages; `pkg(source = pacman())` pins the `.pkg.tar.zst` | fspec's undo, plus a btrfs snapshot | Kernel not vendor-signed. Not on the EAC list |
+| `arch(hardware = "aurora-silicon")` | pacman | systemd | Nothing; `pacman()` packages lock by name | fspec's undo, plus a btrfs snapshot of `/` without `/boot` | Not on the EAC list |
 | `debian()` | apt | systemd | Nothing for base packages; `pkg(source = apt())` pins the `.deb` | fspec's undo, plus a btrfs snapshot | Vendor-signed. On the EAC list |
 | `ubuntu()` | apt | systemd | Same as Debian | fspec's undo, plus a btrfs snapshot | Vendor-signed (Canonical). On the EAC list |
 | `void()` | xbps | runit | Nothing for base packages; `pkg(source = xbps())` caches the `.xbps` | fspec's undo, plus a btrfs snapshot | Kernel not vendor-signed |
@@ -391,6 +392,47 @@ repos' databases from `mirror.cachyos.org` and Arch's mirror.
 
 `cachyos(kernel_args = [...])` works like Tumbleweed's on a root that
 `fspec switch --distro cachyos` installed ([Switching distros](switching-distros.md)).
+
+## Aurora Silicon
+
+Aurora Silicon runs Linux on Apple's M-series Macs. Declare such a Mac as the distro it runs, with
+the hardware it runs on:
+
+```starlark
+host(
+    name = "macbook-linux",
+    platform = "aarch64-linux",
+    system = arch(
+        hardware = "aurora-silicon",
+        packages = ["base", "networkmanager", "mesa", "git"],
+    ),
+)
+```
+
+fspec supports Aurora on Arch Linux ARM. `host.distro` is `"arch"`, so modules written for Arch
+work, and `host.hardware` is `"aurora-silicon"` for one that has to tell. Install Aurora with its own
+installer first; `fspec switch`, `fspec forget`, `fspec disk` and the fspec installer refuse to run on a Mac.
+
+- **Packages.** Every install runs `pacman -Syu --needed`, since Aurora's kernel, boot chain and
+  Mesa only work at the versions its repository ships together. Aurora replaces some stock
+  packages under another name. Keep writing the stock one: `mesa` counts as installed when
+  `mesa-aurora` is, and a missing `upower` installs `upower-aurora`.
+- **`pacman()` packages** come from `[aurora]`, `[asahi-alarm]`, `[core]`, `[extra]`, `[alarm]` and
+  `[aur]`, the order in Aurora's `pacman.conf`. They lock by name, not by file.
+- **`pacman.conf`** stays Aurora's. Plan and apply stop when `[aurora]` is not the first repository
+  or no longer requires signatures.
+- **The boot chain stays.** fspec never removes the kernel, Stage 2, U-Boot, firmware, boot tools,
+  speaker protection or keyrings, and refuses to install another platform's kernel.
+- **Kernel arguments.** `kernel_args` are refused, because Aurora's tools build the command line
+  into a file on the ESP. Add the option to `GRUB_CMDLINE_LINUX_DEFAULT` in a file under
+  `/etc/default/grub.d`, then run `sudo aurora-limine-update` on Limine or
+  `sudo grub-mkconfig -o /boot/grub/grub.cfg` on GRUB.
+- **Rollback.** `fspec rollback` installs and removes packages by name and never downgrades one.
+  The btrfs snapshot covers `/` alone. `/boot` and the ESP keep the newest kernel, so a root put
+  back from before a kernel update has no modules for it.
+
+An apply can upgrade the kernel, as any `pacman -Syu` can. Reboot before you load a module the
+running kernel has not loaded yet.
 
 ## AerynOS
 

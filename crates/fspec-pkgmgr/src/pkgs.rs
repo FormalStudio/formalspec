@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::family::Family;
-use crate::{locked, pkg, text};
+use crate::{aurora, locked, pkg, text};
 
 /// A locked package file: where it comes from and the file name it is cached under.
 pub(crate) struct Cached {
@@ -50,6 +50,8 @@ fn want(fam: Family, cx: &Cx, p: &Pkg) -> Result<Want> {
     let names = names(fam, p)?;
     let artifact = locked(cx, p)?.and_then(|l| l.artifacts.get(&cx.facts.platform()));
     let cached = match (p.mode, artifact, names.len()) {
+        // One file at its locked version beside a newer system is a partial upgrade.
+        _ if aurora::here(cx) => None,
         (PkgMode::Pinned, Some(a), 1) => match (&a.url, &a.hash) {
             (Some(url), Some(hash)) => {
                 let file = url.split(['?', '#']).next().and_then(|u| u.rsplit('/').next()).unwrap_or_default();
@@ -114,9 +116,23 @@ pub(crate) fn live_versions(cx: &Cx, fam: Family, names: &[String]) -> Result<BT
     Ok(found)
 }
 
+/// [`live_versions`] for a declaration's names, `!name` ones included. On Aurora a stock name one
+/// of Aurora's packages provides is installed, at that package's version.
+pub(crate) fn live_wanted(cx: &Cx, fam: Family, names: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut live = live_versions(cx, fam, &queried(names))?;
+    if aurora::here(cx) && fam == Family::Pacman {
+        let mut missing: Vec<String> =
+            names.iter().filter(|n| !n.starts_with('!') && !live.contains_key(*n)).cloned().collect();
+        missing.sort();
+        missing.dedup();
+        live.extend(aurora::stand_ins(cx, &missing)?);
+    }
+    Ok(live)
+}
+
 /// `{"names": [...], "versions": {name: version}}` from the live system.
 pub(crate) fn record_names(cx: &Cx, fam: Family, names: &[String]) -> Result<Map<String, Value>> {
-    Ok(names_record(names, &live_versions(cx, fam, names)?))
+    Ok(names_record(names, &live_wanted(cx, fam, names)?))
 }
 
 fn names_record(names: &[String], live: &BTreeMap<String, String>) -> Map<String, Value> {
@@ -135,7 +151,7 @@ fn names_record(names: &[String], live: &BTreeMap<String, String>) -> Map<String
 /// Notes for names that are gone or at another version than the record says, and for `!name`
 /// packages that are installed.
 pub(crate) fn drift_names(cx: &Cx, fam: Family, names: &[String], rec: &Map<String, Value>) -> Result<Vec<String>> {
-    Ok(names_drift(names, rec, &live_versions(cx, fam, &queried(names))?))
+    Ok(names_drift(names, rec, &live_wanted(cx, fam, names)?))
 }
 
 /// What [`drift_names`] asks about: the wanted names and the `!name` ones.
@@ -235,16 +251,38 @@ fn journal_undo(cx: &Cx, journal: &mut Journal, fam: Family, cmds: impl FnOnce()
 }
 
 /// Whether installs by name refresh the package databases first: on CachyOS, whose repos move
-/// daily and whose `pacman.conf` fspec writes.
+/// daily and whose `pacman.conf` fspec writes, and on Aurora, whose kernel, boot chain and Mesa
+/// only work at the versions its repo ships together.
 pub(crate) fn syncs(cx: &Cx, fam: Family) -> bool {
-    fam == Family::Pacman && cx.facts.distro == "cachyos"
+    fam == Family::Pacman && (cx.facts.distro == "cachyos" || aurora::here(cx))
 }
 
-fn install_cmds(cx: &Cx, fam: Family, names: &[String], cached: Option<&Cached>, repo: Option<&str>) -> Vec<Cmd> {
-    match cached {
+fn install_cmds(
+    cx: &Cx,
+    fam: Family,
+    names: &[String],
+    cached: Option<&Cached>,
+    repo: Option<&str>,
+) -> Result<Vec<Cmd>> {
+    Ok(match cached {
         Some(c) => fam.install_file(&cache_dir(cx).join(&c.file), names),
+        None if aurora::here(cx) && fam == Family::Pacman => {
+            aurora::check_conf(cx)?;
+            match aurora::targets(cx, names)? {
+                none if none.is_empty() => vec![],
+                names => vec![Family::sync_install(&names)],
+            }
+        }
         None if syncs(cx, fam) => vec![Family::sync_install(names)],
         None => fam.install_names_from(names, repo),
+    })
+}
+
+/// What puts removed packages back by name.
+pub(crate) fn reinstall_cmds(cx: &Cx, fam: Family, names: &[String]) -> Vec<Cmd> {
+    match aurora::here(cx) && fam == Family::Pacman {
+        true => vec![Family::sync_install(names)],
+        false => fam.install_names(names),
     }
 }
 
@@ -254,11 +292,11 @@ fn install_cmds(cx: &Cx, fam: Family, names: &[String], cached: Option<&Cached>,
 /// there. Undoing would mean removing every new package, which for a first apply is thousands, and
 /// reinstalling a `!name` the wanted set conflicts with fails anyway.
 pub(crate) fn install(cx: &Cx, fam: Family, names: &[String], cached: Option<&Cached>) -> Result<()> {
-    run_all(cx, &install_cmds(cx, fam, names, cached, None))
+    run_all(cx, &install_cmds(cx, fam, names, cached, None)?)
 }
 
 fn install_want(cx: &Cx, fam: Family, w: &Want) -> Result<()> {
-    run_all(cx, &install_cmds(cx, fam, &w.names, w.cached.as_ref(), w.repo.as_deref()))
+    run_all(cx, &install_cmds(cx, fam, &w.names, w.cached.as_ref(), w.repo.as_deref())?)
 }
 
 /// Installing over an existing package can only be reversed when the previous file is cached.
@@ -284,16 +322,25 @@ pub(crate) fn remove(
 ) -> Result<()> {
     let mut installed = Vec::new();
     for name in names {
-        if cx.runner.run(&fam.version(name))?.status == 0 {
-            installed.push(name.clone());
+        let out = cx.runner.run(&fam.version(name))?;
+        // `pacman -Q` answers for the package that provides a name, which `pacman -R` then
+        // does not find.
+        let other = fam == Family::Pacman && out.stdout.split_whitespace().next().is_some_and(|p| p != name);
+        if out.status != 0 || other {
+            continue;
         }
+        if aurora::here(cx) && fspec_core::aurora::protected(name) {
+            eprintln!("fspec: keeping {name}: this Mac boots, updates or protects its speakers with it");
+            continue;
+        }
+        installed.push(name.clone());
     }
     if installed.is_empty() {
         return Ok(());
     }
     journal_undo(cx, journal, fam, || match cached_file(cx, rec) {
         Some(path) => fam.install_file(&path, &installed),
-        None => fam.install_names(&installed),
+        None => reinstall_cmds(cx, fam, &installed),
     })?;
     cx.runner.check(&fam.remove(&installed))?;
     Ok(())
@@ -322,14 +369,18 @@ impl PkgEngine {
         if from_repo(p).is_some() && self.0 != Family::Zypper {
             bail!("pkg:{}: repo = ... names a zypper repo(...), and this is not a zypper distro", p.name);
         }
-        want(self.0, cx, p).map(drop)
+        let w = want(self.0, cx, p)?;
+        if aurora::here(cx) {
+            w.names.iter().try_for_each(|n| fspec_core::aurora::check_name(n))?;
+        }
+        Ok(())
     }
 
     /// Every entry's names go through one batched version query.
     pub fn drift_all(&self, cx: &Cx, entries: &[Entry]) -> Result<Vec<Vec<String>>> {
         let fam = self.0;
         let names: Vec<Vec<String>> = entries.iter().map(|e| entry_names(fam, e)).collect::<Result<_>>()?;
-        let live = live_versions(cx, fam, &queried(&names.concat()))?;
+        let live = live_wanted(cx, fam, &names.concat())?;
         entries
             .iter()
             .zip(&names)
@@ -373,6 +424,9 @@ impl PkgEngine {
             }
             let Some(c) = w.cached else { continue };
             cache(cx, &d.resource.key().to_string(), &c)?;
+        }
+        if aurora::here(cx) {
+            aurora::check_adds(cx, &fresh)?;
         }
         if self.0 == Family::Zypper
             && !fresh.is_empty()
@@ -439,7 +493,7 @@ impl PkgEngine {
             done.extend(fresh);
         }
         let all: Vec<String> = done.iter().flat_map(|(_, w)| w.names.clone()).collect();
-        let live = live_versions(cx, fam, &all)?;
+        let live = live_wanted(cx, fam, &all)?;
         for (op, w) in done {
             let mut rec = names_record(&w.names, &live);
             if let Some(c) = &w.cached {

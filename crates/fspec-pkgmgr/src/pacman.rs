@@ -10,7 +10,7 @@ use fspec_core::journal::{Journal, Undo};
 use fspec_core::runner::Cmd;
 
 use crate::family::Family;
-use crate::pkgs::{install, live_versions};
+use crate::pkgs::{install, live_versions, reinstall_cmds};
 
 /// Whether `/etc/pacman.conf` is the one `cachyos(march = ...)` writes.
 pub(crate) fn conf_current(cx: &Cx, march: Option<&str>) -> bool {
@@ -72,7 +72,7 @@ pub(crate) fn remove_negated(cx: &Cx, journal: &mut Journal, gone: &[String], ad
         if installed.is_empty() {
             return Ok(());
         }
-        for cmd in Family::Pacman.install_names(&installed) {
+        for cmd in reinstall_cmds(cx, Family::Pacman, &installed) {
             journal.record(Undo::Run { cmd })?;
         }
         cx.runner.check(&Cmd::new("pacman").args(["-R", "--noconfirm"]).args(&installed))?;
@@ -83,7 +83,7 @@ pub(crate) fn remove_negated(cx: &Cx, journal: &mut Journal, gone: &[String], ad
     }
     if let Err(e) = install(cx, Family::Pacman, adds, None) {
         if !installed.is_empty() {
-            for cmd in Family::Pacman.install_names(&installed) {
+            for cmd in reinstall_cmds(cx, Family::Pacman, &installed) {
                 cx.runner.check(&cmd)?;
             }
         }

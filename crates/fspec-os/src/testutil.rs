@@ -26,6 +26,7 @@ impl World {
             packages: vec![],
             kernel_args: vec![],
             march: None,
+            hardware: None,
         });
         World::new("x86_64-linux", Some(system))
     }

@@ -208,3 +208,45 @@ fn dnf_and_apt_stay_name_only_off_their_distro_and_multi_name_packages_are_not_p
     assert!(locked.artifacts.is_empty());
     assert!(runner.lines().is_empty());
 }
+
+fn aurora_repos() -> MapFetch {
+    let mesa = "%NAME%\nmesa-aurora\n\n%VERSION%\n27.0-1\n\n%PROVIDES%\nmesa=1:27.0\nopengl-driver\n\n";
+    let shell = "%NAME%\ngnome-shell\n\n%GROUPS%\ngnome\n\n%DEPENDS%\nnot-packaged\n\n";
+    fspec_core::aurora::REPOS.iter().fold(MapFetch::default(), |f, (repo, dir)| {
+        let db = match *repo {
+            "aurora" => arch_db(&[("mesa-aurora-27.0-1", mesa)]),
+            "extra" => arch_db(&[("gnome-shell-49-1", shell)]),
+            _ => arch_db(&[]),
+        };
+        f.with(&format!("{dir}/{repo}.db"), db)
+    })
+}
+
+#[test]
+fn an_aurora_hosts_packages_lock_by_name_once_a_repo_has_them() {
+    let fetch = aurora_repos();
+    let runner = RecordingRunner::default();
+    // Also on the Mac itself, whose pacman would name one file.
+    for local in ["x86_64-linux", "aarch64-linux"] {
+        let cx = on(&fetch, &runner, local, "archarm");
+        let from = |names: &[&str]| {
+            let p = pkg("pacman", "p", names);
+            resolve_from(&p, &platforms(&["aarch64-linux"]), None, &PacmanRepos::Aurora, &cx)
+        };
+        for names in [&["mesa-aurora"][..], &["mesa"], &["gnome"], &["opengl-driver", "gnome-shell"]] {
+            let locked = from(names).unwrap();
+            assert!(locked.version.is_none() && locked.artifacts.is_empty(), "{names:?}");
+        }
+        let err = from(&["mesa", "not-packaged"]).unwrap_err().to_string();
+        assert!(err.contains("not-packaged is in none of the repos of an Aurora host"), "{err}");
+    }
+    assert!(runner.lines().is_empty());
+
+    // An unreachable mirror is an error, never an absent package.
+    let mut fetch = aurora_repos();
+    fetch.bodies.retain(|url, _| !url.contains("/extra/"));
+    let cx = on(&fetch, &runner, "x86_64-linux", "arch");
+    let gone = pkg("pacman", "gnome", &[]);
+    let err = resolve_from(&gone, &platforms(&["aarch64-linux"]), None, &PacmanRepos::Aurora, &cx).unwrap_err();
+    assert!(err.to_string().contains("reading Aurora's repos"), "{err}");
+}

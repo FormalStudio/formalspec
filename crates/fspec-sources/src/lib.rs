@@ -18,6 +18,7 @@ mod service;
 mod snapshot;
 pub mod update;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -42,6 +43,8 @@ pub struct Cx<'a> {
     /// `patches` hash.
     pub spec_dir: PathBuf,
     pub(crate) registry: OnceLock<aqua::Registry>,
+    /// Every name in an Aurora host's pacman repos, read once per update, or why it could not be.
+    pub(crate) aurora: OnceLock<Result<BTreeSet<String>, String>>,
     /// The catalogs an unresolved name is searched in for suggestions; `None` suggests nothing.
     pub catalog: Option<catalog::Catalog>,
 }
@@ -55,6 +58,7 @@ impl<'a> Cx<'a> {
             now: age::now(),
             spec_dir: PathBuf::new(),
             registry: OnceLock::new(),
+            aurora: OnceLock::new(),
             catalog: None,
         }
     }

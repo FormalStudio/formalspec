@@ -238,6 +238,11 @@ pub struct Desired {
 }
 
 impl Host {
+    /// Whether the host is a Mac running Aurora Silicon.
+    pub fn is_aurora(&self) -> bool {
+        matches!(&self.system, Some(System::Distro(d)) if d.hardware.as_deref() == Some(crate::aurora::HARDWARE))
+    }
+
     /// Every resource the host applies whoever runs fspec, flattened: the system layer, users,
     /// each package's files, services and timers as resources of their own, and the system-scope
     /// resources (packages) of every user's modules. A package two users both declare is one.
@@ -343,6 +348,10 @@ pub struct Distro {
     /// generic `[cachyos]` repo. `cachyos()` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub march: Option<String>,
+    /// The hardware layer the distro runs on, [`crate::aurora::HARDWARE`]; unset is a plain
+    /// machine of the host's platform. `arch()` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<String>,
 }
 
 /// The host's `locale`, `keymap` and `timezone`, applied as one resource.

@@ -331,6 +331,9 @@ This replaces the running classic system with the host's locked bootc image, usi
 needs the default EFI layout: bootc cannot install to a ZFS root or the shared BIOS boot
 partition. Prefer `--to-image --beside <name>`, which leaves the running system in place.
 
+None of these commands run on an Apple Silicon Mac, whose disk and boot chain belong to macOS and
+to [Aurora Silicon](system-layer.md#aurora-silicon).
+
 ## Disk layouts
 
 Several roots share one disk and one bootloader. A switch needs the disk on one of three layouts.

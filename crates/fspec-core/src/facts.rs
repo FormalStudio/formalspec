@@ -3,6 +3,7 @@ use std::fmt;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::aurora;
 use crate::resource::System;
 
 /// What a spec knows about a host, derived from its `host()` declaration so evaluation stays pure.
@@ -19,6 +20,9 @@ pub struct Facts {
     /// The system layer is an `image(...)`: distro packages belong to the image, not to a live package manager.
     #[serde(default)]
     pub image: bool,
+    /// The hardware layer the distro runs on: `aurora-silicon`, or none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +81,44 @@ impl Facts {
             (Os::Linux, None) => bail!("host {name}: a Linux host needs system = image(...) or a distro"),
         };
         let image = matches!(system, Some(System::Image(_)));
-        Ok(Facts { name: name.into(), os, arch: arch.into(), distro, init, image })
+        let hardware = match system {
+            Some(System::Distro(d)) => d.hardware.clone(),
+            _ => None,
+        };
+        if hardware.is_some() && platform != "aarch64-linux" {
+            bail!("host {name}: hardware = \"{}\" is aarch64-linux, not {platform}", aurora::HARDWARE);
+        }
+        Ok(Facts { name: name.into(), os, arch: arch.into(), distro, init, image, hardware })
+    }
+
+    /// Whether the host is a Mac running Aurora Silicon.
+    pub fn is_aurora(&self) -> bool {
+        self.hardware.as_deref() == Some(aurora::HARDWARE)
+    }
+
+    /// The os-release ID a machine of this host reports: `arch()` on Aurora is Arch Linux ARM.
+    pub fn os_id(&self) -> &str {
+        if self.is_aurora() { aurora::OS_ID } else { &self.distro }
+    }
+
+    /// Fails when a machine reporting `os_id` and `hardware` is not what the host declares.
+    pub fn check_machine(&self, os_id: &str, hardware: Option<&str>) -> Result<()> {
+        if self.os_id() != os_id {
+            let hint = match hardware {
+                Some(h) if self.hardware.is_none() => format!("; declare arch(hardware = \"{h}\")"),
+                _ => String::new(),
+            };
+            bail!("host {} is declared as {} but this machine runs {os_id}{hint}", self.name, self.os_id());
+        }
+        if self.hardware.as_deref() != hardware {
+            bail!(
+                "host {} is declared with hardware {} but this machine has {}",
+                self.name,
+                self.hardware.as_deref().unwrap_or("none"),
+                hardware.unwrap_or("none (no Apple device tree, or no [aurora] repo in /etc/pacman.conf)")
+            );
+        }
+        Ok(())
     }
 
     /// Platform as the lock writes it, e.g. `aarch64-darwin`.

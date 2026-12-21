@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 use std::sync::Arc;
 
@@ -32,6 +32,7 @@ fn main() -> Result<()> {
         if !is_root() {
             bail!("the installer partitions disks, so it runs as root");
         }
+        fspec_core::aurora::refuse(Path::new("/"), "fspec-install")?;
         let answers = Answers::parse(&std::fs::read_to_string(file)?)?;
         let mut choices = answers.choices()?;
         for source in answers.key_sources()? {
@@ -53,6 +54,7 @@ fn main() -> Result<()> {
         if !is_root() {
             bail!("the installer partitions disks, so it runs as root");
         }
+        fspec_core::aurora::refuse(Path::new("/"), "fspec-install")?;
         (Arc::new(Live::new()), PathBuf::from("/run/fspec-install/clone"))
     };
     match ui::run(backend, checkout)? {

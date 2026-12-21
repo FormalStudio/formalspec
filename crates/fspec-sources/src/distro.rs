@@ -3,7 +3,7 @@
 //! and arch. Otherwise Arch, CachyOS and Void repo metadata is read over HTTP; Fedora and Debian
 //! have no metadata simple enough to parse here, so those platforms stay name-only.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -18,7 +18,7 @@ const ARCH_MIRROR: &str = "https://geo.mirror.pkgbuild.com";
 const ARCH_REPOS: [&str; 2] = ["core", "extra"];
 const VOID_MIRROR: &str = "https://repo-default.voidlinux.org/current";
 
-/// The pacman repos a host installs from: Arch's, or CachyOS's ahead of them.
+/// The pacman repos a host installs from: Arch's, or CachyOS's or Aurora's ahead of them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum PacmanRepos {
     #[default]
@@ -26,11 +26,14 @@ pub enum PacmanRepos {
     Cachyos {
         march: Option<String>,
     },
+    /// Arch Linux ARM's with Aurora's ahead of them.
+    Aurora,
 }
 
 impl PacmanRepos {
     pub fn of(host: &Host) -> PacmanRepos {
         match &host.system {
+            _ if host.is_aurora() => PacmanRepos::Aurora,
             Some(System::Distro(d)) if d.distro == "cachyos" => PacmanRepos::Cachyos { march: d.march.clone() },
             _ => PacmanRepos::Arch,
         }
@@ -40,11 +43,12 @@ impl PacmanRepos {
         match self {
             PacmanRepos::Arch => "arch",
             PacmanRepos::Cachyos { .. } => "cachyos",
+            PacmanRepos::Aurora => fspec_core::aurora::OS_ID,
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Family {
     Dnf,
     Pacman,
@@ -91,6 +95,9 @@ pub fn resolve(
 ) -> Result<()> {
     let Some((fam, d)) = Family::of(source) else { bail!("{source} is not a distro source") };
     let names = if d.names.is_empty() { vec![name.to_string()] } else { d.names.clone() };
+    if (fam, repos) == (Family::Pacman, &PacmanRepos::Aurora) {
+        return aurora_names(&names, cx);
+    }
     // The lock holds one artifact per package, so a multi-name package installs by name.
     let [pkg] = names.as_slice() else { return Ok(()) };
     for platform in platforms {
@@ -101,6 +108,7 @@ pub fn resolve(
             match (fam, repos) {
                 (Family::Pacman, PacmanRepos::Arch) => arch_db(pkg, arch, cx)?,
                 (Family::Pacman, PacmanRepos::Cachyos { march }) => cachyos_db(pkg, arch, march.as_deref(), cx)?,
+                (Family::Pacman, PacmanRepos::Aurora) => None,
                 (Family::Xbps, _) => void_index(pkg, arch, cx)?,
                 (Family::Dnf | Family::Apt, _) => None,
             }
@@ -249,6 +257,47 @@ fn cachyos_db(name: &str, arch: &str, march: Option<&str>, cx: &Cx) -> Result<Op
             bail!("{name} is in none of the repos of a cachyos() host: {}", names.join(", "))
         }
     }
+}
+
+/// Checks that each name is a package, a provided name or a group in one of an Aurora host's repos.
+/// They lock by name only: the mirrors keep just the newest file, and installing one locked file
+/// into a system the next `pacman -Syu` has moved on from is a partial upgrade.
+fn aurora_names(names: &[String], cx: &Cx) -> Result<()> {
+    let repos = fspec_core::aurora::REPOS;
+    let index = cx.aurora.get_or_init(|| {
+        let mut known = BTreeSet::new();
+        for (repo, dir) in repos {
+            known.extend(repo_names(&format!("{dir}/{repo}.db"), cx).map_err(|e| format!("{e:#}"))?);
+        }
+        Ok(known)
+    });
+    let known = index.as_ref().map_err(|e| anyhow!("reading Aurora's repos: {e}"))?;
+    match names.iter().find(|n| !known.contains(n.trim_start_matches('!'))) {
+        None => Ok(()),
+        Some(n) => bail!("{n} is in none of the repos of an Aurora host: {}", repos.map(|(r, _)| r).join(", ")),
+    }
+}
+
+/// Every name pacman resolves from the sync database at `url`: packages, what they provide, and
+/// groups.
+fn repo_names(url: &str, cx: &Cx) -> Result<BTreeSet<String>> {
+    let descs = tar_files(cx.fetch.get(url)?, |p| p.ends_with("/desc")).with_context(|| format!("reading {url}"))?;
+    let mut names = BTreeSet::new();
+    for body in descs.values() {
+        let text = String::from_utf8_lossy(body);
+        let mut key = "";
+        for line in text.lines().map(str::trim) {
+            match line.strip_prefix('%').and_then(|l| l.strip_suffix('%')) {
+                Some(k) => key = k,
+                None if line.is_empty() => key = "",
+                None if matches!(key, "NAME" | "PROVIDES" | "GROUPS") => {
+                    names.insert(line.split(['=', '<', '>']).next().unwrap_or(line).to_string());
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(names)
 }
 
 /// The package in the first of `repos` (directory, repo name) whose sync database lists it: one
