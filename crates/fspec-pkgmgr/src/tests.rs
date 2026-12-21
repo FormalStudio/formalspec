@@ -12,6 +12,8 @@ use fspec_core::{Paths, State};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+mod previous;
+
 use crate::{
     AptBackend, AtollBackend, BrewBackend, DistroBackend, DnfBackend, FlatpakBackend, MossBackend, PacmanBackend,
     XbpsBackend, ZypperBackend,
@@ -2239,8 +2241,18 @@ fn aurora_res(packages: &[&str]) -> Desired {
     d
 }
 
-fn pin_aurora(w: &mut World, tag: &str) {
+/// Pins the host to a publication with `packages` (`linux-aurora-7.3-86`).
+fn pin_aurora(w: &mut World, tag: &str, packages: &[&str]) {
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut tar = tar::Builder::new(gz);
+    for dir in packages {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(0);
+        tar.append_data(&mut h, format!("{dir}/desc"), &b""[..]).unwrap();
+    }
+    let db = tar.into_inner().unwrap().finish().unwrap();
     w.lock.aurora.insert("h".into(), LockedAurora { snapshot: tag.into() });
+    w.fetch = std::mem::take(&mut w.fetch).with(&format!("{}/aurora.db", fspec_core::aurora::snapshot_url(tag)), db);
 }
 
 /// A Mac on Aurora Silicon with Aurora's Mesa, on the `pacman.conf` Aurora ships.
@@ -2249,7 +2261,7 @@ fn aurora() -> World {
     let mut w = World::new("aarch64-linux", Some(System::Distro(d)));
     fs::create_dir_all(w.paths.root.join("etc")).unwrap();
     fs::write(w.paths.root.join("etc/pacman.conf"), AURORA_CONF).unwrap();
-    pin_aurora(&mut w, "testing-20261221.8");
+    pin_aurora(&mut w, "testing-20261221.8", &["linux-aurora-7.3-85"]);
     w.answer("pacman -Q", 1, "");
     w.answer("pacman -Q mesa", 0, "mesa-aurora 1:27.0-1\n");
     w.answer("pacman -Q --color never", 0, "");
@@ -2401,18 +2413,9 @@ fn aurora_installs_no_stock_name_when_its_repo_cannot_be_listed() {
 
 const NEXT: &str = "testing-20261221.10";
 
-/// Moves the lock to a publication with `packages` (`linux-aurora-7.3-86`), where `installed` is live.
+/// Moves the lock to the publication [`NEXT`] with `packages`, where `installed` is live.
 fn move_pin(w: &mut World, packages: &[&str], installed: &str) {
-    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    let mut tar = tar::Builder::new(gz);
-    for dir in packages {
-        let mut h = tar::Header::new_gnu();
-        h.set_size(0);
-        tar.append_data(&mut h, format!("{dir}/desc"), &b""[..]).unwrap();
-    }
-    let db = tar.into_inner().unwrap().finish().unwrap();
-    pin_aurora(w, NEXT);
-    w.fetch = std::mem::take(&mut w.fetch).with(&format!("{}/aurora.db", fspec_core::aurora::snapshot_url(NEXT)), db);
+    pin_aurora(w, NEXT, packages);
     w.answer("pacman -Q --color never", 0, installed);
 }
 
@@ -2437,10 +2440,22 @@ fn moving_the_aurora_pin_points_pacman_at_it_and_names_the_kernel() {
     let plan = w.plan(Scope::System, &[aurora_res(&[])]).unwrap();
     assert!(plan.to_string().contains("which the lock pins"), "{plan}");
     let lines = crate::aurora_lines(&w.cx(Scope::System));
-    assert_eq!(lines, ["linux-aurora 7.3-85 -> 7.3-86".to_string(), format!("1 other package(s) move to {NEXT}")]);
+    assert_eq!(lines[0], "linux-aurora 7.3-85 -> 7.3-86");
+    assert_eq!(lines[2], format!("1 other package(s) move to {NEXT}"));
 
     w.take();
+    // pacman keeps its copy of a newer publication's database unless it is gone.
+    let db = w.paths.system("/var/lib/pacman/sync/aurora.db");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    fs::write(&db, "synced").unwrap();
+    w.answer("pacman -Syu", 1, "");
+    w.apply(Scope::System, &[aurora_res(&[])]).unwrap_err();
+    assert_eq!(fs::read_to_string(w.paths.system("/etc/pacman.conf")).unwrap(), AURORA_CONF);
+    assert_eq!(fs::read_to_string(&db).unwrap(), "synced");
+    w.answer("pacman -Syu", 0, "");
+    w.take();
     w.apply(Scope::System, &[aurora_res(&[])]).unwrap();
+    assert!(!db.exists());
     assert_eq!(pacman_changes(&w), [UPGRADE]);
     let conf = fs::read_to_string(w.paths.system("/etc/pacman.conf")).unwrap();
     assert_eq!(conf, AURORA_CONF.replace("testing-20261221.8", NEXT));

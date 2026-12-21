@@ -350,6 +350,7 @@ impl Backend for DistroBackend {
         if aurora::here(cx) {
             let adds: Vec<String> = distro_adds(ops)?.into_iter().filter(|n| !n.starts_with('!')).collect();
             aurora::check_adds(cx, &adds)?;
+            aurora::keep_previous(cx)?;
         }
         let fstype = cx
             .runner

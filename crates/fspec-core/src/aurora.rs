@@ -63,6 +63,28 @@ pub fn refuse(root: &Path, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// A pacman hook only the snapshot behind the `previous` boot entry has: it stops every
+/// transaction there, and tells that system from the normal one.
+pub const PREVIOUS_GUARD: &str = "/etc/pacman.d/hooks/00-fspec-previous.hook";
+
+/// Whether the system under `root` is the one behind the `previous` boot entry.
+pub fn on_previous(root: &Path) -> bool {
+    root.join(PREVIOUS_GUARD.trim_start_matches('/')).exists()
+}
+
+/// Refuses to change the system behind the `previous` entry. `/boot` is shared with the normal
+/// one, so a package change there would write a default entry neither can start.
+pub fn refuse_previous(root: &Path) -> Result<()> {
+    if on_previous(root) {
+        bail!(
+            "this Mac runs its previous system, which fspec does not change, since the normal boot entry would then \
+             start a kernel without its modules; `fspec plan` still works. Reboot into the normal system, or repair \
+             it from here: https://os.formalsnake.dev/docs/guides/system-layer (Go back to the previous kernel)"
+        );
+    }
+    Ok(())
+}
+
 /// The sections of a `pacman.conf` in order, each with its `key = value` lines.
 fn sections(conf: &str) -> Vec<(String, Vec<(String, String)>)> {
     let mut out: Vec<(String, Vec<(String, String)>)> = Vec::new();

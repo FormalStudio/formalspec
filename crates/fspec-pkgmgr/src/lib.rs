@@ -12,8 +12,10 @@ mod flatpak;
 mod managers;
 mod pacman;
 mod pkgs;
+mod previous;
 #[cfg(test)]
 mod tests;
+mod uki;
 mod zypper;
 
 use anyhow::{Result, bail};

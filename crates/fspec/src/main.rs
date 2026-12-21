@@ -930,6 +930,9 @@ fn main() -> Result<()> {
                 let host = select(&spec, host.as_deref(), &paths)?;
                 let mut env = Env::new(&paths, host, &spec_dir, None)?;
                 let scopes: Vec<Scope> = scope.map(|s| vec![s.into()]).unwrap_or(SCOPES.to_vec());
+                if scopes.contains(&Scope::System) {
+                    fspec_core::aurora::refuse_previous(&paths.root)?;
+                }
                 for scope in scopes {
                     let dir = state_dir(&paths, scope);
                     let state = State::load(&dir.join("state.json"))?;
@@ -2149,6 +2152,9 @@ fn apply_local(
     }
     let env = Env::new(paths, host, &pinned.spec_dir, pinned.checkout.as_deref())?;
     let scopes: Vec<Scope> = scope.map(|s| vec![s.into()]).unwrap_or(SCOPES.to_vec());
+    if scopes.contains(&Scope::System) {
+        fspec_core::aurora::refuse_previous(&paths.root)?;
+    }
     let me = account(paths)?;
     stranger(host, &me, &scopes);
     let mut skipped = Vec::new();

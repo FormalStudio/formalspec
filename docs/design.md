@@ -1602,17 +1602,44 @@ the kernel Aurora published last. Each publication is a GitHub release of
 `[aurora.<host>]` in the lock names one (`snapshot = "testing-20261221.8"`).
 `fspec update` picks the newest by publication time, not by name (`.10` is newer
 than `.9`), that `release_age` allows, reads its database, and names the kernel
-in the change line. A failed lookup keeps the old pin, and update never moves one
-to an older publication. Apply rewrites `[aurora]`'s `Server` to that release and
-no other byte of the file, journaled, so a `pacman -Syu` by hand is held too. A
-host without a pin fails the plan. The plan names a pending `linux-aurora`,
-`aura`, `uboot-aurora` or `mesa-aurora` with both versions, and an installed
-package newer than the pin, which stays: `-Syu` does not downgrade. Arch Linux
-ARM's own repos keep no old versions and stay unpinned.
+in the change line. A failed lookup keeps the old pin, and update never moves
+one to an older publication. Apply rewrites `[aurora]`'s `Server` to that
+release and no other byte of the file, journaled, so a `pacman -Syu` by hand is
+held too. It removes pacman's copy of the `aurora` database with it: `-Sy` skips
+a database older than its copy, and would keep a newer publication's. A host
+without a pin fails the plan. The plan names a pending `linux-aurora`, `aura`,
+`uboot-aurora` or `mesa-aurora` with both versions, and an installed package
+newer than the pin, which stays: `-Syu` does not downgrade. Arch Linux ARM's own
+repos keep no old versions and stay unpinned.
 
-Aurora's hooks write the boot files and can fail without failing pacman, so after
-each transaction apply runs `aurora-limine-check` and fails with its `FAIL` lines
-and "do not reboot".
+Aurora's hooks write the boot files and can fail without failing pacman, so
+after each transaction apply runs `aurora-limine-check` and fails with its
+`FAIL` lines and "do not reboot".
+
+The kernel package replaces the one before it, and Limine's menu lists installed
+kernels only, so a kernel that does not boot leaves nothing to start. fspec
+therefore keeps one `previous` entry: a writable snapshot of the root,
+`/.snapshots/aurora-previous-1` or `-2`, and `/boot/efi/fspec/previous.efi`, the
+installed kernel image with `rootflags=subvol=` in its `.cmdline` section naming
+that snapshot. It is made while preparing, before `pacman.conf` moves, when none
+exists and again before each `linux-aurora` change. A full ESP, or a running
+kernel that is not the installed one, stops the apply there with nothing
+changed. The new pair is made under other names, read back and compared, and the
+rename of the image switches both, so a failure halfway leaves the old pair.
+Neither name matches `fspec-<generation>`, so pruning and `fspec gc` pass over
+them.
+
+`aurora-limine-update` writes the menu anew and leaves the entry out. The pacman
+hook `99-fspec-previous.hook`, which sorts after Aurora's own, appends it again
+as the last entry, so `default_entry` stays. A menu, image or snapshot that is
+gone is drift, and apply puts it back. In the snapshot, `/` in `/etc/fstab`
+names the snapshot too, since Aurora builds command lines from that row, and a
+pacman hook stops every transaction: `/boot` is shared, so one would write a
+default entry whose kernel has no modules. For the same reason apply and
+rollback refuse there, and plan works. Installs on GRUB, on Omarchy's own Limine
+menu or on another root filesystem get no entry, and the plan says so when the
+kernel changes. The entry does not cover U-Boot or Stage 2 (`uboot-aurora`,
+`aura`), which start before it.
 
 Aurora's builds of stock packages carry another name: `mesa-aurora` provides and
 conflicts with `mesa`, and `pacman -S mesa` still picks the stock package. So a
@@ -1641,9 +1668,9 @@ Another platform's kernel or boot chain (`linux`, `linux-asahi`,
 `kernel_args` are refused. Images from before Aurora moved to Limine boot
 through GRUB, whose arguments go in `/etc/default/grub` and
 `grub-mkconfig`; current ones boot Limine, whose tool reads the same files but
-builds the command line into a kernel image it writes to the ESP. fspec writes
-neither the ESP nor the boot policy of a Mac, so the refusal names both
-commands. A drop-in under `/etc/default/grub.d` can be a `file`; Aurora's own
+builds the command line into a kernel image it writes to the ESP. fspec
+leaves Aurora's entries and the boot policy of a Mac alone, so the refusal names
+both commands. A drop-in under `/etc/default/grub.d` can be a `file`; Aurora's own
 hook picks it up at the next kernel update.
 
 The btrfs snapshot of `/` is taken as on any distro, and holds less than it

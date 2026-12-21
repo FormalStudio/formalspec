@@ -432,6 +432,7 @@ impl PkgEngine {
         }
         if aurora::here(cx) {
             aurora::check_adds(cx, &fresh)?;
+            aurora::check_synced(cx)?;
         }
         if self.0 == Family::Zypper
             && !fresh.is_empty()

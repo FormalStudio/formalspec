@@ -428,11 +428,12 @@ installer first; `fspec switch`, `fspec forget`, `fspec disk` and the fspec inst
   fspec also refuses to install another platform's kernel.
 - **Kernel arguments.** `kernel_args` are refused, because Aurora's tools build the command line
   into a file on the ESP. Add the option to `GRUB_CMDLINE_LINUX_DEFAULT` in a file under
-  `/etc/default/grub.d`, then run `sudo aurora-limine-update` on Limine or
+  `/etc/default/grub.d`, then run `sudo /usr/lib/aurora/aurora-limine-update` on Limine or
   `sudo grub-mkconfig -o /boot/grub/grub.cfg` on GRUB.
 - **Rollback.** `fspec rollback` installs and removes packages by name and never downgrades one.
   The btrfs snapshot covers `/` alone. `/boot` and the ESP keep the newest kernel, so a root put
-  back from before a kernel update has no modules for it.
+  back from before a kernel update has no modules for it. For a kernel that does not work, see
+  [Go back to the previous kernel](#go-back-to-the-previous-kernel).
 
 Reboot after an apply that changes the kernel, before you load a module the running one has not
 loaded yet.
@@ -468,6 +469,50 @@ leaves newer packages installed and says so in the plan. `sudo pacman -Syuu` dow
 
 After each change apply runs `aurora-limine-check`. If that fails, the error says
 `do not reboot` and shows what is wrong. Fix it first: the Mac may not start.
+
+### Go back to the previous kernel
+
+On an Aurora install that boots through Limine from btrfs, fspec keeps the last system that worked
+as a second boot entry named `previous`: a snapshot of `/` and a copy of its kernel. The first apply
+makes it. Each apply that changes the kernel first replaces it with the system that is running.
+That apply stops before it changes anything when the EFI partition has no room for the copy, or
+when the running kernel is not the installed one. Reboot first in that case.
+
+When a new kernel does not work, start the Mac again and pick `previous` in Limine's menu, which
+shows for 5 seconds. From a system that still runs, choose it for the next boot only:
+
+```console
+$ sudo aurora-limine-oneshot set previous
+$ sudo reboot
+```
+
+`/home` is the same in both systems. `/etc`, `/var` and everything else under `/` is as it was
+before the kernel changed, and what you change there is lost when the entry is replaced.
+`fspec plan` works, while `fspec apply`, `fspec rollback` and pacman refuse to change this system.
+If the boot was also Aurora's trial of a new Stage 2, the Mac restarts once after 12 minutes, and
+the boot after that stays up.
+
+To repair the normal system, downgrade it from here. Set `tag` to the publication that worked, the
+one `fspec.lock` had before:
+
+```console
+$ tag=testing-20261221.8
+$ sudo umount /boot/efi
+$ sudo mount -o subvol=root "$(findmnt -nvo SOURCE /)" /mnt
+$ sudo mount --bind /boot /mnt/boot
+$ for d in proc sys dev run; do sudo mount --rbind /$d /mnt/$d; done
+$ sudo chroot /mnt mount /boot/efi
+$ sudo sed -i "s|\(alarm-aurora/releases/download/\).*|\1$tag|" /mnt/etc/pacman.conf
+$ sudo chroot /mnt pacman -Syyuu
+$ sudo chroot /mnt aurora-limine-check
+```
+
+`-yy` matters: pacman otherwise keeps the newer package list it already has. When the check reports
+no `FAIL`, write the same tag in `fspec.lock` as the host's `snapshot` and reboot into the normal
+entry. The next `fspec update` moves the pin forward again.
+
+The previous entry does not undo a bad U-Boot or Aura update. Those start before Limine, and Aurora
+has its own trial for them.
 
 ### Programs without an ARM build
 

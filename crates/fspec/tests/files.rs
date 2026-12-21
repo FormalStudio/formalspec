@@ -120,3 +120,22 @@ fn unpushed_commits_warn_on_plan_and_apply_and_change_nothing_else() {
     let apply = s.fspec(&["apply"]);
     assert!(apply.status.success() && warned(&apply), "{}", String::from_utf8_lossy(&apply.stderr));
 }
+
+#[test]
+fn the_previous_system_of_a_mac_plans_but_never_applies_or_rolls_back() {
+    let s = Sandbox::new();
+    s.ok(&["apply"]);
+    let guard = s.dir.path().join(fspec_core::aurora::PREVIOUS_GUARD.trim_start_matches('/'));
+    fs::create_dir_all(guard.parent().unwrap()).unwrap();
+    fs::write(guard, "").unwrap();
+    s.ok(&["plan"]);
+    let state = || fs::read(s.dir.path().join("home/u/.local/state/fspec/state.json")).unwrap();
+    let before = state();
+    for command in ["apply", "rollback"] {
+        let out = s.fspec(&[command]);
+        assert!(!out.status.success(), "{command}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("runs its previous system"), "{command}");
+    }
+    assert_eq!(state(), before);
+    s.ok(&["apply", "--scope", "user"]);
+}

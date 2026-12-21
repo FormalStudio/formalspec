@@ -15,6 +15,7 @@ use fspec_store::aurora::versions;
 
 use crate::family::Family;
 use crate::pkgs::live_versions;
+use crate::previous;
 
 pub(crate) fn here(cx: &Cx) -> bool {
     cx.facts.is_aurora()
@@ -58,6 +59,15 @@ pub(crate) fn point(cx: &Cx, journal: &mut Journal) -> Result<bool> {
     let text = aurora::pinned_conf(&conf(cx)?, pin(cx)?)?;
     journal.backup(&path)?;
     fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    // `pacman -Sy` skips a database that is not newer than its own copy, so the copy of a newer
+    // publication would stay. Journaled with pacman.conf, so the two always match.
+    for file in [format!("{REPO}.db"), format!("{REPO}.db.sig")] {
+        let path = cx.paths.system("/var/lib/pacman/sync").join(file);
+        if path.exists() {
+            journal.backup(&path)?;
+            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        }
+    }
     Ok(true)
 }
 
@@ -108,19 +118,31 @@ pub(crate) fn behind(cx: &Cx) -> Result<bool> {
 }
 
 pub(crate) fn drift(cx: &Cx) -> Result<Vec<String>> {
+    let mut notes = previous::drift(cx)?;
     if !at_pin(cx)? {
-        return Ok(vec![format!("[{REPO}] is not at {}, which the lock pins", pin(cx)?)]);
+        notes.push(format!("[{REPO}] is not at {}, which the lock pins", pin(cx)?));
+        return Ok(notes);
     }
-    Ok(match moves(cx, false)?.up.len() {
-        0 => vec![],
-        n => vec![format!("{n} package(s) of Aurora's repo are older than in {}", pin(cx)?)],
-    })
+    match moves(cx, false)?.up.len() {
+        0 => {}
+        n => notes.push(format!("{n} package(s) of Aurora's repo are older than in {}", pin(cx)?)),
+    }
+    Ok(notes)
+}
+
+/// Keeps the running system bootable, ahead of everything that lets the kernel move.
+pub(crate) fn keep_previous(cx: &Cx) -> Result<()> {
+    let kernel = moves(cx, true)?.up.iter().any(|m| m.name == KERNEL);
+    previous::ensure(cx, kernel)
 }
 
 /// What the pin changes about the kernel, the boot chain and Mesa, for the plan. Never an error: a
 /// plan without network is still a plan.
 pub fn lines(cx: &Cx) -> Vec<String> {
     let (true, Ok(pin)) = (here(cx), pin(cx)) else { return vec![] };
+    if aurora::on_previous(&cx.paths.root) {
+        return vec!["this is the previous system; apply is refused here".into()];
+    }
     let moves = match moves(cx, false) {
         Ok(m) => m,
         Err(e) => return vec![format!("cannot compare the installed packages with {pin}: {e:#}")],
@@ -128,6 +150,11 @@ pub fn lines(cx: &Cx) -> Vec<String> {
     let watched = |m: &&Move| WATCHED.contains(&m.name.as_str());
     let mut out: Vec<String> =
         moves.up.iter().filter(watched).map(|m| format!("{} {} -> {}", m.name, m.live, m.pinned)).collect();
+    if moves.up.iter().any(|m| m.name == KERNEL)
+        && let Ok(Some(why)) = previous::unsupported(cx)
+    {
+        out.push(format!("this kernel is not kept as a previous boot entry: {why}"));
+    }
     match moves.up.iter().filter(|m| !watched(m)).count() {
         0 => {}
         n => out.push(format!("{n} other package(s) move to {pin}")),
@@ -138,6 +165,17 @@ pub fn lines(cx: &Cx) -> Vec<String> {
     out
 }
 
+/// Fails when the kernel would move with a package install that no drift announced, which is so
+/// after a `pacman.conf` edited by hand: pacman's database is then another publication's, and no
+/// previous entry was made.
+pub(crate) fn check_synced(cx: &Cx) -> Result<()> {
+    let moved = |fresh| -> Result<bool> { Ok(moves(cx, fresh)?.up.iter().any(|m| m.name == KERNEL)) };
+    if at_pin(cx)? && moved(true)? && !moved(false)? {
+        bail!("pacman's database is not the one of {}; run `sudo pacman -Syy` and apply again", pin(cx)?);
+    }
+    Ok(())
+}
+
 /// Upgrades to the pin without installing anything new.
 pub(crate) fn upgrade(cx: &Cx) -> Result<()> {
     check_conf(cx)?;
@@ -145,6 +183,7 @@ pub(crate) fn upgrade(cx: &Cx) -> Result<()> {
     check_boot(cx)
 }
 
+const KERNEL: &str = "linux-aurora";
 const LIMINE_CHECK: &str = "/usr/bin/aurora-limine-check";
 
 /// Runs Aurora's own check of what the Mac boots next, after a transaction. Its hooks can fail
@@ -173,7 +212,7 @@ pub(crate) fn check(cx: &Cx, d: &Distro) -> Result<()> {
         bail!(
             "distro: kernel_args are not for Aurora Silicon, whose kernel command line is built into the image its \
              boot tools write to the ESP. Add the option to GRUB_CMDLINE_LINUX_DEFAULT in a file under \
-             /etc/default/grub.d and run `aurora-limine-update` (Limine), or `grub-mkconfig -o /boot/grub/grub.cfg` \
+             /etc/default/grub.d and run `/usr/lib/aurora/aurora-limine-update` (Limine), or `grub-mkconfig -o /boot/grub/grub.cfg` \
              (GRUB)"
         );
     }
