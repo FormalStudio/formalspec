@@ -453,9 +453,16 @@ snapshot mbp testing-20261221.8 -> testing-20261221.10, linux-aurora 7.3.0.auror
 snapshot = "testing-20261221.10"
 ```
 
-`fspec update` moves the pin too, together with the packages. It takes the newest publication, or
-with `release_age` on the host the newest one at least that old, and never an older one than the
-lock has. `fspec plan` names the kernel, boot chain and Mesa versions the pin changes:
+It takes the newest publication, or with `release_age` on the host the newest one at least that old,
+and never an older one than the lock has. A plain `fspec update` gives a host its first pin and
+does not move an existing one. It prints a line when a newer publication is out:
+
+```console
+$ fspec update
+host mbp stays at testing-20261221.8: testing-20261221.10 is out (3h old, linux-aurora 7.3.0.aurora1-86), and `fspec update --snapshots` moves to it
+```
+
+`fspec plan` names the kernel, boot chain and Mesa versions the pin changes:
 
 ```text
   aurora linux-aurora 7.3.0.aurora1-85 -> 7.3.0.aurora1-86
@@ -509,7 +516,7 @@ $ sudo chroot /mnt aurora-limine-check
 
 `-yy` matters: pacman otherwise keeps the newer package list it already has. When the check reports
 no `FAIL`, write the same tag in `fspec.lock` as the host's `snapshot` and reboot into the normal
-entry. The next `fspec update` moves the pin forward again.
+entry. The next `fspec update --snapshots` moves the pin forward again.
 
 The previous entry does not undo a bad U-Boot or Aura update. Those start before Limine, and Aurora
 has its own trial for them.

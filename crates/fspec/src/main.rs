@@ -1212,6 +1212,11 @@ fn update(
     for line in &result.changes {
         println!("{line}");
     }
+    if mode == UpdateMode::Lock {
+        for line in fspec_sources::aurora::newer(&spec.hosts, &result.lock.aurora, &sources) {
+            println!("{line}");
+        }
+    }
     let mut changed = result.changes.len() as u64;
     for (key, load) in &spec.loads {
         match old.loads.get(key) {

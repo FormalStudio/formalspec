@@ -72,10 +72,13 @@ impl Listing {
 }
 
 /// The pins for every Aurora host, with one change line per moved pin that names the kernel's
-/// move. A host that fails keeps its old pin and adds an error.
+/// move. A host that fails keeps its old pin and adds an error. Without `moving` only a host that
+/// has no pin yet gets one: Aurora ships several kernels a day, and an update of the packages is
+/// no reason to boot an hour-old one.
 pub fn update(
     hosts: &[Host],
     old: &BTreeMap<String, LockedAurora>,
+    moving: bool,
     cx: &Cx,
     changes: &mut Vec<String>,
     errors: &mut Vec<String>,
@@ -84,6 +87,10 @@ pub fn update(
     let mut listing = Listing::default();
     for host in hosts.iter().filter(|h| h.is_aurora()) {
         let before = old.get(&host.name);
+        if let Some(b) = before.filter(|_| !moving) {
+            pins.insert(host.name.clone(), b.clone());
+            continue;
+        }
         let moved = listing.newest(host, before.map(|b| b.snapshot.as_str()), cx).and_then(|snapshot| {
             if before.is_none_or(|b| b.snapshot != snapshot) {
                 changes.push(describe(&host.name, before, &snapshot, cx)?);
@@ -108,6 +115,41 @@ pub fn update(
     pins
 }
 
+/// One line per Aurora host in `pins` that a newer publication exists for.
+pub fn newer(hosts: &[Host], pins: &BTreeMap<String, LockedAurora>, cx: &Cx) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut listing = Listing::default();
+    for host in hosts.iter().filter(|h| h.is_aurora()) {
+        let Some(pin) = pins.get(&host.name) else { continue };
+        let line = listing.newest(host, Some(&pin.snapshot), cx).and_then(|tag| {
+            if tag == pin.snapshot {
+                return Ok(None);
+            }
+            let kernel = versions(cx.fetch, &tag)?.remove(KERNEL).unwrap_or_default();
+            let at = listing.pages.iter().flatten().find(|(t, _)| *t == tag).map_or(cx.now, |(_, at)| *at);
+            Ok(Some(format!(
+                "host {} stays at {}: {tag} is out ({} old, {KERNEL} {kernel}), and `fspec update --snapshots` moves to it",
+                host.name,
+                pin.snapshot,
+                age(cx.now - at)
+            )))
+        });
+        match line {
+            Ok(line) => lines.extend(line),
+            Err(e) => lines.push(format!("host {}: cannot look for a newer publication: {e:#}", host.name)),
+        }
+    }
+    lines
+}
+
+fn age(seconds: i64) -> String {
+    match seconds / 3600 {
+        0 => format!("{}m", seconds / 60),
+        hours @ 1..48 => format!("{hours}h"),
+        hours => format!("{}d", hours / 24),
+    }
+}
+
 /// Reads the new publication's database, so a pin never moves to one pacman cannot install.
 fn describe(host: &str, before: Option<&LockedAurora>, snapshot: &str, cx: &Cx) -> Result<String> {
     let kernel = versions(cx.fetch, snapshot)?.remove(KERNEL).unwrap_or_default();
@@ -129,6 +171,7 @@ mod tests {
 
     use fspec_core::aurora::snapshot_url;
     use fspec_core::fetch::MapFetch;
+    use fspec_core::lock::Lock;
     use fspec_core::runner::RecordingRunner;
     use serde_json::json;
 
@@ -173,7 +216,7 @@ mod tests {
         cx.now = parse_time(&at("21T22:00")).unwrap();
         let old = old.map(|s| ("mac".to_string(), LockedAurora { snapshot: s.into() })).into_iter().collect();
         let (mut changes, mut errors) = (vec![], vec![]);
-        let pins = update(&[host], &old, &cx, &mut changes, &mut errors);
+        let pins = update(&[host], &old, true, &cx, &mut changes, &mut errors);
         (pins.get("mac").map(|p| p.snapshot.clone()), changes, errors)
     }
 
@@ -214,5 +257,45 @@ mod tests {
         web.bodies.remove(&format!("{}/aurora.db", snapshot_url("testing-20261221.10")));
         let (pin, changes, errors) = run(&web, None, old);
         assert_eq!((pin.as_deref(), changes, errors.len()), (old, vec![], 1));
+    }
+
+    #[test]
+    fn a_plain_update_keeps_the_pin_and_names_what_is_newer() {
+        let web = web(&PAGES);
+        let host = |age: Option<&str>| -> Host {
+            serde_json::from_value(json!({
+                "name": "mac", "platform": "aarch64-linux", "release_age": age,
+                "system": {"kind": "distro", "distro": "arch", "init": "systemd", "hardware": "aurora-silicon"},
+            }))
+            .unwrap()
+        };
+        let runner = RecordingRunner::default();
+        let mut cx = Cx::new(&web, &runner);
+        cx.now = parse_time(&at("21T22:00")).unwrap();
+        let lock = |tag: &str| Lock {
+            aurora: [("mac".to_string(), LockedAurora { snapshot: tag.into() })].into(),
+            ..Lock::default()
+        };
+        let old = lock("testing-20261221.8");
+        let u = crate::update::update(&[host(None)], &old, &[], &cx).unwrap();
+        assert_eq!((u.lock.aurora, u.changes, u.errors), (old.aurora.clone(), vec![], vec![]));
+        assert_eq!(
+            newer(&[host(None)], &old.aurora, &cx),
+            ["host mac stays at testing-20261221.8: testing-20261221.10 is out (1h old, linux-aurora 7.1-0), and \
+              `fspec update --snapshots` moves to it"]
+        );
+        // Nothing newer, or nothing newer that is old enough.
+        assert!(newer(&[host(None)], &lock("testing-20261221.10").aurora, &cx).is_empty());
+        assert!(newer(&[host(Some("1d"))], &old.aurora, &cx).is_empty());
+        // A failed lookup is no reason to fail an update of packages.
+        let offline = MapFetch::default();
+        let u = crate::update::update(&[host(None)], &old, &[], &Cx::new(&offline, &runner)).unwrap();
+        assert_eq!((u.lock.aurora, u.errors), (old.aurora.clone(), vec![]));
+        assert!(newer(&[host(None)], &old.aurora, &Cx::new(&offline, &runner))[0].contains("cannot look for"));
+
+        let first = crate::update::update(&[host(None)], &Lock::default(), &[], &cx).unwrap();
+        assert_eq!(first.lock.aurora, lock("testing-20261221.10").aurora);
+        let moved = crate::update::snapshots(&[host(None)], &old, &cx);
+        assert_eq!(moved.lock.aurora, lock("testing-20261221.10").aurora);
     }
 }

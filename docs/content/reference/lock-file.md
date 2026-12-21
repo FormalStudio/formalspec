@@ -90,7 +90,7 @@ snapshot = "testing-20261221.8"
 | --- | --- |
 | `[system.<host>]` | The image host's bootc image, pinned by digest. Written by `fspec update --images` |
 | `[zypper.<host>]` | The Tumbleweed snapshot the host's repositories point at. Moved by a plain `fspec update` |
-| `[aurora.<host>]` | The publication a Mac on Aurora Silicon installs Aurora's packages from. Moved by a plain `fspec update` |
+| `[aurora.<host>]` | The publication a Mac on Aurora Silicon installs Aurora's packages from. A plain `fspec update` writes it for a host that has none, and only `fspec update --snapshots` moves it |
 
 openSUSE keeps about a month of snapshots, so a snapshot pin older than that stops resolving and
 needs an update.
@@ -132,7 +132,7 @@ pacman = "gcc"
 
 | Command | Updates |
 | --- | --- |
-| `fspec update` | Every package, every `gh:` load, every Tumbleweed snapshot |
+| `fspec update` | Every package, every `gh:` load, every Tumbleweed snapshot, and a first `[aurora.<host>]` pin |
 | `fspec update <pkg>...` | Only those packages. Loads stay at their commit |
 | `fspec update --cache` | Only the `oci` digests and `build` keys of CI-built packages |
 | `fspec update --images` | Only the `[system.<host>]` image digests |

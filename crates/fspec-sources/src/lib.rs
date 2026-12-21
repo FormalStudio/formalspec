@@ -4,7 +4,7 @@
 mod age;
 pub mod appstream;
 mod aqua;
-mod aurora;
+pub mod aurora;
 mod cargo;
 pub mod catalog;
 mod distro;

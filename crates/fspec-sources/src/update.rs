@@ -30,12 +30,12 @@ struct Decl {
 pub fn snapshots(hosts: &[Host], old: &Lock, cx: &Cx) -> Update {
     let (mut changes, mut errors) = (Vec::new(), Vec::new());
     let zypper = crate::snapshot::update(hosts, &old.zypper, cx, &mut changes, &mut errors);
-    let aurora = crate::aurora::update(hosts, &old.aurora, cx, &mut changes, &mut errors);
+    let aurora = crate::aurora::update(hosts, &old.aurora, true, cx, &mut changes, &mut errors);
     Update { lock: Lock { zypper, aurora, ..old.clone() }, changes, errors }
 }
 
-/// Re-resolve `only` (every package and snapshot pin when empty), keep the other entries, and
-/// drop entries no host declares any more.
+/// Re-resolve `only` (every package and Tumbleweed snapshot when empty), keep the other entries,
+/// and drop entries no host declares any more. An Aurora host's pin moves with [`snapshots`] alone.
 pub fn update(hosts: &[Host], old: &Lock, only: &[String], cx: &Cx) -> Result<Update> {
     // Keyed by name and source: hosts may take one name from different sources.
     let mut decls: BTreeMap<(String, String), Decl> = BTreeMap::new();
@@ -88,7 +88,7 @@ pub fn update(hosts: &[Host], old: &Lock, only: &[String], cx: &Cx) -> Result<Up
     if only.is_empty() {
         activity::progress(0, wanted, Unit::Packages, Some("snapshots".into()), vec![]);
         lock.zypper = crate::snapshot::update(hosts, &old.zypper, cx, &mut changes, &mut errors);
-        lock.aurora = crate::aurora::update(hosts, &old.aurora, cx, &mut changes, &mut errors);
+        lock.aurora = crate::aurora::update(hosts, &old.aurora, false, cx, &mut changes, &mut errors);
     }
     let mut resolved = 0;
     for gone in old.pkg.iter().filter(|p| !decls.contains_key(&(p.name.clone(), p.source.clone()))) {
