@@ -342,7 +342,7 @@ mod tests {
 
     #[test]
     fn the_hook_sees_the_environment_and_its_exports_and_unsets_stick() {
-        // The test's own PATH: the nix build sandbox has no /usr/bin or /bin.
+        // The test's own PATH: not every system has these tools in /usr/bin or /bin.
         let path = std::env::var("PATH").unwrap();
         let env: BTreeMap<String, String> =
             [("A", "1"), ("RUSTC", "x"), ("PATH", path.as_str())].map(|(k, v)| (k.into(), v.into())).into();

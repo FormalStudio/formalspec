@@ -1,6 +1,6 @@
 +++
 title = "Install fspec"
-description = "Build the fspec binary from source with cargo or Nix, and check that it runs."
+description = "Build the fspec binary from source with cargo, and check that it runs."
 +++
 
 FormalSpec is a single binary, `fspec`. It has no daemon and no background service. You install it
@@ -41,17 +41,6 @@ Prerequisites:
 
 cargo puts the binary in `~/.cargo/bin`. That is enough for `fspec apply` on this machine: when
 it needs root for the system scope, it runs itself through `sudo` by its full path.
-
-## Install with Nix
-
-The repository is a flake with a `fspec` package for Linux and macOS:
-
-```sh
-nix profile install github:FormalStudio/formalspec
-```
-
-A Nix build links against the Nix store, so it does not run in a fresh root that
-[`fspec switch`](guides/switching-distros.md) bootstraps. Use a static build for that.
 
 ## Make it reachable over ssh
 
