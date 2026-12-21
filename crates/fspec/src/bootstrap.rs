@@ -5,6 +5,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result};
 use fspec_core::engine::{BIN, NAME};
+use fspec_core::resource::Builder;
 use fspec_core::runner::{Cmd, Runner};
 use fspec_core::{Host, Lock, Paths};
 use fspec_remote::locked_engine;
@@ -34,6 +35,27 @@ pub fn run(
     args: &[String],
     local_handoff: bool,
 ) -> Result<Option<i32>> {
+    resolve(runner, paths, spec_dir, &host.platform, Some(&host.builders), args, local_handoff)
+}
+
+/// [`run`] before the spec is evaluated, from the lock alone, for this machine's platform: a spec
+/// using a builtin or field this engine lacks would otherwise fail evaluation before the handoff.
+/// Building the locked engine needs the host's builders from the spec, so without an installed
+/// one or a CI build this hands over nothing and leaves that to [`run`].
+pub fn early(runner: &dyn Runner, paths: &Paths, spec_dir: &Path, args: &[String]) -> Result<Option<i32>> {
+    let (platform, _) = fspec_core::Facts::probe_local();
+    resolve(runner, paths, spec_dir, &platform, None, args, false)
+}
+
+fn resolve(
+    runner: &dyn Runner,
+    paths: &Paths,
+    spec_dir: &Path,
+    platform: &str,
+    builders: Option<&[Builder]>,
+    args: &[String],
+    local_handoff: bool,
+) -> Result<Option<i32>> {
     if local_handoff || paths.root != Path::new("/") {
         return Ok(None);
     }
@@ -51,11 +73,14 @@ pub fn run(
     if installed(runner, rev)? {
         return hand_over(Path::new(BIN), args).map(Some);
     }
+    let reference = locked_engine(&lock, platform);
+    if reference.is_none() && builders.is_none() {
+        return Ok(None);
+    }
     eprintln!("fspec: this engine is at {}, running the locked one at {} first", short(REV), short(rev));
-    let platform = &host.platform;
     let work = tempfile::tempdir()?;
     let out = work.path().join("out");
-    match locked_engine(&lock, platform) {
+    match reference {
         Some(reference) => fspec_store::pull_built(runner, reference, &work.path().join("oci"), &out, NAME)?,
         None => {
             let cache = fspec_build::cache_root()?;
@@ -69,12 +94,41 @@ pub fn run(
                 out: &out,
                 cache: &cache,
             };
-            let archive = fspec_build::builders::build_anywhere(runner, &host.builders, &job)?;
+            let archive = fspec_build::builders::build_anywhere(runner, builders.unwrap_or_default(), &job)?;
             fspec_store::unpack_built(&archive, &out, NAME)?;
         }
     }
     install(runner, &out.join("bin").join(NAME))?;
     hand_over(Path::new(BIN), args).map(Some)
+}
+
+/// [`fspec_eval::evaluate`], with [`stale`] leading its error when this engine is not the locked one.
+pub fn evaluate(spec_path: &Path) -> Result<fspec_eval::Spec> {
+    fspec_eval::evaluate(spec_path).map_err(|e| match spec_path.parent().and_then(stale) {
+        Some(note) => e.context(note),
+        None => e,
+    })
+}
+
+/// Why evaluating the spec may have failed: this engine is another revision than the lock's, and
+/// a newer one may know builtins or fields this one does not. `None` when they match.
+pub fn stale(spec_dir: &Path) -> Option<String> {
+    let lock = Lock::load(&spec_dir.join("fspec.lock")).ok()?;
+    let rev = lock.named(NAME).find_map(|p| p.rev.as_deref())?;
+    stale_note(rev, REV)
+}
+
+fn stale_note(locked: &str, this: &str) -> Option<String> {
+    (locked != this).then(|| {
+        format!(
+            "this fspec is at {}, but fspec.lock names the engine at {}, which may know builtins or \
+             fields this one does not. Upgrade it: `fspec plan` or `fspec apply` on this machine \
+             installs the locked engine first, and a host whose fspec is too old to do that gets it \
+             from `fspec apply --host <this host>` run on a machine that already has it",
+            short(this),
+            short(locked)
+        )
+    })
 }
 
 /// Whether this engine is the locked one, handed over to from another path than the installed
@@ -150,6 +204,14 @@ mod tests {
         assert!(!needed(&lock("same"), "same", false));
         assert!(!needed(&lock("new"), "old", true));
         assert!(!needed(&Lock::default(), "old", false));
+    }
+
+    #[test]
+    fn an_evaluation_error_on_another_revision_points_at_the_upgrade() {
+        let note = stale_note("be2ba3fa1d8abd605d55", "340bc3c4dfacf9fcaf5f").unwrap();
+        assert!(note.contains("340bc3c4dfac") && note.contains("be2ba3fa1d8a"), "{note}");
+        assert!(note.contains("fspec apply --host"), "{note}");
+        assert!(stale_note("same", "same").is_none());
     }
 
     #[test]

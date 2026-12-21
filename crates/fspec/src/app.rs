@@ -258,7 +258,7 @@ pub fn list_key(host: &Host, account: &str) -> String {
 
 /// [`list_key`] by the spec as checked out.
 fn local_key(paths: &Paths, spec_path: &Path, host: &str) -> Result<String> {
-    let spec = fspec_eval::evaluate(spec_path)?;
+    let spec = crate::bootstrap::evaluate(spec_path)?;
     Ok(list_key(spec.host(host)?, &account(paths)?))
 }
 
@@ -752,7 +752,7 @@ fn change(
                 if applied.is_none() {
                     activity::phase(Phase::Evaluating, None);
                     let pinned = Pinned::new(spec_path, Some(&made.commit))?;
-                    let spec = fspec_eval::evaluate(&pinned.spec_path)?;
+                    let spec = crate::bootstrap::evaluate(&pinned.spec_path)?;
                     let h = spec.host(&host)?;
                     let this = local_hostname();
                     match remote_alias(h, &this, paths, false) {
@@ -923,7 +923,7 @@ fn prepare(
     repo.unpack(base, scratch)?;
     let dir = scratch.join("tree").join(&repo.rel);
     let spec_file = dir.join(spec_name);
-    let before = fspec_eval::evaluate(&spec_file)?;
+    let before = crate::bootstrap::evaluate(&spec_file)?;
     let key = list_key(before.host(host)?, account);
     let declared: Vec<&Pkg> = pkgs(before.host(host)?, &key).collect();
     let scope_of = |p: &Pkg| match Resource::Pkg(p.clone()).scope() {
@@ -936,7 +936,7 @@ fn prepare(
     let mut files: Vec<(&str, PathBuf)> = vec![(APPS, dir.join(APPS))];
     let scope = match edit {
         Edit::Install => {
-            let after = fspec_eval::evaluate(&spec_file)?;
+            let after = crate::bootstrap::evaluate(&spec_file)?;
             let p = pkgs(after.host(host)?, &key).find(|p| p.name == e.name).cloned().with_context(|| {
                 let whose = match key.split_once('/') {
                     Some((_, user)) => format!("user({user})"),
@@ -1049,7 +1049,7 @@ fn skipped(clashes: &[Entry], host: &str) {
 /// packages already there.
 pub fn capture(paths: &Paths, spec_path: &Path, dry_run: bool) -> Result<()> {
     let host = local_hostname();
-    let spec = fspec_eval::evaluate(spec_path)?;
+    let spec = crate::bootstrap::evaluate(spec_path)?;
     let h = spec.host(&host)?;
     if !h.platform.ends_with("-darwin") {
         bail!("fspec capture reads what Homebrew installed, so it runs on macOS; host {host} is {}", h.platform);
@@ -1086,7 +1086,7 @@ pub fn capture(paths: &Paths, spec_path: &Path, dry_run: bool) -> Result<()> {
         repo.unpack(&base, scratch.path())?;
         let dir = scratch.path().join("tree").join(&repo.rel);
         let spec_file = dir.join(spec_name);
-        let before = fspec_eval::evaluate(&spec_file)?;
+        let before = crate::bootstrap::evaluate(&spec_file)?;
         let h = before.host(&host)?;
         let list = apps.entry(key.clone()).or_default();
         let (new, clashes) = missing(installed.clone(), &host_pkgs(h), &taken(h, &key), list);
@@ -1099,7 +1099,7 @@ pub fn capture(paths: &Paths, spec_path: &Path, dry_run: bool) -> Result<()> {
         list.extend(new);
         list.sort_by(|a, b| a.name.cmp(&b.name));
         std::fs::write(dir.join(APPS), render(&apps)?)?;
-        let after = fspec_eval::evaluate(&spec_file)?;
+        let after = crate::bootstrap::evaluate(&spec_file)?;
         let reached: Vec<&str> = pkgs(after.host(&host)?, &key).map(|p| p.name.as_str()).collect();
         if names.iter().any(|n| !reached.contains(&n.as_str())) {
             bail!("{key}'s modules do not load {MODULE}; add `apps` to them so its {APPS} entries reach it");

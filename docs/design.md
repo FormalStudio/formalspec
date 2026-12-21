@@ -2543,8 +2543,14 @@ builds the locked engine natively on the Mac, with the user's cargo.
 Every fspec has the commit it was built from compiled in (`crates/fspec/build.rs`
 reads the checkout's `.git/HEAD`, since the build container has no git), and
 `fspec facts --engine-rev` prints it. A direct local plan or apply compares it
-with the locked engine before evaluation or any backend runs, and an apply does
-so before it takes its place in the queue. On another revision it hands the same
+with the locked engine before evaluation or any backend runs, from `fspec.lock`
+alone and this machine's platform, since a spec using a builtin or field this
+engine lacks fails to evaluate; an apply does so before it takes its place in
+the queue. Only building the locked engine (no CI build for the platform, none
+installed) needs the host's builders from the spec, so that case hands over
+after evaluation. An evaluation error on another revision than the lock's leads
+with that, and names `fspec apply --host` from a machine on the locked engine
+as the way to upgrade an fspec from before this. On another revision it hands the same
 command to the locked engine once: the installed `/usr/local/bin/fspec` when
 that is the locked one, otherwise a pulled or built copy, which is installed to
 `/usr/local/bin/fspec` with sudo first, as a remote apply installs it. The system

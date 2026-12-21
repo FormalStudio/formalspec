@@ -618,7 +618,10 @@ fn main() -> Result<()> {
                     true => Pinned::given(&spec_path, cli.checkout.clone(), cli.commit.clone())?,
                     false => Pinned::new(&spec_path, rev.as_deref())?,
                 };
-                let spec = fspec_eval::evaluate(&pinned.spec_path)?;
+                if !*all && !*local && names_this_machine(host.as_deref()) {
+                    early_handoff(&paths, &pinned.spec_dir)?;
+                }
+                let spec = bootstrap::evaluate(&pinned.spec_path)?;
                 if *all {
                     warn_unpushed(&spec_dir, rev.as_deref());
                     return plan_all(&spec, &paths, &pinned, *dirty);
@@ -712,7 +715,7 @@ fn main() -> Result<()> {
         }
         Command::Build { pkg, platform, out, host, tag, .. } => {
             let pkg = pkg.as_ref().context("--pkg is required")?;
-            let spec = fspec_eval::evaluate(&spec_path)?;
+            let spec = bootstrap::evaluate(&spec_path)?;
             let builders = match host {
                 Some(h) => spec.host(h)?.builders.clone(),
                 None => vec![],
@@ -764,7 +767,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Ci { command: CiCommand::Packages } => {
-            let spec = fspec_eval::evaluate(&spec_path)?;
+            let spec = bootstrap::evaluate(&spec_path)?;
             // The workflow belongs at the repo root; a spec outside any repo keeps it beside itself.
             let top = LiveRunner
                 .check(
@@ -795,7 +798,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Image { command: ImageCommand::Containerfile { host } } => {
-            let spec = fspec_eval::evaluate(&spec_path)?;
+            let spec = bootstrap::evaluate(&spec_path)?;
             let name = host.clone().unwrap_or_else(local_hostname);
             let host = spec.host(&name)?;
             let Some(System::Image(image)) = &host.system else {
@@ -805,7 +808,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Ci { command: CiCommand::Init { registry } } => {
-            let spec = fspec_eval::evaluate(&spec_path)?;
+            let spec = bootstrap::evaluate(&spec_path)?;
             let registry = registry_for(registry.as_deref(), &LiveRunner, &spec_dir)?;
             let hosts: Vec<String> = spec
                 .hosts
@@ -832,7 +835,10 @@ fn main() -> Result<()> {
             };
             fspec_core::activity::run(op, || {
                 let (wait, skip) = (!*no_wait, *skip_undecryptable_secrets);
-                let spec = fspec_eval::evaluate(&spec_path)?;
+                if !*all && !*local && names_this_machine(host.as_deref()) {
+                    early_handoff(&paths, &Pinned::new(&spec_path, rev.as_deref())?.spec_dir)?;
+                }
+                let spec = bootstrap::evaluate(&spec_path)?;
                 if *local {
                     let pinned = Pinned::given(&spec_path, cli.checkout.clone(), cli.commit.clone())?;
                     let host = named(&spec, host.as_deref())?;
@@ -872,7 +878,7 @@ fn main() -> Result<()> {
                         let fresh;
                         let spec = match waited || rev.is_some() {
                             true => {
-                                fresh = fspec_eval::evaluate(&pinned.spec_path)?;
+                                fresh = bootstrap::evaluate(&pinned.spec_path)?;
                                 &fresh
                             }
                             false => &spec,
@@ -905,7 +911,7 @@ fn main() -> Result<()> {
             })
         }
         Command::Adopt { path, host } => {
-            let spec = fspec_eval::evaluate(&spec_path)?;
+            let spec = bootstrap::evaluate(&spec_path)?;
             let host = select(&spec, host.as_deref(), &paths)?;
             let env = Env::new(&paths, host, &spec_dir, None)?;
             adopt(&env, host, path)
@@ -918,7 +924,7 @@ fn main() -> Result<()> {
             let subject = host.clone().unwrap_or_else(local_hostname);
             let op = Operation::new(Kind::Rollback, &subject, format!("Rolling back {subject}"), Some(&subject));
             fspec_core::activity::run(op, || {
-                let spec = fspec_eval::evaluate(&spec_path)?;
+                let spec = bootstrap::evaluate(&spec_path)?;
                 let host = select(&spec, host.as_deref(), &paths)?;
                 let mut env = Env::new(&paths, host, &spec_dir, None)?;
                 let scopes: Vec<Scope> = scope.map(|s| vec![s.into()]).unwrap_or(SCOPES.to_vec());
@@ -977,7 +983,7 @@ fn main() -> Result<()> {
                 pull_from: pull_from.as_deref(),
                 device: device.as_deref(),
             };
-            let spec = fspec_eval::evaluate(&spec_path)?;
+            let spec = bootstrap::evaluate(&spec_path)?;
             let name = host.clone().unwrap_or_else(local_hostname);
             let host = spec.host(&name)?;
             switch(&paths, &spec_path, host, &opts, release.as_deref(), *yes)
@@ -1001,7 +1007,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Sync { items, peer, from, rollback, dry_run, watch } => {
-            let spec = fspec_eval::evaluate(&spec_path)?;
+            let spec = bootstrap::evaluate(&spec_path)?;
             let this = named(&spec, None)?;
             if is_live(&paths) {
                 check_platform(this)?;
@@ -1030,7 +1036,7 @@ fn main() -> Result<()> {
             fspec_sync::agent(&local, op, item.as_deref(), &mut std::io::stdin().lock(), &mut out)
         }
         Command::Eval { host, all } => {
-            let spec = fspec_eval::evaluate(&spec_path)?;
+            let spec = bootstrap::evaluate(&spec_path)?;
             let out = match (all, host) {
                 (true, _) => serde_json::to_string_pretty(&spec.hosts)?,
                 (false, Some(name)) => serde_json::to_string_pretty(spec.host(name)?)?,
@@ -1053,7 +1059,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Orphans { claim, delete, host } => {
-            let spec = fspec_eval::evaluate(&spec_path)?;
+            let spec = bootstrap::evaluate(&spec_path)?;
             let host = select(&spec, host.as_deref(), &paths)?;
             let env = Env::new(&paths, host, &spec_dir, None)?;
             orphans(&env, claim.as_deref(), delete.as_deref())
@@ -1104,7 +1110,7 @@ fn main() -> Result<()> {
         Command::ReadMarker { path } => users::read_marker(path).map(|text| print!("{text}")),
         Command::LaunchdReload { domain, label, plist } => fspec_os::launchd_reload(domain, label, plist),
         Command::Activity { json, once } => activity::print(&fspec_core::activity::dir(), *json, *once),
-        Command::Vm { cmd } => vm::run(&fspec_eval::evaluate(&spec_path)?, cmd),
+        Command::Vm { cmd } => vm::run(&bootstrap::evaluate(&spec_path)?, cmd),
         Command::Try { target, host, keep, cpus, memory, disk, headless, print, list, delete } => {
             try_vm::run(&try_vm::Args {
                 target: target.as_deref(),
@@ -1652,7 +1658,7 @@ fn disk(paths: &Paths, spec_path: &Path, cmd: &DiskCommand) -> Result<()> {
             let spec;
             let target = match (distro, host) {
                 (Some(d), Some(h)) => {
-                    spec = fspec_eval::evaluate(spec_path)?;
+                    spec = bootstrap::evaluate(spec_path)?;
                     Some(fspec_switch::target(spec.host(h)?, d, release.as_deref(), spec_dir, &spec_file, &exe)?)
                 }
                 _ => None,
@@ -2421,6 +2427,20 @@ fn is_live_root(root: &Path) -> bool {
 
 fn is_live(paths: &Paths) -> bool {
     is_live_root(&paths.root)
+}
+
+/// Whether `--host` (or its absence) is this machine, decided without evaluating the spec.
+fn names_this_machine(host: Option<&str>) -> bool {
+    host.is_none_or(|h| h.eq_ignore_ascii_case(&local_hostname()))
+}
+
+/// Hand the command to the locked engine before this one reads a spec it may not understand.
+fn early_handoff(paths: &Paths, spec_dir: &Path) -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = bootstrap::early(&LiveRunner, paths, spec_dir, &args)? {
+        std::process::exit(code);
+    }
+    Ok(())
 }
 
 fn is_root(runner: &dyn Runner) -> Result<bool> {
