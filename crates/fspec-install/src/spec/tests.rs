@@ -201,7 +201,6 @@ fn every_combination_applies_without_a_lock() {
                     | Source::Npm { .. }
                     | Source::Cargo { .. }
                     | Source::Git { .. }
-                    | Source::Nix { .. }
                     | Source::Url { .. }
                     | Source::Python
             );

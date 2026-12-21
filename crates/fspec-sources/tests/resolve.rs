@@ -206,7 +206,6 @@ fn runner_backed_sources() {
         "git ls-remote https://h/r main",
         Output { stdout: "deadbeef\trefs/heads/main\n".into(), ..Default::default() },
     );
-    runner.respond("nix eval --raw nixpkgs#hello.version", Output { stdout: "2.12.1\n".into(), ..Default::default() });
     let cx = cx(&fetch, &runner);
     let kate = resolve(
         &pkg(json!({"name": "kate", "source": {"kind": "flatpak", "id": "org.kde.kate", "remote": "kde"}})),
@@ -220,9 +219,6 @@ fn runner_backed_sources() {
     let git =
         resolve(&pkg(json!({"name": "r", "source": {"kind": "git", "url": "https://h/r"}})), &[], None, &cx).unwrap();
     assert_eq!(git.rev.as_deref(), Some("deadbeef"));
-    let nix =
-        resolve(&pkg(json!({"name": "hello", "source": {"kind": "nix", "attr": "hello"}})), &[], None, &cx).unwrap();
-    assert_eq!(nix.version.as_deref(), Some("2.12.1"));
     let dnf =
         resolve(&pkg(json!({"name": "htop", "source": {"kind": "dnf", "names": ["htop"]}})), &[], None, &cx).unwrap();
     assert_eq!((dnf.source.as_str(), dnf.version), ("dnf:htop", None));

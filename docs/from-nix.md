@@ -28,8 +28,7 @@ the store-wide build graph and hand-written hashes.
   lock) and prefer static builds and Flatpaks to close most of that gap.
 - You maintain every patched or custom build yourself. nixpkgs gives you about
   100,000 recipes; FormalSpec reuses existing registries (aqua, Homebrew,
-  Flathub, npm) but has no recipes of its own. The `nix(...)` source can borrow
-  a nixpkgs build where that's cheaper.
+  Flathub, npm) but has no recipes of its own.
 - The kernel and bootloader need bootc for atomic rollback. Classic distros
   fall back to btrfs snapshots.
 - macOS can't be pinned, same as with nix-darwin.

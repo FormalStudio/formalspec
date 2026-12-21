@@ -28,7 +28,6 @@ first; a source build is the last resort.
 | A Rust crate whose GitHub releases carry binaries | `cargo(name)` | `pkg("bat", source = cargo("bat"))` |
 | A file at a fixed URL: a font, an AppImage, a tarball with no releases page | `url(url)` | `pkg("bibata", source = url("https://..."))` |
 | Software nobody ships a binary of | `git(url, rev)` | see [Building from source](source-builds.md) |
-| A nixpkgs build, on a host that already has Nix | `nix(attr)` | `pkg("hello", source = nix("hello"))` |
 
 Some rules of thumb:
 
@@ -233,17 +232,6 @@ pkg("beeper", source = url("https://example.com/Beeper-4.3.73-x86_64.AppImage"),
 It runs on the host at every install, so keep it to unpacking and small edits; anything that
 compiles belongs in a `git(...)` package. Changing the command reinstalls the package.
 
-### Nix
-
-```starlark
-pkg("hello", source = nix("hello")),
-```
-
-On a host that has Nix, `nix(attr)` runs `nix build nixpkgs#<attr>` and links the result's
-`bin/`. Nothing is hashed or copied into `/opt/fspec`. `fspec update` records the version the
-attribute has in your `nixpkgs`, but the build uses whatever revision the host's `nixpkgs`
-registry entry points at, so this source pins less than the others.
-
 ## Lock versions with fspec update
 
 `fspec update` asks each source for its newest release and writes the result into `fspec.lock`
@@ -427,8 +415,8 @@ pkg("discord", source = url("https://example.com/discord/full.distro"),
     parts = {"modules/discord_desktop_core": url("https://example.com/discord_desktop_core/1/full.distro")}),
 ```
 
-`fspec update` locks each part's URL and hash. A `git` or `nix` package has no downloaded archive
-and takes no `parts`.
+`fspec update` locks each part's URL and hash. A `git` package has no downloaded archive and takes
+no `parts`.
 
 ## Distro packages and caching
 

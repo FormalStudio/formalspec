@@ -653,30 +653,6 @@ fn npm_with_dependencies_runs_npm_install() {
     assert_eq!(w.run("tool"), "installed");
 }
 
-#[test]
-fn nix_builds_through_the_runner_and_links_its_bin() {
-    let mut w = World::new();
-    let out = w.paths.root.join("nixstore/hello-2.12");
-    fs::create_dir_all(out.join("bin")).unwrap();
-    fs::write(out.join("bin/hello"), "#!/bin/sh\necho nix hello\n").unwrap();
-    fs::set_permissions(out.join("bin/hello"), fs::Permissions::from_mode(0o755)).unwrap();
-    let runner = RecordingRunner::default();
-    runner.respond("nix build", Output { status: 0, stdout: format!("{}\n", out.display()), stderr: String::new() });
-    w.runner = Box::new(runner);
-    w.lock.upsert(LockedPkg {
-        name: "hello".into(),
-        source: "nix:hello".into(),
-        version: Some("2.12".into()),
-        rev: None,
-        patches: None,
-        parts: Default::default(),
-        artifacts: BTreeMap::new(),
-    });
-    w.apply(&[pkg("hello", json!({"kind": "nix", "attr": "hello"}), "pinned")]).unwrap();
-    assert_eq!(w.run("hello"), "nix hello");
-    assert_eq!(fs::read_link(w.root().join("current/bin/hello")).unwrap(), out.join("bin/hello"));
-}
-
 fn with_data(d: Desired, data: &[&str]) -> Desired {
     let mut value = serde_json::to_value(&d.resource).unwrap();
     value["data"] = json!(data);

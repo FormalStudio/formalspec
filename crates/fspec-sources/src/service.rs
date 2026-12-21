@@ -96,13 +96,3 @@ pub fn brew(name: &str, cask: bool, cx: &Cx, out: &mut LockedPkg) -> Result<()> 
     out.version = Some(version.ok_or_else(|| anyhow!("{url} has no version"))?.to_string());
     Ok(())
 }
-
-pub fn nix(attr: &str, cx: &Cx, out: &mut LockedPkg) -> Result<()> {
-    let o = cx.runner.check(&Cmd::new("nix").args(["eval", "--raw", &format!("nixpkgs#{attr}.version")]))?;
-    let v = o.stdout.trim();
-    if v.is_empty() {
-        bail!("nixpkgs#{attr}.version evaluated to nothing");
-    }
-    out.version = Some(v.to_string());
-    Ok(())
-}

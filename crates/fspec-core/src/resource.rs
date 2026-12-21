@@ -640,9 +640,6 @@ pub enum Source {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         paths: Vec<String>,
     },
-    Nix {
-        attr: String,
-    },
     /// One file or archive at a fixed URL, pinned by its hash.
     Url {
         url: String,
@@ -696,7 +693,6 @@ impl Source {
             Source::Moss(_) => "moss",
             Source::Zypper(_) => "zypper",
             Source::Git { .. } => "git",
-            Source::Nix { .. } => "nix",
             Source::Url { .. } => "url",
             Source::Python => "python",
             Source::Pypi { .. } => "pypi",
@@ -729,7 +725,6 @@ impl fmt::Display for Source {
                 write!(f, "{kind}:{}", d.names.join(","))
             }
             Source::Git { url, rev, .. } => write!(f, "{kind}:{url}@{rev}"),
-            Source::Nix { attr } => write!(f, "{kind}:{attr}"),
             Source::Mac { from: Some(from), .. } => write!(f, "{kind}:{from}"),
             Source::Mac { appcast, .. } => write!(f, "{kind}:appcast:{}", appcast.as_deref().unwrap_or_default()),
         }

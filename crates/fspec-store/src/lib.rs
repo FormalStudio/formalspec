@@ -54,10 +54,10 @@ pub fn unpack_built(archive: &Path, dest: &Path, name: &str) -> Result<()> {
 /// rollback rebuild the lock of an old generation.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Installed {
-    /// Relative to the fspec root for our own store, absolute for `/nix/store` paths.
+    /// Relative to the fspec root.
     store: String,
     version: String,
-    /// The artifact hash, or the nixpkgs rev: what changed when the lock moved.
+    /// What changed when the lock moved, such as the artifact hash.
     id: String,
     /// Executable name to path inside `store`.
     bins: BTreeMap<String, String>,
@@ -106,12 +106,9 @@ struct Target<'a> {
     locked: &'a LockedPkg,
     version: String,
     id: String,
-    kind: Kind<'a>,
-}
-
-enum Kind<'a> {
-    Archive { origin: Origin<'a>, dirname: String, artifact: &'a Artifact },
-    Nix { attr: &'a str },
+    origin: Origin<'a>,
+    dirname: String,
+    artifact: &'a Artifact,
 }
 
 /// Where an archive comes from. A CI build and a build here are already patched; a download is
@@ -138,10 +135,6 @@ fn target<'a>(cx: &'a Cx, p: &'a Pkg) -> Result<Target<'a>> {
     let missing = || format!("pkg {} is not in fspec.lock, run fspec update", p.name);
     let locked = cx.lock.pkg(&p.name, &p.source.to_string()).with_context(missing)?;
     let version = locked.version.clone().or_else(|| locked.rev.clone()).unwrap_or_else(|| "unversioned".into());
-    if let Source::Nix { attr } = &p.source {
-        let id = locked.rev.clone().unwrap_or_else(|| version.clone());
-        return Ok(Target { locked, version, id, kind: Kind::Nix { attr } });
-    }
     fspec_core::patches::check(cx.spec_dir, &p.patches, locked.patches.as_deref())
         .with_context(|| format!("pkg {}", p.name))?;
     let platform = cx.facts.platform();
@@ -160,7 +153,7 @@ fn target<'a>(cx: &'a Cx, p: &'a Pkg) -> Result<Target<'a>> {
             Some((reference, a)) => (Origin::Oci { reference }, a),
             None => (Origin::Build { url, rev }, found.unwrap_or(&BUILT)),
         };
-        return Ok(Target { locked, version, id, kind: Kind::Archive { origin, dirname, artifact } });
+        return Ok(Target { locked, version, id, origin, dirname, artifact });
     }
     let artifact = found
         .with_context(|| format!("pkg {} has no artifact for {platform} in fspec.lock, run fspec update", p.name))?;
@@ -171,7 +164,9 @@ fn target<'a>(cx: &'a Cx, p: &'a Pkg) -> Result<Target<'a>> {
             locked,
             version,
             id: reference.into(),
-            kind: Kind::Archive { origin: Origin::Oci { reference }, dirname, artifact },
+            origin: Origin::Oci { reference },
+            dirname,
+            artifact,
         });
     }
     let (Some(url), Some(hash)) = (artifact.url.as_deref(), artifact.hash.as_deref()) else {
@@ -195,12 +190,7 @@ fn target<'a>(cx: &'a Cx, p: &'a Pkg) -> Result<Target<'a>> {
         identity = format!("{identity}+{}", fex::launchers(p, artifact));
     }
     let dirname = format!("{}-{}-{version}", archive::hash8(&identity), p.name);
-    Ok(Target {
-        locked,
-        version,
-        id: identity,
-        kind: Kind::Archive { origin: Origin::Url { url, hash }, dirname, artifact },
-    })
+    Ok(Target { locked, version, id: identity, origin: Origin::Url { url, hash }, dirname, artifact })
 }
 
 /// A self_managed package keeps whatever it has once installed.
@@ -234,7 +224,6 @@ impl Backend for StoreBackend {
                 | Source::Npm { .. }
                 | Source::Cargo { .. }
                 | Source::Git { .. }
-                | Source::Nix { .. }
                 | Source::Url { .. }
                 | Source::Python
         )
@@ -288,7 +277,7 @@ impl Backend for StoreBackend {
                 bail!("etc: `{dest}` and `{rel}` must be paths under /etc and inside the package");
             }
         }
-        if !p.parts.is_empty() && matches!(p.source, Source::Git { .. } | Source::Nix { .. }) {
+        if !p.parts.is_empty() && matches!(p.source, Source::Git { .. }) {
             bail!("parts unpack beside a downloaded archive; a {} package has none", p.source.kind());
         }
         for (dest, part) in &p.parts {
@@ -347,24 +336,14 @@ impl Backend for StoreBackend {
             if keeps_installed(cx, op, p).is_some() {
                 continue;
             }
-            let Target { locked, kind, .. } = target(cx, p)?;
-            match kind {
-                Kind::Nix { attr } => {
-                    let out = nix_build(cx, locked, attr).with_context(|| format!("building {}", p.name))?;
-                    let marker = staging.join("nix").join(&p.name);
-                    fs::create_dir_all(marker.parent().context("marker has a parent")?)?;
-                    fs::write(&marker, out)?;
-                }
-                Kind::Archive { origin, dirname, artifact } => {
-                    if root.join("store").join(&dirname).exists()
-                        || missing_tool(p, &origin, &search_path(), npm::BREW).is_some()
-                        || !p.build.is_empty() && artifact.fex.is_some() && !fex::ready(cx)
-                    {
-                        continue;
-                    }
-                    archives.push((p, origin, dirname, artifact));
-                }
+            let Target { origin, dirname, artifact, .. } = target(cx, p)?;
+            if root.join("store").join(&dirname).exists()
+                || missing_tool(p, &origin, &search_path(), npm::BREW).is_some()
+                || !p.build.is_empty() && artifact.fex.is_some() && !fex::ready(cx)
+            {
+                continue;
             }
+            archives.push((p, origin, dirname, artifact));
         }
         let (builds, fetches): (Vec<_>, Vec<_>) =
             archives.into_iter().partition(|(_, origin, _, _)| matches!(origin, Origin::Build { .. }));
@@ -521,7 +500,7 @@ fn awaited_tool(cx: &Cx, op: &Op, p: &Pkg) -> Option<&'static str> {
     if cx.facts.os != Os::Darwin || cx.scope != Scope::System || op.current.is_some() {
         return None;
     }
-    let Kind::Archive { origin, .. } = target(cx, p).ok()?.kind else { return None };
+    let origin = target(cx, p).ok()?.origin;
     missing_tool(p, &origin, &search_path(), npm::BREW)
 }
 
@@ -677,39 +656,28 @@ struct Sidecar {
 fn install(cx: &Cx, p: &Pkg, staging: &Path, journal: &mut Journal) -> Result<Installed> {
     let root = cx.paths.fspec_root();
     let t = target(cx, p)?;
-    let (store, bins) = match t.kind {
-        Kind::Nix { .. } => {
-            let out = fs::read_to_string(staging.join("nix").join(&p.name)).context("nix output was not prepared")?;
-            let bins = nix_bins(Path::new(&out))?;
-            (out, bins)
+    let Target { dirname, artifact, .. } = &t;
+    let live = root.join("store").join(dirname);
+    if !live.exists() {
+        let sidecar = root.join("store").join(format!("{dirname}.json"));
+        undo_create(journal, &live)?;
+        undo_create(journal, &sidecar)?;
+        let from = staging.join("store").join(dirname);
+        if !from.exists() {
+            // Prepare skipped it: its build tool was not installed yet.
+            unpack_into(cx, p, &t.origin, dirname, &from, staging)?;
+            fex::finish(cx, p, artifact, dirname, &from)?;
         }
-        Kind::Archive { dirname, artifact, .. } => {
-            let live = root.join("store").join(&dirname);
-            if !live.exists() {
-                let sidecar = root.join("store").join(format!("{dirname}.json"));
-                undo_create(journal, &live)?;
-                undo_create(journal, &sidecar)?;
-                let from = staging.join("store").join(&dirname);
-                if !from.exists() {
-                    // Prepare skipped it: its build tool was not installed yet.
-                    let Kind::Archive { origin, .. } = &target(cx, p)?.kind else { unreachable!() };
-                    unpack_into(cx, p, origin, &dirname, &from, staging)?;
-                    fex::finish(cx, p, artifact, &dirname, &from)?;
-                }
-                fs::rename(&from, &live).or_else(|_| copy_any(&from, &live).and_then(|()| remove_any(&from)))?;
-                if let Some(relabel) = relabel(&cx.paths.system("/sys/fs/selinux/enforce"), &live) {
-                    cx.runner.check(&relabel)?;
-                }
-                let meta =
-                    Sidecar { name: p.name.clone(), version: t.version.clone(), bins: bins_of(p, artifact, &live)? };
-                fs::write(&sidecar, serde_json::to_vec_pretty(&meta)?)?;
-            }
-            let bins = bins_of(p, artifact, &live)?;
-            (format!("store/{dirname}"), bins)
+        fs::rename(&from, &live).or_else(|_| copy_any(&from, &live).and_then(|()| remove_any(&from)))?;
+        if let Some(relabel) = relabel(&cx.paths.system("/sys/fs/selinux/enforce"), &live) {
+            cx.runner.check(&relabel)?;
         }
-    };
-    let tree = if Path::new(&store).is_absolute() { PathBuf::from(&store) } else { root.join(&store) };
-    check_tree(p, &bins, &tree)?;
+        let meta = Sidecar { name: p.name.clone(), version: t.version.clone(), bins: bins_of(p, artifact, &live)? };
+        fs::write(&sidecar, serde_json::to_vec_pretty(&meta)?)?;
+    }
+    let bins = bins_of(p, artifact, &live)?;
+    let store = format!("store/{dirname}");
+    check_tree(p, &bins, &root.join(&store))?;
     Ok(Installed {
         store,
         version: t.version,
@@ -765,7 +733,7 @@ fn under(cx: &Cx, base: &str, dest: &str) -> PathBuf {
 /// What a share link points at on the live system: our store is always `/opt/fspec/store`,
 /// whatever root this apply writes under.
 fn live_path(store: &str, rel: &str) -> PathBuf {
-    let base = if Path::new(store).is_absolute() { PathBuf::from(store) } else { Path::new("/opt/fspec").join(store) };
+    let base = Path::new("/opt/fspec").join(store);
     if rel == "." { base } else { base.join(rel) }
 }
 
@@ -797,7 +765,7 @@ fn place_app(cx: &Cx, root: &Path, store: &str, app: &str, journal: &mut Journal
     if fs::symlink_metadata(&at).is_ok() {
         bail!("{} exists and fspec did not put it there", at.display());
     }
-    let from = if Path::new(store).is_absolute() { PathBuf::from(store) } else { root.join(store) }.join(app);
+    let from = root.join(store).join(app);
     journal.backup(&at)?;
     fs::create_dir_all(at.parent().context("an app path has a parent")?)?;
     clone_tree(&from, &at).with_context(|| format!("copying {} to {}", from.display(), at.display()))
@@ -931,29 +899,6 @@ fn prefix_bin(dir: &Path) -> Option<(PathBuf, String)> {
 fn is_executable(meta: &fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
     meta.permissions().mode() & 0o111 != 0
-}
-
-fn nix_build(cx: &Cx, locked: &LockedPkg, attr: &str) -> Result<String> {
-    let flake = match &locked.rev {
-        Some(rev) => format!("github:NixOS/nixpkgs/{rev}#{attr}"),
-        None => format!("nixpkgs#{attr}"),
-    };
-    let out = cx.runner.check(&Cmd::new("nix").args(["build", "--no-link", "--print-out-paths", &flake]))?;
-    let path = out.stdout.lines().next().unwrap_or("").trim();
-    if !path.starts_with('/') {
-        bail!("`nix build {flake}` printed no store path");
-    }
-    Ok(path.into())
-}
-
-fn nix_bins(out: &Path) -> Result<BTreeMap<String, String>> {
-    let mut bins = BTreeMap::new();
-    let dir = out.join("bin");
-    for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
-        let name = entry?.file_name().to_string_lossy().into_owned();
-        bins.insert(name.clone(), format!("bin/{name}"));
-    }
-    Ok(bins)
 }
 
 #[cfg(test)]

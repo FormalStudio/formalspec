@@ -161,8 +161,7 @@ first. [Remote hosts](guides/remote-hosts.md) covers builders and `plan --all`.
   builds and Flatpaks closes most of that gap.
 - You maintain every patched or custom build yourself. nixpkgs has about 100,000 recipes.
   FormalSpec reuses existing registries (aqua, Homebrew, Flathub, npm) and has no recipes of its
-  own. The `nix(...)` source borrows a nixpkgs build on hosts that have Nix, where that is
-  cheaper.
+  own.
 - An atomic rollback of the kernel and bootloader needs a bootc image host. On a classic distro,
   `fspec rollback` restores packages, files and services, not the boot chain.
 - macOS itself cannot be pinned, the same as with nix-darwin.

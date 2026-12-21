@@ -25,14 +25,10 @@ pub fn current_dir(root: &Path) -> Option<PathBuf> {
 /// The directories of a generation that hold links into the store.
 const DIRS: [&str; 2] = ["bin", "pkgs"];
 
-/// Where a link in `generations/<n>/bin/` (or `pkgs/`) points for `rel` inside `store`: relative for
-/// our own store (so a rooted tree can be moved), absolute for an outside path such as `/nix/store`.
+/// Where a link in `generations/<n>/bin/` (or `pkgs/`) points for `rel` inside `store`: relative,
+/// so a rooted tree can be moved.
 pub fn link_target(store: &str, rel: &str) -> PathBuf {
-    if Path::new(store).is_absolute() {
-        Path::new(store).join(rel)
-    } else {
-        Path::new("../../..").join(store).join(rel)
-    }
+    Path::new("../../..").join(store).join(rel)
 }
 
 impl Generation {

@@ -170,7 +170,6 @@ package name or service name fail the plan.
 | `brew(name)` | Homebrew bottles and casks on macOS, `tap = "owner/repo"` for a third-party tap |
 | `dnf`, `pacman`, `apt`, `xbps`, `moss`, `zypper` | the distro's own repos, plus `repo(...)` ones on zypper |
 | `git(url, rev)` | build from source with a recipe |
-| `nix(attr)` | borrow a nixpkgs build on hosts that have Nix |
 | `mac(...)` | a Mac app on Linux, installed by atoll: `mac(appcast = url, ed_key = key)`, `mac(github(...))` or `mac(url(...))` |
 
 `rev = "main"` and `"latest"` are resolved by `fspec update`, never at apply,
@@ -644,8 +643,8 @@ Paths are relative to the package root, the archive's single top-level
 directory when it has one (Discord's `files/`), as for patches. `fspec update`
 locks each part's url and hash under the package's `parts`; a part whose url
 the lock does not have fails the apply until the next update. The parts'
-hashes are part of the store directory's name. A `git` or `nix` package has no
-downloaded archive and takes no `parts`.
+hashes are part of the store directory's name. A `git` package has no downloaded
+archive and takes no `parts`.
 
 A `url(...)` or `github(...)` package can also take `build`, a command run on the host after the
 parts and patches, for a download that needs more than a text patch (an
@@ -688,10 +687,7 @@ Mac that has none there, the newest Homebrew `node@N` keg supplies it, since
 Homebrew links nothing of a versioned formula. On a Mac without `brew_user`,
 Homebrew installs in the user scope, after the store: a package new to the Mac
 that needs an npm or oras Homebrew has not installed yet is deferred, and the
-next apply installs it. The
-`nix` source runs `nix build --no-link --print-out-paths nixpkgs#<attr>` (pinned
-to the lock's `rev` when set) and links the result's `bin/`; nothing is hashed or
-copied.
+next apply installs it.
 
 Distro packages and Flatpaks live where their package manager puts them; the
 state file still records them, so rollback reinstalls the previous set.

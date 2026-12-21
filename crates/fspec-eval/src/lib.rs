@@ -1196,13 +1196,6 @@ fn builtins(builder: &mut GlobalsBuilder) {
         mac_(args, kwargs)
     }
 
-    fn nix<'v>(
-        #[starlark(args)] args: UnpackTuple<Value<'v>>,
-        #[starlark(kwargs)] kwargs: Value<'v>,
-    ) -> anyhow::Result<Resource_> {
-        make::<Source>("nix", &["attr"], args, kwargs)
-    }
-
     fn list_union<'v>(
         #[starlark(args)] args: UnpackTuple<Value<'v>>,
         #[starlark(kwargs)] kwargs: Value<'v>,

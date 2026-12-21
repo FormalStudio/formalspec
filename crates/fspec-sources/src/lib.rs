@@ -167,7 +167,6 @@ fn by_source(
         Source::Brew { tap: Some(_), .. } => Ok(()),
         Source::Brew { name, cask, .. } => service::brew(name.as_deref().unwrap_or(&pkg.name), *cask, cx, out),
         Source::Git { url, rev, paths, .. } => git::resolve(url, rev, paths, cx, out),
-        Source::Nix { attr } => service::nix(attr, cx, out),
         Source::Dnf(_) | Source::Pacman(_) | Source::Apt(_) | Source::Xbps(_) => {
             distro::resolve(&pkg.source, &pkg.name, platforms, repos, cx, out)
         }
