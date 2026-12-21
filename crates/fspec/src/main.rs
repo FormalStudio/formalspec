@@ -136,7 +136,7 @@ enum Command {
         /// Pin each image host's pushed image digest instead of resolving packages.
         #[arg(long, conflicts_with_all = ["pkgs", "cache"])]
         images: bool,
-        /// Only move each Tumbleweed host's snapshot pin to the newest one its `release_age`
+        /// Only move each Tumbleweed and Aurora host's snapshot pin to the newest one its `release_age`
         /// allows, resolving nothing else.
         #[arg(long, conflicts_with_all = ["pkgs", "cache", "images"])]
         snapshots: bool,
@@ -1883,6 +1883,9 @@ fn plan_local(paths: &Paths, pinned: &Pinned, host: &Host, scope: Option<ScopeAr
         let mut plan = plan_scope(&env.cx(scope, &state), &backends::all(), &desired, &state)?;
         plan.unsupported.extend(env.fex_refused(scope, &desired));
         plan.fex = env.fex_lines(scope, &desired);
+        if scope == Scope::System {
+            plan.aurora = fspec_pkgmgr::aurora_lines(&env.cx(scope, &state));
+        }
         plans.push(plan);
     }
     if scope.is_none() {
@@ -1910,7 +1913,7 @@ fn plan_others(paths: &Paths, pinned: &Pinned, host: &Host) -> Result<Plan> {
 
 /// [`plan_others`] for the account `me`, as root or where no pass needs it.
 fn plan_others_as(paths: &Paths, pinned: &Pinned, host: &Host, me: &str) -> Result<Plan> {
-    let mut all = Plan { host: host.name.clone(), changes: vec![], unsupported: vec![], fex: vec![] };
+    let mut all = Plan { host: host.name.clone(), changes: vec![], unsupported: vec![], fex: vec![], aurora: vec![] };
     let Some(others) = others(paths, pinned, host, me)? else { return Ok(all) };
     let args = ["plan", "--json", "--local", "--scope", "user", "--host", host.name.as_str()];
     for (name, uid) in &others.users {
@@ -2429,11 +2432,13 @@ impl<'a> Env<'a> {
 }
 
 fn merge(plans: Vec<Plan>) -> Plan {
-    let mut all = Plan { host: plans[0].host.clone(), changes: vec![], unsupported: vec![], fex: vec![] };
+    let mut all =
+        Plan { host: plans[0].host.clone(), changes: vec![], unsupported: vec![], fex: vec![], aurora: vec![] };
     for p in plans {
         all.changes.extend(p.changes);
         all.unsupported.extend(p.unsupported);
         all.fex.extend(p.fex);
+        all.aurora.extend(p.aurora);
     }
     all.changes.sort_by(|a, b| (&a.user, &a.key).cmp(&(&b.user, &b.key)));
     all

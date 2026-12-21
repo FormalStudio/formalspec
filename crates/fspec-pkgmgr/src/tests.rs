@@ -4,7 +4,7 @@ use fspec_core::apply::{Backend, Cx, apply_scope, plan_scope, state_dir};
 use fspec_core::facts::Facts;
 use fspec_core::fetch::MapFetch;
 use fspec_core::journal::Journal;
-use fspec_core::lock::{Artifact, Lock, LockedPkg, LockedZypper};
+use fspec_core::lock::{Artifact, Lock, LockedAurora, LockedPkg, LockedZypper};
 use fspec_core::plan::{Action, Plan};
 use fspec_core::resource::{Desired, Distro, Image, Resource, Scope, System};
 use fspec_core::runner::{Output, RecordingRunner};
@@ -2230,7 +2230,7 @@ fn flatpak_installs_the_gl_extensions_for_the_loaded_nvidia_driver() {
 }
 
 const AURORA_CONF: &str = "[options]\nSigLevel = Required DatabaseOptional\n[aurora]\nSigLevel = Required DatabaseRequired\n\
-                           Server = https://a/\n[asahi-alarm]\nServer = https://b/\n[core]\n[extra]\n";
+                           Server = https://github.com/aurora-silicon/alarm-aurora/releases/download/testing-20261221.8\n[asahi-alarm]\nServer = https://b/\n[core]\n[extra]\n";
 
 fn aurora_res(packages: &[&str]) -> Desired {
     let mut d = distro_res("arch", packages);
@@ -2239,14 +2239,20 @@ fn aurora_res(packages: &[&str]) -> Desired {
     d
 }
 
+fn pin_aurora(w: &mut World, tag: &str) {
+    w.lock.aurora.insert("h".into(), LockedAurora { snapshot: tag.into() });
+}
+
 /// A Mac on Aurora Silicon with Aurora's Mesa, on the `pacman.conf` Aurora ships.
 fn aurora() -> World {
     let Resource::Distro(d) = aurora_res(&[]).resource else { unreachable!() };
-    let w = World::new("aarch64-linux", Some(System::Distro(d)));
+    let mut w = World::new("aarch64-linux", Some(System::Distro(d)));
     fs::create_dir_all(w.paths.root.join("etc")).unwrap();
     fs::write(w.paths.root.join("etc/pacman.conf"), AURORA_CONF).unwrap();
+    pin_aurora(&mut w, "testing-20261221.8");
     w.answer("pacman -Q", 1, "");
     w.answer("pacman -Q mesa", 0, "mesa-aurora 1:27.0-1\n");
+    w.answer("pacman -Q --color never", 0, "");
     w.answer("pacman -Slq aurora", 0, "aura\nfirefox\nlinux-aurora\nmesa-aurora\nupower-aurora\n");
     w
 }
@@ -2391,4 +2397,76 @@ fn aurora_installs_no_stock_name_when_its_repo_cannot_be_listed() {
     let err = w.apply(Scope::System, &[aurora_res(&["mesa"])]).unwrap_err();
     assert!(format!("{err:#}").contains("pacman -Slq aurora"), "{err:#}");
     assert_eq!(pacman_changes(&w), Vec::<String>::new());
+}
+
+const NEXT: &str = "testing-20261221.10";
+
+/// Moves the lock to a publication with `packages` (`linux-aurora-7.3-86`), where `installed` is live.
+fn move_pin(w: &mut World, packages: &[&str], installed: &str) {
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut tar = tar::Builder::new(gz);
+    for dir in packages {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(0);
+        tar.append_data(&mut h, format!("{dir}/desc"), &b""[..]).unwrap();
+    }
+    let db = tar.into_inner().unwrap().finish().unwrap();
+    pin_aurora(w, NEXT);
+    w.fetch = std::mem::take(&mut w.fetch).with(&format!("{}/aurora.db", fspec_core::aurora::snapshot_url(NEXT)), db);
+    w.answer("pacman -Q --color never", 0, installed);
+}
+
+const UPGRADE: &str = "pacman -Syu --noconfirm --needed --overwrite /etc/*";
+
+#[test]
+fn an_aurora_host_without_a_pin_fails_the_plan() {
+    let mut w = aurora();
+    w.lock.aurora.clear();
+    let plan = w.plan(Scope::System, &[aurora_res(&[])]).unwrap();
+    assert!(plan.unsupported[0].contains("pins no Aurora publication for host h; run `fspec update`"), "{plan}");
+}
+
+#[test]
+fn moving_the_aurora_pin_points_pacman_at_it_and_names_the_kernel() {
+    let mut w = aurora();
+    w.apply(Scope::System, &[aurora_res(&[])]).unwrap();
+    assert!(w.plan(Scope::System, &[aurora_res(&[])]).unwrap().changes.is_empty());
+    let installed = "aura 1.0-2\nlinux-aurora 7.3-85\nhtop 3.4-1\nupower-aurora 1.90-1\n";
+    move_pin(&mut w, &["aura-1.0-2", "linux-aurora-7.3-86", "upower-aurora-1.91-1"], installed);
+    w.answer("vercmp", 0, "1\n");
+    let plan = w.plan(Scope::System, &[aurora_res(&[])]).unwrap();
+    assert!(plan.to_string().contains("which the lock pins"), "{plan}");
+    let lines = crate::aurora_lines(&w.cx(Scope::System));
+    assert_eq!(lines, ["linux-aurora 7.3-85 -> 7.3-86".to_string(), format!("1 other package(s) move to {NEXT}")]);
+
+    w.take();
+    w.apply(Scope::System, &[aurora_res(&[])]).unwrap();
+    assert_eq!(pacman_changes(&w), [UPGRADE]);
+    let conf = fs::read_to_string(w.paths.system("/etc/pacman.conf")).unwrap();
+    assert_eq!(conf, AURORA_CONF.replace("testing-20261221.8", NEXT));
+}
+
+#[test]
+fn an_aurora_package_newer_than_the_pin_is_named_and_stays() {
+    let mut w = aurora();
+    fs::write(w.paths.system("/etc/pacman.conf"), AURORA_CONF.replace("testing-20261221.8", NEXT)).unwrap();
+    move_pin(&mut w, &["linux-aurora-7.3-85"], "linux-aurora 7.3-86\n");
+    w.answer("pacman -Sl aurora", 0, "aurora linux-aurora 7.3-85 [installed: 7.3-86]\n");
+    w.answer("vercmp 7.3-85 7.3-86", 0, "-1\n");
+    let lines = crate::aurora_lines(&w.cx(Scope::System));
+    assert_eq!(lines, [format!("linux-aurora 7.3-86 is newer than 7.3-85 in {NEXT} and stays")]);
+    w.apply(Scope::System, &[aurora_res(&[])]).unwrap();
+    assert_eq!(pacman_changes(&w), Vec::<String>::new());
+}
+
+#[test]
+fn an_apply_says_do_not_reboot_when_auroras_boot_check_fails() {
+    let w = aurora();
+    let check = w.paths.system("/usr/bin/aurora-limine-check");
+    fs::create_dir_all(check.parent().unwrap()).unwrap();
+    fs::write(check, "").unwrap();
+    w.apply(Scope::System, &[aurora_res(&["htop"])]).unwrap();
+    w.answer("/usr/bin/aurora-limine-check", 1, "ok: state native\nFAIL: .linux differs: stale UKI\n");
+    let err = format!("{:#}", w.apply(Scope::System, &[aurora_res(&["btop"])]).unwrap_err());
+    assert!(err.contains("do not reboot") && err.contains("\n  FAIL: .linux differs") && !err.contains("ok:"), "{err}");
 }

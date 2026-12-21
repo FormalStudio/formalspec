@@ -17,6 +17,9 @@ pub struct Lock {
     /// Per Tumbleweed host: the snapshot its distro repos point at.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub zypper: BTreeMap<String, LockedZypper>,
+    /// Per Aurora Silicon host: the publication its `[aurora]` repo points at.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aurora: BTreeMap<String, LockedAurora>,
     /// For a project's `dev.star`: its `lib(...)` and `bin(...)` dependencies, per package manager.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native: Vec<LockedNative>,
@@ -157,6 +160,13 @@ pub struct LockedZypper {
     pub snapshot: String,
 }
 
+/// One publication of Aurora's packages (`testing-20261221.8`), a release of
+/// [`crate::aurora::PUBLISHER`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct LockedAurora {
+    pub snapshot: String,
+}
+
 impl LockedPkg {
     /// What the host of `facts` installs: its platform's artifact, on Aurora one locked for it
     /// alone first, else the platform-independent one.
@@ -219,6 +229,7 @@ impl Lock {
         }
         take_map(&mut self.system, &base.system, &new.system);
         take_map(&mut self.zypper, &base.zypper, &new.zypper);
+        take_map(&mut self.aurora, &base.aurora, &new.aurora);
         take_map(&mut self.image, &base.image, &new.image);
         take_map(&mut self.loads, &base.loads, &new.loads);
     }

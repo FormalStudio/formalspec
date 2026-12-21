@@ -26,11 +26,12 @@ struct Decl {
     age: Option<i64>,
 }
 
-/// Re-pin every Tumbleweed host's snapshot and keep the rest of the lock as it is.
+/// Re-pin every Tumbleweed and Aurora host's snapshot and keep the rest of the lock as it is.
 pub fn snapshots(hosts: &[Host], old: &Lock, cx: &Cx) -> Update {
     let (mut changes, mut errors) = (Vec::new(), Vec::new());
     let zypper = crate::snapshot::update(hosts, &old.zypper, cx, &mut changes, &mut errors);
-    Update { lock: Lock { zypper, ..old.clone() }, changes, errors }
+    let aurora = crate::aurora::update(hosts, &old.aurora, cx, &mut changes, &mut errors);
+    Update { lock: Lock { zypper, aurora, ..old.clone() }, changes, errors }
 }
 
 /// Re-resolve `only` (every package and snapshot pin when empty), keep the other entries, and
@@ -85,8 +86,9 @@ pub fn update(hosts: &[Host], old: &Lock, only: &[String], cx: &Cx) -> Result<Up
     let wanted = decls.keys().filter(|(n, _)| only.is_empty() || only.contains(n)).count() as u64;
     activity::phase(activity::Phase::Resolving, None);
     if only.is_empty() {
-        activity::progress(0, wanted, Unit::Packages, Some("zypper snapshot".into()), vec![]);
+        activity::progress(0, wanted, Unit::Packages, Some("snapshots".into()), vec![]);
         lock.zypper = crate::snapshot::update(hosts, &old.zypper, cx, &mut changes, &mut errors);
+        lock.aurora = crate::aurora::update(hosts, &old.aurora, cx, &mut changes, &mut errors);
     }
     let mut resolved = 0;
     for gone in old.pkg.iter().filter(|p| !decls.contains_key(&(p.name.clone(), p.source.clone()))) {

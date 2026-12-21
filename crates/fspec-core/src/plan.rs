@@ -19,6 +19,10 @@ pub struct Plan {
     /// The packages of an Aurora Silicon host that run their x86_64 build under FEX, and why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fex: Vec<String>,
+    /// What an Aurora Silicon host's pinned publication changes about the kernel, boot chain and
+    /// Mesa.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aurora: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -97,7 +101,7 @@ pub fn plan(host: &str, desired: &[Desired], system: &State, user: &State) -> Re
         changes.push(Change { key, scope, action: Action::Remove, detail: detail(&entry.resource), user: None });
     }
     changes.sort_by(|a, b| a.key.cmp(&b.key));
-    Ok(Plan { host: host.into(), changes, unsupported: vec![], fex: vec![] })
+    Ok(Plan { host: host.into(), changes, unsupported: vec![], fex: vec![], aurora: vec![] })
 }
 
 fn changed_fields(old: &Resource, new: &Resource) -> Vec<String> {
@@ -161,6 +165,9 @@ impl fmt::Display for Plan {
         }
         for line in &self.fex {
             writeln!(f, "  fex {line}")?;
+        }
+        for line in &self.aurora {
+            writeln!(f, "  aurora {line}")?;
         }
         let (add, change, remove) = self.counts();
         if add + change + remove == 0 {

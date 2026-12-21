@@ -77,7 +77,7 @@ pub(crate) fn remove_negated(cx: &Cx, journal: &mut Journal, gone: &[String], ad
             journal.record(Undo::Run { cmd })?;
         }
         cx.runner.check(&Cmd::new("pacman").args(["-R", "--noconfirm"]).args(&installed))?;
-        return Ok(());
+        return aurora::check_boot(cx);
     }
     if !installed.is_empty() {
         cx.runner.check(&Cmd::new("pacman").args(["-Rdd", "--noconfirm"]).args(&installed))?;

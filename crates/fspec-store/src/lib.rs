@@ -3,6 +3,7 @@
 //! symlinks into the store and switches `current` to it.
 
 pub mod archive;
+pub mod aurora;
 mod dev;
 pub mod fex;
 pub mod gc;

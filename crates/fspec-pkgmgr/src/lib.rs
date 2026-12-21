@@ -24,6 +24,7 @@ use fspec_core::runner::{Cmd, Output};
 use serde_json::{Map, Value};
 
 pub use atoll::AtollBackend;
+pub use aurora::lines as aurora_lines;
 pub use brew::BrewBackend;
 pub use distro::DistroBackend;
 pub use flatpak::FlatpakBackend;

@@ -292,11 +292,20 @@ pub(crate) fn reinstall_cmds(cx: &Cx, fam: Family, names: &[String]) -> Vec<Cmd>
 /// there. Undoing would mean removing every new package, which for a first apply is thousands, and
 /// reinstalling a `!name` the wanted set conflicts with fails anyway.
 pub(crate) fn install(cx: &Cx, fam: Family, names: &[String], cached: Option<&Cached>) -> Result<()> {
-    run_all(cx, &install_cmds(cx, fam, names, cached, None)?)
+    transact(cx, fam, &install_cmds(cx, fam, names, cached, None)?)
+}
+
+/// [`run_all`], and on Aurora a look at what the Mac boots next.
+fn transact(cx: &Cx, fam: Family, cmds: &[Cmd]) -> Result<()> {
+    run_all(cx, cmds)?;
+    match fam == Family::Pacman && !cmds.is_empty() {
+        true => aurora::check_boot(cx),
+        false => Ok(()),
+    }
 }
 
 fn install_want(cx: &Cx, fam: Family, w: &Want) -> Result<()> {
-    run_all(cx, &install_cmds(cx, fam, &w.names, w.cached.as_ref(), w.repo.as_deref())?)
+    transact(cx, fam, &install_cmds(cx, fam, &w.names, w.cached.as_ref(), w.repo.as_deref())?)
 }
 
 /// Installing over an existing package can only be reversed when the previous file is cached.
@@ -339,8 +348,7 @@ pub(crate) fn remove(
         Some(path) => fam.install_file(&path, &installed),
         None => reinstall_cmds(cx, fam, &installed),
     })?;
-    cx.runner.check(&fam.remove(&installed))?;
-    Ok(())
+    transact(cx, fam, &[fam.remove(&installed)])
 }
 
 fn entry_names(fam: Family, e: &Entry) -> Result<Vec<String>> {

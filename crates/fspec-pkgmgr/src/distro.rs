@@ -261,6 +261,9 @@ impl Backend for DistroBackend {
         if d.distro == "cachyos" {
             paths.push(cx.paths.system(fspec_core::cachyos::PACMAN_CONF));
         }
+        if aurora::here(cx) {
+            paths.push(cx.paths.system(fspec_core::aurora::PACMAN_CONF));
+        }
         paths
     }
 
@@ -298,6 +301,9 @@ impl Backend for DistroBackend {
             && let Some(s) = zypper::pin(cx)?
         {
             notes.extend(zypper::snapshot_drift(cx, s));
+        }
+        if aurora::here(cx) {
+            notes.extend(aurora::drift(cx)?);
         }
         notes.extend(drift_names(cx, fam, &recorded(entry), &entry.record)?);
         if let Resource::Distro(d) = &entry.resource
@@ -381,7 +387,10 @@ impl Backend for DistroBackend {
             let want = &wanted(declared);
             let had = op.current.as_ref().map(recorded).unwrap_or_default();
             let rec = op.record();
-            let refresh = declared.distro == "cachyos" && pacman::configure(cx, journal, declared.march.as_deref())?;
+            let refresh = match aurora::here(cx) {
+                true => aurora::point(cx, journal)? || aurora::behind(cx)?,
+                false => declared.distro == "cachyos" && pacman::configure(cx, journal, declared.march.as_deref())?,
+            };
             let pinned = match fam {
                 Family::Zypper => zypper::pin(cx)?,
                 _ => None,
@@ -417,6 +426,10 @@ impl Backend for DistroBackend {
             let negative: Vec<String> = want.iter().filter(|n| n.starts_with('!')).cloned().collect();
             if fam == Family::Pacman {
                 added.retain(|n| !n.starts_with('!'));
+                // A name Aurora's packages already provide starts no transaction to upgrade with.
+                if refresh && aurora::here(cx) && aurora::targets(cx, &added)?.is_empty() {
+                    aurora::upgrade(cx)?;
+                }
                 let gone: Vec<String> = negative.iter().map(|n| n[1..].to_string()).collect();
                 pacman::remove_negated(cx, journal, &gone, &added)?;
             } else if added.is_empty() && !negative.is_empty() {
@@ -431,7 +444,7 @@ impl Backend for DistroBackend {
                 if fam != Family::Pacman {
                     install(cx, fam, &added, None)?;
                 }
-            } else if refresh {
+            } else if refresh && !aurora::here(cx) {
                 cx.runner.check(&Family::sync_install(&[]))?;
             }
             refresh_esp_sync(cx, journal)?;

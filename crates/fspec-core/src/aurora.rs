@@ -17,6 +17,14 @@ pub const REPO: &str = "aurora";
 pub const SUFFIX: &str = "-aurora";
 
 pub const PACMAN_CONF: &str = "/etc/pacman.conf";
+/// Where Aurora serves its newest publication.
+const FEED: &str = "https://aurorasilicon.org/alarm-aurora/";
+/// The GitHub repository whose releases are Aurora's publications, each a complete pacman repo.
+pub const PUBLISHER: &str = "aurora-silicon/alarm-aurora";
+/// The tags that are publications of packages. The same list holds images (`payload-*`).
+pub const PUBLICATION: &str = "testing-";
+/// The packages whose change can leave the Mac without a boot or a picture.
+pub const WATCHED: [&str; 4] = ["linux-aurora", "aura", "uboot-aurora", "mesa-aurora"];
 const COMPATIBLE: &str = "/proc/device-tree/compatible";
 
 /// Each repo of an Aurora host in `pacman.conf`'s order, with the directory its sync database is
@@ -72,13 +80,47 @@ fn is_aurora(repo: &str) -> bool {
     repo == REPO || repo.strip_prefix(REPO).is_some_and(|r| r.starts_with('-'))
 }
 
-/// Aurora's repos in a `pacman.conf`: `[aurora]` and the channel overlays beside it.
-pub fn repos(conf: &str) -> Vec<String> {
-    sections(conf).into_iter().map(|(n, _)| n).filter(|n| is_aurora(n)).collect()
+fn releases() -> String {
+    format!("https://github.com/{PUBLISHER}/releases/download/")
+}
+
+/// The directory pacman reads the publication `tag` from.
+pub fn snapshot_url(tag: &str) -> String {
+    format!("{}{tag}", releases())
+}
+
+/// `[aurora]`'s one `Server` in a `pacman.conf`.
+pub fn server(conf: &str) -> Option<String> {
+    let (_, keys) = sections(conf).into_iter().find(|(n, _)| n == REPO)?;
+    keys.into_iter().find(|(k, _)| k == "Server").map(|(_, v)| v)
+}
+
+/// `conf` with `[aurora]`'s `Server` at the publication `tag`, every other byte as it was.
+pub fn pinned_conf(conf: &str, tag: &str) -> Result<String> {
+    if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+        bail!("`{tag}` in fspec.lock is not the name of an Aurora publication");
+    }
+    check_conf(conf)?;
+    let mut out = String::with_capacity(conf.len());
+    let mut ours = false;
+    for line in conf.split_inclusive('\n') {
+        let code = line.split('#').next().unwrap_or_default().trim();
+        if let Some(name) = code.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            ours = name.trim() == REPO;
+        }
+        match line.split_once('=').filter(|(k, _)| ours && k.trim() == "Server") {
+            Some((key, value)) => {
+                let lead = value.len() - value.trim_start().len();
+                out.extend([key, "=", &value[..lead], &snapshot_url(tag), &value[value.trim_end().len()..]]);
+            }
+            None => out.push_str(line),
+        }
+    }
+    Ok(out)
 }
 
 /// Checks the `pacman.conf` Aurora ships: its repo ahead of every other one, or a stock mesa wins
-/// over Aurora's, and its packages and database both signed.
+/// over Aurora's, its packages and database both signed, and read from Aurora alone.
 pub fn check_conf(conf: &str) -> Result<()> {
     let sections = sections(conf);
     let repos: Vec<_> = sections.iter().filter(|(n, _)| n != "options").collect();
@@ -90,12 +132,28 @@ pub fn check_conf(conf: &str) -> Result<()> {
             "{PACMAN_CONF} lists [{before}] before [{REPO}], so its packages would replace Aurora's; put [{REPO}] first"
         );
     }
-    for (name, keys) in repos.iter().filter(|(n, _)| is_aurora(n)) {
+    if let Some((overlay, _)) = repos.iter().find(|(n, _)| is_aurora(n) && n != REPO) {
+        bail!(
+            "{PACMAN_CONF} has the overlay [{overlay}], whose packages fspec.lock cannot pin, so any install could \
+             change the kernel; remove [{overlay}]"
+        );
+    }
+    if let Some((name, keys)) = repos.iter().find(|(n, _)| n == REPO) {
         let levels: Vec<&str> =
             keys.iter().filter(|(k, _)| k == "SigLevel").flat_map(|(_, v)| v.split_whitespace()).collect();
         let weak = levels.iter().any(|l| ["Never", "Optional", "TrustAll"].iter().any(|w| l.ends_with(w)));
         if weak || !levels.contains(&"DatabaseRequired") || !(levels.contains(&"Required")) {
             bail!("[{name}] in {PACMAN_CONF} needs `SigLevel = Required DatabaseRequired`, which Aurora ships");
+        }
+        let servers: Vec<&str> =
+            keys.iter().filter(|(k, _)| matches!(k.as_str(), "Server" | "Include")).map(|(_, v)| v.as_str()).collect();
+        let auroras = |s: &str| s.starts_with(FEED) || s.starts_with(&releases());
+        if !matches!(servers[..], [one] if auroras(one)) {
+            bail!(
+                "[{name}] in {PACMAN_CONF} needs one Server, Aurora's own ({FEED}...) or a publication ({}...), not {}",
+                releases(),
+                if servers.is_empty() { "none".into() } else { servers.join(" and ") }
+            );
         }
     }
     Ok(())
@@ -162,16 +220,45 @@ mod tests {
     use super::*;
 
     const CONF: &str = "[options]\nSigLevel = Required DatabaseOptional\n\n[aurora] # testing\n\
-                        SigLevel = Required DatabaseRequired\nServer = https://a/\n\n[asahi-alarm]\nServer = https://b/\n\n\
+                        SigLevel = Required DatabaseRequired\n\
+                        Server = https://aurorasilicon.org/alarm-aurora/testing/aarch64\n\n[asahi-alarm]\nServer = https://b/\n\n\
                         [core]\nInclude = /etc/pacman.d/mirrorlist\n";
 
     #[test]
-    fn auroras_pacman_conf_passes_and_an_overlay_may_come_first() {
+    fn auroras_pacman_conf_passes_and_an_overlay_is_refused() {
         check_conf(CONF).unwrap();
         let edge = "[aurora-edge]\nSigLevel = Required DatabaseRequired\n[aurora]";
-        let conf = CONF.replace("[aurora]", edge);
-        check_conf(&conf).unwrap();
-        assert_eq!(repos(&conf), ["aurora-edge", "aurora"]);
+        let err = check_conf(&CONF.replace("[aurora]", edge)).unwrap_err().to_string();
+        assert!(err.contains("remove [aurora-edge]"), "{err}");
+    }
+
+    #[test]
+    fn only_the_aurora_server_moves_to_the_pin() {
+        let url = "https://aurorasilicon.org/alarm-aurora/testing/aarch64";
+        // Odd spacing, a carriage return, another repo's Server, comments and a missing last newline.
+        let conf = format!(
+            "# Server = x\n[options]\nSigLevel = Required\n\n[aurora]\r\nSigLevel = Required DatabaseRequired\n\
+             #Server = old\n  Server  =\t{url} \r\n[asahi-alarm]\nServer = {url}\n[core]\nInclude = /m"
+        );
+        let want =
+            conf.replacen(url, "https://github.com/aurora-silicon/alarm-aurora/releases/download/testing-1.10", 1);
+        let pinned = pinned_conf(&conf, "testing-1.10").unwrap();
+        assert_eq!(pinned, want);
+        assert_eq!(server(&pinned), Some(snapshot_url("testing-1.10")));
+        assert_eq!(pinned_conf(&pinned, "testing-1.10").unwrap(), pinned);
+        assert!(pinned_conf(&conf, "x\nServer = https://evil/").is_err());
+    }
+
+    #[test]
+    fn aurora_packages_come_from_aurora_alone() {
+        let feed = "Server = https://aurorasilicon.org/alarm-aurora/testing/aarch64";
+        let err = |new: &str| check_conf(&CONF.replace(feed, new)).unwrap_err().to_string();
+        let near = "Server = https://github.com/someone/alarm-aurora/releases/download/testing-1.1";
+        for other in
+            ["Server = https://a/", near, "Include = /etc/pacman.d/aurora", "", &format!("{feed}\nServer = https://a/")]
+        {
+            assert!(err(other).contains("needs one Server"), "{other}");
+        }
     }
 
     #[test]

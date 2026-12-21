@@ -26,6 +26,9 @@ struct Web {
 
 impl Fetch for Web {
     fn get(&self, url: &str) -> Result<Vec<u8>> {
+        if url.contains("aurora-silicon/alarm-aurora") {
+            return Ok(publication(url));
+        }
         self.asked.lock().unwrap().push(url.into());
         if self.down.iter().any(|d| d == url) {
             return Err(anyhow!(HttpError { url: url.into(), status: 403, rate_limited: None, anonymous: false }));
@@ -53,6 +56,17 @@ impl Web {
 
     fn asked_for(&self, part: &str) -> usize {
         self.asked.lock().unwrap().iter().filter(|u| u.contains(part)).count()
+    }
+}
+
+/// The one publication an update pins the Aurora host to.
+fn publication(url: &str) -> Vec<u8> {
+    match url {
+        u if u.ends_with(".db") => tgz(&[("linux-aurora-7.3-1/desc", b"", 0o644)]),
+        u if u.ends_with("&page=1") => {
+            json!([{"tag_name": "testing-20261221.8", "published_at": "2025-09-01T00:00:00Z"}]).to_string().into()
+        }
+        _ => b"[]".to_vec(),
     }
 }
 
@@ -141,7 +155,7 @@ fn a_bare_x86_64_file_whose_name_says_nothing_runs_under_fex_until_an_arm_one_is
     assert_eq!(ours.fex.as_deref(), Some("nixfmt is x86_64, and github:NixOS/nixfmt has no ARM build of it"));
     assert!(l.artifacts["x86_64-linux"].fex.is_none() && l.artifacts["x86_64-linux"].elf.is_none());
     assert_eq!(
-        first.changes,
+        first.changes[1..],
         ["+ nixfmt 1.5.0, x86_64 under FEX: nixfmt is x86_64, and github:NixOS/nixfmt has no ARM build of it"]
     );
     assert_eq!(run(&hosts, &first.lock, &web).changes, Vec::<String>::new());

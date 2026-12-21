@@ -1592,8 +1592,27 @@ fspec would upgrade partially.
 
 fspec does not own `pacman.conf` there, unlike CachyOS's: Aurora's channel
 tooling edits it. It reads it before every install and refuses unless `[aurora]`
-comes before every other repo (an overlay named `aurora-*` may precede it) with
-`Required DatabaseRequired`, since another order lets a stock package win.
+comes before every other repo with `Required DatabaseRequired`, since another
+order lets a stock package win, and with one `Server` that is Aurora's own. An
+overlay such as `[aurora-edge]` is refused: the pin below cannot cover it.
+
+Every install upgrades the whole system, so without a pin any apply would take
+the kernel Aurora published last. Each publication is a GitHub release of
+`aurora-silicon/alarm-aurora` that is a complete pacman repo, and
+`[aurora.<host>]` in the lock names one (`snapshot = "testing-20261221.8"`).
+`fspec update` picks the newest by publication time, not by name (`.10` is newer
+than `.9`), that `release_age` allows, reads its database, and names the kernel
+in the change line. A failed lookup keeps the old pin, and update never moves one
+to an older publication. Apply rewrites `[aurora]`'s `Server` to that release and
+no other byte of the file, journaled, so a `pacman -Syu` by hand is held too. A
+host without a pin fails the plan. The plan names a pending `linux-aurora`,
+`aura`, `uboot-aurora` or `mesa-aurora` with both versions, and an installed
+package newer than the pin, which stays: `-Syu` does not downgrade. Arch Linux
+ARM's own repos keep no old versions and stay unpinned.
+
+Aurora's hooks write the boot files and can fail without failing pacman, so after
+each transaction apply runs `aurora-limine-check` and fails with its `FAIL` lines
+and "do not reboot".
 
 Aurora's builds of stock packages carry another name: `mesa-aurora` provides and
 conflicts with `mesa`, and `pacman -S mesa` still picks the stock package. So a

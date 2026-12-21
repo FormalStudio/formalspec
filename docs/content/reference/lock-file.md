@@ -81,12 +81,16 @@ image = "ghcr.io/alex/fspec-desktop@sha256:..."
 
 [zypper.laptop]
 snapshot = "20261020"
+
+[aurora.mbp]
+snapshot = "testing-20261221.8"
 ```
 
 | Table | Meaning |
 | --- | --- |
 | `[system.<host>]` | The image host's bootc image, pinned by digest. Written by `fspec update --images` |
 | `[zypper.<host>]` | The Tumbleweed snapshot the host's repositories point at. Moved by a plain `fspec update` |
+| `[aurora.<host>]` | The publication a Mac on Aurora Silicon installs Aurora's packages from. Moved by a plain `fspec update` |
 
 openSUSE keeps about a month of snapshots, so a snapshot pin older than that stops resolving and
 needs an update.
@@ -132,7 +136,7 @@ pacman = "gcc"
 | `fspec update <pkg>...` | Only those packages. Loads stay at their commit |
 | `fspec update --cache` | Only the `oci` digests and `build` keys of CI-built packages |
 | `fspec update --images` | Only the `[system.<host>]` image digests |
-| `fspec update --snapshots` | Only the `[zypper.<host>]` Tumbleweed snapshot pins |
+| `fspec update --snapshots` | Only the `[zypper.<host>]` and `[aurora.<host>]` pins |
 
 Resolvers read GitHub's API with `GITHUB_TOKEN`, or with what `gh auth token` prints. Without a
 token GitHub allows 60 requests an hour; a refusal for that reason is reported as the rate limit,

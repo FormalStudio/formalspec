@@ -419,8 +419,9 @@ installer first; `fspec switch`, `fspec forget`, `fspec disk` and the fspec inst
   `mesa-aurora` is, and a missing `upower` installs `upower-aurora`.
 - **`pacman()` packages** come from `[aurora]`, `[asahi-alarm]`, `[core]`, `[extra]`, `[alarm]` and
   `[aur]`, the order in Aurora's `pacman.conf`. They lock by name, not by file.
-- **`pacman.conf`** stays Aurora's. Plan and apply stop when `[aurora]` is not the first repository
-  or no longer requires signatures.
+- **`pacman.conf`** stays Aurora's, apart from the `Server` line of `[aurora]`. Plan and apply stop
+  when `[aurora]` is not the first repository, no longer requires signatures, or reads from a server
+  that is not Aurora's. Remove an `[aurora-edge]` overlay first: fspec cannot pin it.
 - **Aurora's packages stay.** fspec never removes a package that comes from Aurora's repository, nor
   the firmware, boot tools and keyrings from other ones. Dropping `mesa-aurora` from the spec only
   stops declaring it, and `"!mesa-aurora"` fails the plan. Remove one yourself with `pacman -Rs`.
@@ -433,8 +434,40 @@ installer first; `fspec switch`, `fspec forget`, `fspec disk` and the fspec inst
   The btrfs snapshot covers `/` alone. `/boot` and the ESP keep the newest kernel, so a root put
   back from before a kernel update has no modules for it.
 
-An apply can upgrade the kernel, as any `pacman -Syu` can. Reboot before you load a module the
-running kernel has not loaded yet.
+Reboot after an apply that changes the kernel, before you load a module the running one has not
+loaded yet.
+
+### Pin Aurora's packages
+
+Aurora publishes new kernels several times a day. `fspec.lock` names the one publication this host
+installs from, so an apply changes the kernel only after you move the pin:
+
+```console
+$ fspec update --snapshots
+snapshot mbp testing-20261221.8 -> testing-20261221.10, linux-aurora 7.3.0.aurora1-85 -> 7.3.0.aurora1-86
+```
+
+```toml
+[aurora.mbp]
+snapshot = "testing-20261221.10"
+```
+
+`fspec update` moves the pin too, together with the packages. It takes the newest publication, or
+with `release_age` on the host the newest one at least that old, and never an older one than the
+lock has. `fspec plan` names the kernel, boot chain and Mesa versions the pin changes:
+
+```text
+  aurora linux-aurora 7.3.0.aurora1-85 -> 7.3.0.aurora1-86
+```
+
+Apply points `[aurora]` in `/etc/pacman.conf` at that publication, which holds a `pacman -Syu` you
+run yourself as well. The other repositories are not pinned.
+
+To go back to an older publication, write its name in the lock. Apply points pacman at it, but
+leaves newer packages installed and says so in the plan. `sudo pacman -Syuu` downgrades them.
+
+After each change apply runs `aurora-limine-check`. If that fails, the error says
+`do not reboot` and shows what is wrong. Fix it first: the Mac may not start.
 
 ### Programs without an ARM build
 
