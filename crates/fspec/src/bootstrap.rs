@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use fspec_core::engine::{BIN, NAME};
 use fspec_core::resource::Builder;
 use fspec_core::runner::{Cmd, Runner};
-use fspec_core::{Host, Lock, Paths};
+use fspec_core::{Host, Lock, Paths, State};
 use fspec_remote::locked_engine;
 
 /// The commit this fspec was built from, or `unknown` outside a git checkout.
@@ -42,29 +42,34 @@ pub fn run(
 /// platform: a spec using a builtin or field this engine lacks never reaches the handoff after
 /// evaluation. Building the locked engine needs the host's builders from the spec, so without an
 /// installed one or a CI build this hands over nothing. A spec that did not evaluate has not
-/// shown it declares this machine, so it hands over only when `checkout` holds a spec commit
-/// this machine applied.
+/// shown it declares this machine, so it hands over only when `commit` in `checkout` holds a
+/// spec commit this machine applied.
 pub fn early(
     runner: &dyn Runner,
     paths: &Paths,
     checkout: &Path,
+    commit: &str,
     spec_dir: &Path,
     args: &[String],
 ) -> Result<Option<i32>> {
-    if !applied_here(runner, paths, checkout) {
+    if !applied_here(runner, paths, checkout, commit) {
         return Ok(None);
     }
     let (platform, _) = fspec_core::Facts::probe_local();
     resolve(runner, paths, spec_dir, &platform, None, args, false)
 }
 
-/// Whether `checkout`'s history holds the spec commit a scope's last apply recorded here. The
-/// state files are this machine's, so a checkout cannot vouch for itself.
-fn applied_here(runner: &dyn Runner, paths: &Paths, checkout: &Path) -> bool {
+/// Whether `commit`'s history holds the spec commit a scope's last apply recorded here. The state
+/// files are this machine's, so a checkout cannot vouch for itself. A commit missing from a
+/// partial clone fails the check instead of fetching through the checkout's configured remote.
+fn applied_here(runner: &dyn Runner, paths: &Paths, checkout: &Path, commit: &str) -> bool {
     [paths.system_state_dir(), paths.user_state_dir()]
         .iter()
-        .filter_map(|dir| fspec_core::State::rev_at(&dir.join("state.json")))
-        .any(|rev| runner.run(&fspec_remote::cmd::git_contains(checkout, &rev, "HEAD")).is_ok_and(|o| o.status == 0))
+        .filter_map(|dir| State::rev_at(&dir.join("state.json")))
+        .any(|rev| {
+            let cmd = fspec_remote::cmd::git_contains(checkout, &rev, commit).env("GIT_NO_LAZY_FETCH", "1");
+            runner.run(&cmd).is_ok_and(|o| o.status == 0)
+        })
 }
 
 fn resolve(
@@ -241,17 +246,20 @@ mod tests {
         let paths = Paths::new(root.path().into(), root.path().join("home"));
         let checkout = Path::new("/spec");
         let runner = RecordingRunner::default();
-        assert!(!applied_here(&runner, &paths, checkout), "no state file, no applied commit");
+        assert!(!applied_here(&runner, &paths, checkout, "HEAD"), "no state file, no applied commit");
         assert!(runner.lines().is_empty());
 
         let state = paths.system_state_dir();
         std::fs::create_dir_all(&state).unwrap();
         std::fs::write(state.join("state.json"), r#"{"rev": "abc"}"#).unwrap();
-        runner.respond("git -C /spec merge-base --is-ancestor abc HEAD", Output { status: 1, ..Output::default() });
-        assert!(!applied_here(&runner, &paths, checkout));
         let runner = RecordingRunner::default();
-        assert!(applied_here(&runner, &paths, checkout));
+        assert!(applied_here(&runner, &paths, checkout, "HEAD"));
         assert_eq!(runner.lines(), ["git -C /spec merge-base --is-ancestor abc HEAD"]);
+
+        // HEAD holds the applied commit, the `--rev` commit whose lock would be used does not.
+        let runner = RecordingRunner::default();
+        runner.respond("git -C /spec merge-base --is-ancestor abc old", Output { status: 1, ..Output::default() });
+        assert!(!applied_here(&runner, &paths, checkout, "old"));
     }
 
     #[test]

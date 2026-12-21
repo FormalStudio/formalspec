@@ -619,7 +619,9 @@ fn main() -> Result<()> {
                     false => Pinned::new(&spec_path, rev.as_deref())?,
                 };
                 let early = !*all && !*local && names_this_machine(host.as_deref());
-                let spec = evaluate_or_hand_over(&paths, &pinned.spec_path, early, || Ok(pinned.spec_dir.clone()))?;
+                let spec = evaluate_or_hand_over(&paths, &pinned.spec_path, early, || {
+                    Pinned::new(&spec_path, rev.as_deref())
+                })?;
                 if *all {
                     warn_unpushed(&spec_dir, rev.as_deref());
                     return plan_all(&spec, &paths, &pinned, *dirty);
@@ -834,9 +836,8 @@ fn main() -> Result<()> {
             fspec_core::activity::run(op, || {
                 let (wait, skip) = (!*no_wait, *skip_undecryptable_secrets);
                 let early = !*all && !*local && names_this_machine(host.as_deref());
-                let spec = evaluate_or_hand_over(&paths, &spec_path, early, || {
-                    Ok(Pinned::new(&spec_path, rev.as_deref())?.spec_dir)
-                })?;
+                let spec =
+                    evaluate_or_hand_over(&paths, &spec_path, early, || Pinned::new(&spec_path, rev.as_deref()))?;
                 if *local {
                     let pinned = Pinned::given(&spec_path, cli.checkout.clone(), cli.commit.clone())?;
                     let host = named(&spec, host.as_deref())?;
@@ -2439,15 +2440,18 @@ fn evaluate_or_hand_over(
     paths: &Paths,
     spec_path: &Path,
     early: bool,
-    spec_dir: impl FnOnce() -> Result<PathBuf>,
+    pinned: impl FnOnce() -> Result<Pinned>,
 ) -> Result<fspec_eval::Spec> {
     let err = match bootstrap::evaluate(spec_path) {
         Err(e) if early => e,
         spec => return spec,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let checkout = spec_path.parent().context("spec has no parent directory")?;
-    if let Some(code) = bootstrap::early(&LiveRunner, paths, checkout, &spec_dir()?, &args)? {
+    let pinned = pinned()?;
+    // The commit whose lock names the engine: a `--rev` snapshot's, else the working tree's HEAD.
+    let checkout = pinned.checkout.as_deref().unwrap_or(&pinned.spec_dir);
+    let commit = pinned.commit.as_deref().unwrap_or("HEAD");
+    if let Some(code) = bootstrap::early(&LiveRunner, paths, checkout, commit, &pinned.spec_dir, &args)? {
         std::process::exit(code);
     }
     Err(err)
