@@ -115,7 +115,7 @@ fn stage_of(cmd: &Cmd, device: &str, distro: &str, luks: bool) -> Option<String>
         "chroot" if cmd.args.iter().any(|a| a.contains("fspec.new")) => return None,
         "chroot" if cmd.args.iter().any(|a| a.contains("apt-get full-upgrade")) => format!("Updating {name}"),
         "chroot" if arg("-c") => "Building the kernel image".into(),
-        "cp" if cmd.args.iter().any(|a| a.contains("/home/")) => "Copying your spec".into(),
+        "cp" if cmd.args.last().is_some_and(|dest| dest.contains("/home/")) => "Copying your spec".into(),
         _ => return None,
     })
 }
@@ -455,10 +455,14 @@ mod tests {
 
     #[test]
     fn names_the_stages_in_order() {
+        // A checkout under /home must not count as the copy into the new home.
         let dir = spec_dir();
+        let spec = dir.path().join("home/kyan/spec");
+        std::fs::create_dir_all(&spec).unwrap();
+        std::fs::copy(dir.path().join("spec.star"), spec.join("spec.star")).unwrap();
         let ids = ids();
         let paths = Paths::new("/r".into(), "/r/root".into());
-        let plan = plan(&paths, &choices(true), &setup(dir.path(), &ids, true)).unwrap();
+        let plan = plan(&paths, &choices(true), &setup(&spec, &ids, true)).unwrap();
         let (titles, of_step) = stages(&plan, "/dev/vdb", "arch");
         assert_eq!(
             titles,
