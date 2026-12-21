@@ -106,6 +106,14 @@ fn releases() -> String {
     format!("https://github.com/{PUBLISHER}/releases/download/")
 }
 
+/// Refuses a tag that is not a publication's: it becomes a path and a line of `pacman.conf`.
+pub fn check_tag(tag: &str) -> Result<()> {
+    if !tag.starts_with(PUBLICATION) || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+        bail!("`{tag}` in fspec.lock is not the name of an Aurora publication");
+    }
+    Ok(())
+}
+
 /// The directory pacman reads the publication `tag` from.
 pub fn snapshot_url(tag: &str) -> String {
     format!("{}{tag}", releases())
@@ -119,9 +127,7 @@ pub fn server(conf: &str) -> Option<String> {
 
 /// `conf` with `[aurora]`'s `Server` at the publication `tag`, every other byte as it was.
 pub fn pinned_conf(conf: &str, tag: &str) -> Result<String> {
-    if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
-        bail!("`{tag}` in fspec.lock is not the name of an Aurora publication");
-    }
+    check_tag(tag)?;
     check_conf(conf)?;
     let mut out = String::with_capacity(conf.len());
     let mut ours = false;

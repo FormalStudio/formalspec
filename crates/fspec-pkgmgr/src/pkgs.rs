@@ -296,7 +296,7 @@ pub(crate) fn install(cx: &Cx, fam: Family, names: &[String], cached: Option<&Ca
 }
 
 /// [`run_all`], and on Aurora a look at what the Mac boots next.
-fn transact(cx: &Cx, fam: Family, cmds: &[Cmd]) -> Result<()> {
+pub(crate) fn transact(cx: &Cx, fam: Family, cmds: &[Cmd]) -> Result<()> {
     run_all(cx, cmds)?;
     match fam == Family::Pacman && !cmds.is_empty() {
         true => aurora::check_boot(cx),
@@ -430,10 +430,6 @@ impl PkgEngine {
             let Some(c) = w.cached else { continue };
             cache(cx, &d.resource.key().to_string(), &c)?;
         }
-        if aurora::here(cx) {
-            aurora::check_adds(cx, &fresh)?;
-            aurora::check_synced(cx)?;
-        }
         if self.0 == Family::Zypper
             && !fresh.is_empty()
             && let Ok(distro) = fs::read_to_string(crate::zypper::staged_adds(staging))
@@ -443,6 +439,18 @@ impl PkgEngine {
             crate::zypper::check_solvable(cx, &names)?;
         }
         Ok(())
+    }
+
+    /// The dry run on Aurora, which needs the pinned publication in place.
+    pub fn open(&self, cx: &Cx, ops: &[Op]) -> Result<()> {
+        if !aurora::here(cx) {
+            return Ok(());
+        }
+        let mut fresh = Vec::new();
+        for d in ops.iter().filter(|o| o.current.is_none()).filter_map(|o| o.desired.as_ref()) {
+            fresh.extend(names(self.0, pkg(&d.resource)?)?);
+        }
+        aurora::check_adds(cx, &fresh)
     }
 
     /// New packages installed by name go in one transaction, which on zypper or dnf saves a
@@ -491,7 +499,14 @@ impl PkgEngine {
         }
         if !fresh.is_empty() {
             let all: Vec<String> = fresh.iter().flat_map(|(_, w)| w.names.clone()).collect();
-            if fresh.len() == 1 || install(cx, fam, &all, None).is_err() {
+            let batch = match fresh.len() {
+                1 => false,
+                _ => match install(cx, fam, &all, None) {
+                    Err(e) if e.is::<aurora::BootFailure>() => return Err(e),
+                    done => done.is_ok(),
+                },
+            };
+            if !batch {
                 for (_, w) in &fresh {
                     install(cx, fam, &w.names, None)?;
                 }
@@ -577,6 +592,10 @@ macro_rules! family_backend {
 
             fn prepare(&self, cx: &Cx, ops: &[Op], staging: &Path) -> Result<()> {
                 PkgEngine($fam).prepare(cx, ops, staging)
+            }
+
+            fn open(&self, cx: &Cx, ops: &[Op], _journal: &mut Journal) -> Result<()> {
+                PkgEngine($fam).open(cx, ops)
             }
 
             fn commit(&self, cx: &Cx, ops: &[Op], _staging: &Path, journal: &mut Journal) -> Result<Records> {

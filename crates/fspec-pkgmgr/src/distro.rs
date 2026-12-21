@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use fspec_core::apply::{Backend, Cx, Op, Phase, Records};
 use fspec_core::facts::Os;
 use fspec_core::journal::{Journal, Undo};
-use fspec_core::resource::{Distro, Repo, Resource};
+use fspec_core::resource::{Distro, Repo, Resource, Scope};
 use fspec_core::runner::Cmd;
 use fspec_core::state::Entry;
 use serde_json::Value;
@@ -348,8 +348,6 @@ impl Backend for DistroBackend {
             zypper::check_solvable(cx, &adds)?;
         }
         if aurora::here(cx) {
-            let adds: Vec<String> = distro_adds(ops)?.into_iter().filter(|n| !n.starts_with('!')).collect();
-            aurora::check_adds(cx, &adds)?;
             aurora::keep_previous(cx)?;
         }
         let fstype = cx
@@ -368,6 +366,23 @@ impl Backend for DistroBackend {
         let root = cx.paths.system("/").display().to_string();
         cx.runner.check(&Cmd::new("btrfs").args(["subvolume", "snapshot", "-r"]).arg(root).arg(&dest))?;
         prune_snapshots(cx)
+    }
+
+    fn open(&self, cx: &Cx, ops: &[Op], journal: &mut Journal) -> Result<()> {
+        if !aurora::here(cx) || ops.iter().all(Op::is_removal) {
+            return Ok(());
+        }
+        aurora::open(cx, journal)?;
+        let adds: Vec<String> = distro_adds(ops)?.into_iter().filter(|n| !n.starts_with('!')).collect();
+        aurora::check_adds(cx, &adds)
+    }
+
+    /// The undo of a removal is an install, with the same hooks behind it as any other.
+    fn rolled_back(&self, cx: &Cx) -> Result<()> {
+        match cx.scope {
+            Scope::System => aurora::check_boot(cx),
+            Scope::User => Ok(()),
+        }
     }
 
     /// Repos first, then the snapshot, then the base packages, which may come from either.
@@ -389,7 +404,7 @@ impl Backend for DistroBackend {
             let had = op.current.as_ref().map(recorded).unwrap_or_default();
             let rec = op.record();
             let refresh = match aurora::here(cx) {
-                true => aurora::point(cx, journal)? || aurora::behind(cx)?,
+                true => aurora::behind(cx)?,
                 false => declared.distro == "cachyos" && pacman::configure(cx, journal, declared.march.as_deref())?,
             };
             let pinned = match fam {

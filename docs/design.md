@@ -1605,44 +1605,66 @@ name (`.10` is newer than `.9`), that `release_age` allows, reads its database,
 and names the kernel in the change line. A failed lookup keeps the old pin, and
 update never moves one to an older publication. Aurora ships several kernels a
 day, so a plain `fspec update` only gives a host its first pin. For a host that
-has one it prints a line when a newer publication is out. Apply rewrites
-`[aurora]`'s `Server` to that release and no other byte of the file, journaled,
-so a `pacman -Syu` by hand is held too. It removes pacman's copy of the `aurora`
-database with it: `-Sy` skips a database older than its copy, and would keep a
-newer publication's. A host without a pin fails the plan. The plan names a
-pending `linux-aurora`, `aura`, `uboot-aurora` or `mesa-aurora` with both
-versions, and an installed package newer than the pin, which stays: `-Syu` does
-not downgrade. Arch Linux ARM's own repos keep no old versions and stay
-unpinned.
+has one it prints a line when a newer publication is out. A host without a pin
+fails the plan.
 
-Aurora's hooks write the boot files and can fail without failing pacman, so
-after each transaction apply runs `aurora-limine-check` and fails with its
-`FAIL` lines and "do not reboot".
+Everything that depends on what Aurora ships reads the pinned publication's
+database, which fspec downloads once, checks with pacman's keyring and keeps in
+`/var/cache/fspec/aurora`: the versions in the plan, what is never removed, and
+which name to install. Before any backend changes anything, removals included,
+apply points `[aurora]`'s `Server` at that release, touching no other byte of
+the file, and puts the same database in `/var/lib/pacman/sync`. pacman would
+otherwise keep its own copy, since `-Sy` skips a database that is not newer.
+Both are journaled first and so undone last: the reinstall that undoes a removal
+runs against the pin too. A `pacman -Syu` by hand is held as well. An install
+refuses to run while the two are not the pin's.
+
+The plan names a pending `linux-aurora`, `aura`, `uboot-aurora` or `mesa-aurora`
+with both versions, and an installed package newer than the pin, which stays.
+`-Syu` does not downgrade, but pacman does downgrade a package it is told to
+install, so such a name is left out of every install, and out of a group too.
+Arch Linux ARM's own repos keep no old versions and stay unpinned.
+
+Aurora's hooks write the boot files and can fail without failing pacman. So
+after each transaction, and after a rollback, apply runs `aurora-limine-check
+--require` and checks the `previous` entry below. A failure stops the apply with
+"do not reboot" and what is wrong, and is not retried.
 
 The kernel package replaces the one before it, and Limine's menu lists installed
 kernels only, so a kernel that does not boot leaves nothing to start. fspec
 therefore keeps one `previous` entry: a writable snapshot of the root,
 `/.snapshots/aurora-previous-1` or `-2`, and `/boot/efi/fspec/previous.efi`, the
 installed kernel image with `rootflags=subvol=` in its `.cmdline` section naming
-that snapshot. It is made while preparing, before `pacman.conf` moves, when none
-exists and again before each `linux-aurora` change. A full ESP, or a running
-kernel that is not the installed one, stops the apply there with nothing
-changed. The new pair is made under other names, read back and compared, and the
-rename of the image switches both, so a failure halfway leaves the old pair.
-Neither name matches `fspec-<generation>`, so pruning and `fspec gc` pass over
-them.
+that snapshot, which in turn holds the image's checksum. It is made while
+preparing, before `pacman.conf` moves, when none works and again before each
+`linux-aurora` change. The new pair is made under other names, read back,
+compared and flushed to disk, and the rename of the image switches both, so a
+failure or power cut halfway leaves a whole pair. fspec deletes only those two
+names, and only when they are subvolumes. Neither matches `fspec-<generation>`,
+so pruning and `fspec gc` pass over them.
+
+Only a system that has started is kept. When the running kernel is not the
+installed one, or the image was rebuilt after the Mac started, apply asks for a
+reboot first. It also stops when the ESP has no room for the copy and for what
+one transaction stages after it: a new Stage 2, and a kernel image up to a
+quarter larger than today's. Nothing has changed at that point.
 
 `aurora-limine-update` writes the menu anew and leaves the entry out. The pacman
 hook `99-fspec-previous.hook`, which sorts after Aurora's own, appends it again
-as the last entry, so `default_entry` stays. A menu, image or snapshot that is
-gone is drift, and apply puts it back. In the snapshot, `/` in `/etc/fstab`
-names the snapshot too, since Aurora builds command lines from that row, and a
-pacman hook stops every transaction: `/boot` is shared, so one would write a
-default entry whose kernel has no modules. For the same reason apply and
-rollback refuse there, and plan works. Installs on GRUB, on Omarchy's own Limine
-menu or on another root filesystem get no entry, and the plan says so when the
-kernel changes. The entry does not cover U-Boot or Stage 2 (`uboot-aurora`,
-`aura`), which start before it.
+as the last entry, so `default_entry` stays. Between the two a power cut leaves
+only the new kernel in the menu until the next apply. A menu, image or snapshot
+that is gone or changed is drift, and apply puts it back. In the snapshot, `/`
+in `/etc/fstab` names the snapshot too, since Aurora builds command lines from
+that row, and a pacman hook stops every transaction: `/boot` is shared, so one
+would write a default entry whose kernel has no modules. For the same reason
+apply and rollback refuse there, and plan works.
+
+An install gets no entry only when fspec finds that something else starts it:
+GRUB, Omarchy's own Limine menu, a root that is not btrfs, or a menu that starts
+the plain kernel, as on an M1 or M2. The plan says so when the kernel changes. A
+partition that is not mounted or a state file that cannot be read fails the
+plan. The entry does not cover U-Boot or Stage 2 (`uboot-aurora`, `aura`), which
+start before it.
 
 Aurora's builds of stock packages carry another name: `mesa-aurora` provides and
 conflicts with `mesa`, and `pacman -S mesa` still picks the stock package. So a
@@ -1661,8 +1683,8 @@ No package of Aurora's repos is ever removed, nor the firmware, boot tools and
 keyrings that come from another repo: the desktop, Mesa and the boot chain all
 come from there, and a name can be in the spec without fspec having installed
 it. `!mesa-aurora` fails the plan, and dropping such a name from the list leaves
-it installed with a line saying so. A failed `pacman -Slq` stops the apply,
-since without that list a stock name would replace Aurora's build.
+it installed with a line saying so. A publication that cannot be read stops the
+apply, since without its list a stock name would replace Aurora's build.
 
 Another platform's kernel or boot chain (`linux`, `linux-asahi`,
 `linux-aarch64`, `m1n1`, `uboot-asahi`) fails the plan when declared, and a

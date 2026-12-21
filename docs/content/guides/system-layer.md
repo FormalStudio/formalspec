@@ -468,22 +468,29 @@ host mbp stays at testing-20261221.8: testing-20261221.10 is out (3h old, linux-
   aurora linux-aurora 7.3.0.aurora1-85 -> 7.3.0.aurora1-86
 ```
 
-Apply points `[aurora]` in `/etc/pacman.conf` at that publication, which holds a `pacman -Syu` you
-run yourself as well. The other repositories are not pinned.
+Before it changes any package, apply points `[aurora]` in `/etc/pacman.conf` at that publication and
+gives pacman its package list, which holds a `pacman -Syu` you run yourself as well. The other
+repositories are not pinned.
 
 To go back to an older publication, write its name in the lock. Apply points pacman at it, but
 leaves newer packages installed and says so in the plan. `sudo pacman -Syuu` downgrades them.
 
-After each change apply runs `aurora-limine-check`. If that fails, the error says
-`do not reboot` and shows what is wrong. Fix it first: the Mac may not start.
+After each change, and after a failed apply is rolled back, apply runs `aurora-limine-check` and
+checks the `previous` entry described below. If either fails, the error says `do not reboot` and
+shows what is wrong. Fix it first: the Mac may not start.
 
 ### Go back to the previous kernel
 
 On an Aurora install that boots through Limine from btrfs, fspec keeps the last system that worked
 as a second boot entry named `previous`: a snapshot of `/` and a copy of its kernel. The first apply
 makes it. Each apply that changes the kernel first replaces it with the system that is running.
-That apply stops before it changes anything when the EFI partition has no room for the copy, or
-when the running kernel is not the installed one. Reboot first in that case.
+That apply stops before it changes a package when the EFI partition has no room for the copy, or
+when what is installed has not started yet: another kernel, or one whose image was rebuilt since the
+last boot. Reboot first in that case. An M1 or M2 gets no such entry, since Limine starts its kernel
+without a unified image, and neither does an install that GRUB or Omarchy starts.
+
+Aurora's own tool writes the menu without this entry, and a pacman hook puts it back right after. A
+power cut between the two leaves only the new kernel in the menu until the next apply.
 
 When a new kernel does not work, start the Mac again and pick `previous` in Limine's menu, which
 shows for 5 seconds. From a system that still runs, choose it for the next boot only:

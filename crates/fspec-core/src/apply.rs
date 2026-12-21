@@ -243,6 +243,18 @@ pub trait Backend: Sync {
         Ok(())
     }
 
+    /// Called with all of this backend's `ops` before any backend changes anything, removals
+    /// included, for what every later step has to run against. Journaled first, so a rollback
+    /// undoes it last.
+    fn open(&self, _cx: &Cx, _ops: &[Op], _journal: &mut Journal) -> Result<()> {
+        Ok(())
+    }
+
+    /// Called on every backend once a failed or interrupted apply has been rolled back.
+    fn rolled_back(&self, _cx: &Cx) -> Result<()> {
+        Ok(())
+    }
+
     /// Make `ops` live. Journal an undo step before each live mutation. Called once with the
     /// removals and once with the adds and updates.
     fn commit(&self, cx: &Cx, ops: &[Op], staging: &Path, journal: &mut Journal) -> Result<Records>;
@@ -429,7 +441,10 @@ pub fn apply_held(
     let dir = cx.state_dir();
     let state_path = dir.join("state.json");
     activity::phase(activity::Phase::Planning, Some(cx.scope));
-    Journal::recover(&dir, cx.runner)?;
+    let recovered = Journal::recover(&dir, cx.runner);
+    if !matches!(recovered, Ok(false)) {
+        after_rollback(cx, backends, recovered.map(drop)).context("undoing an interrupted apply")?;
+    }
     let mut state = State::load(&state_path)?;
     let cx = &Cx { generation: state.generation + 1, ..*cx };
     if cx.scope == Scope::User && attribute::refresh(cx, &mut state, desired)? {
@@ -514,7 +529,7 @@ pub fn apply_held(
     let (records, refreshed) = match result {
         Ok(r) => r,
         Err(e) => {
-            let rollback = journal.rollback(cx.runner);
+            let rollback = after_rollback(cx, backends, journal.rollback(cx.runner));
             remove_any(&staging)?;
             return match rollback {
                 Ok(()) => Err(e.context("apply failed and was rolled back")),
@@ -559,6 +574,14 @@ pub fn apply_held(
     Ok(p)
 }
 
+/// Asks the backends about the system a rollback left, also when some of it failed.
+fn after_rollback(cx: &Cx, backends: &[&dyn Backend], rollback: Result<()>) -> Result<()> {
+    match (rollback, backends.iter().try_for_each(|b| b.rolled_back(cx))) {
+        (Err(r), Err(b)) => Err(r.context(format!("{b:#}"))),
+        (rollback, checked) => rollback.and(checked),
+    }
+}
+
 fn commit_all(
     cx: &Cx,
     by_backend: &[(&dyn Backend, Vec<Op>)],
@@ -568,6 +591,9 @@ fn commit_all(
     let mut records = Records::new();
     let total = by_backend.iter().map(|(_, ops)| ops.len() as u64).sum();
     let mut done = 0;
+    for (b, ops) in by_backend {
+        b.open(cx, ops, journal).with_context(|| format!("opening {}", b.name()))?;
+    }
     for (b, ops) in by_backend.iter().rev() {
         let removals: Vec<Op> = ops.iter().filter(|o| o.is_removal()).cloned().collect();
         if !removals.is_empty() {

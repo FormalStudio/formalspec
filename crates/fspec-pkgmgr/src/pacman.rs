@@ -11,7 +11,7 @@ use fspec_core::runner::Cmd;
 
 use crate::aurora;
 use crate::family::Family;
-use crate::pkgs::{install, live_versions, reinstall_cmds};
+use crate::pkgs::{install, live_versions, reinstall_cmds, transact};
 
 /// Whether `/etc/pacman.conf` is the one `cachyos(march = ...)` writes.
 pub(crate) fn conf_current(cx: &Cx, march: Option<&str>) -> bool {
@@ -79,16 +79,19 @@ pub(crate) fn remove_negated(cx: &Cx, journal: &mut Journal, gone: &[String], ad
         cx.runner.check(&Cmd::new("pacman").args(["-R", "--noconfirm"]).args(&installed))?;
         return aurora::check_boot(cx);
     }
-    if !installed.is_empty() {
-        cx.runner.check(&Cmd::new("pacman").args(["-Rdd", "--noconfirm"]).args(&installed))?;
-    }
-    if let Err(e) = install(cx, Family::Pacman, adds, None) {
-        if !installed.is_empty() {
-            for cmd in reinstall_cmds(cx, Family::Pacman, &installed) {
-                cx.runner.check(&cmd)?;
-            }
+    let replaced = match installed.is_empty() {
+        true => Ok(()),
+        false => {
+            cx.runner.check(&Cmd::new("pacman").args(["-Rdd", "--noconfirm"]).args(&installed))?;
+            aurora::check_boot(cx)
         }
+    };
+    let Err(e) = replaced.and_then(|()| install(cx, Family::Pacman, adds, None)) else { return Ok(()) };
+    if installed.is_empty() {
         return Err(e);
     }
-    Ok(())
+    match transact(cx, Family::Pacman, &reinstall_cmds(cx, Family::Pacman, &installed)) {
+        Ok(()) => Err(e),
+        Err(back) => Err(e.context(format!("putting {} back: {back:#}", installed.join(" ")))),
+    }
 }

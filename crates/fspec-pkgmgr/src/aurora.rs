@@ -2,73 +2,45 @@
 //! provides and conflicts with `mesa`), and `pacman -S mesa` still picks the stock one, which then
 //! conflicts with what the Mac runs on. A declared stock name is Aurora's package here.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::collections::BTreeMap;
+use std::fmt;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use fspec_core::apply::Cx;
-use fspec_core::aurora::{self, PACMAN_CONF, REPO, SUFFIX, WATCHED};
+use fspec_core::aurora::{self, REPO, SUFFIX, WATCHED};
 use fspec_core::journal::Journal;
 use fspec_core::resource::Distro;
 use fspec_core::runner::Cmd;
-use fspec_store::aurora::versions;
 
 use crate::family::Family;
 use crate::pkgs::live_versions;
-use crate::previous;
+use crate::previous::{self, Boot};
+use crate::publication::{Publication, at_pin, conf, pin};
 
 pub(crate) fn here(cx: &Cx) -> bool {
     cx.facts.is_aurora()
 }
 
-fn conf(cx: &Cx) -> Result<String> {
-    let path = cx.paths.system(PACMAN_CONF);
-    fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))
-}
-
-/// The publication `fspec.lock` pins this host to. pacman upgrades the whole system with every
-/// install, so without a pin any apply could change the kernel.
-fn pin<'a>(cx: &'a Cx) -> Result<&'a str> {
-    match cx.lock.aurora.get(&cx.facts.name) {
-        Some(p) => Ok(&p.snapshot),
-        None => bail!("fspec.lock pins no Aurora publication for host {}; run `fspec update`", cx.facts.name),
-    }
-}
-
-/// Whether pacman reads Aurora's packages from the pin.
-fn at_pin(cx: &Cx) -> Result<bool> {
-    Ok(aurora::server(&conf(cx)?) == Some(aurora::snapshot_url(pin(cx)?)))
-}
-
-/// Refuses a `pacman.conf` an upgrade could swap Aurora's packages under. Read again right before
-/// an install, since the files phase runs first and a `file` can have written it.
+/// Refuses to run pacman on anything but the pinned publication. Read again right before an
+/// install, since the files phase runs before it and a `file` can have written `pacman.conf`.
 pub(crate) fn check_conf(cx: &Cx) -> Result<()> {
     aurora::check_conf(&conf(cx)?)?;
-    if !at_pin(cx)? {
-        bail!("[{REPO}] in {PACMAN_CONF} is not at {}, which fspec.lock pins; apply the system scope", pin(cx)?);
+    let publication = Publication::load(cx)?;
+    if !publication.in_place(cx)? {
+        bail!("pacman is not on {}, which fspec.lock pins; apply the system scope", publication.tag);
     }
     Ok(())
 }
 
-/// Points `[aurora]` at the pin, for a hand-run pacman too. Returns whether it moved.
-pub(crate) fn point(cx: &Cx, journal: &mut Journal) -> Result<bool> {
-    if at_pin(cx)? {
-        return Ok(false);
+/// Puts the pinned publication in place, before any package changes. The previous entry has to be
+/// there first: from here on a hand-run pacman takes the new kernel too.
+pub(crate) fn open(cx: &Cx, journal: &mut Journal) -> Result<()> {
+    previous::verify(cx)?;
+    let publication = Publication::load(cx)?;
+    match publication.in_place(cx)? {
+        true => Ok(()),
+        false => publication.place(cx, journal),
     }
-    let path = cx.paths.system(PACMAN_CONF);
-    let text = aurora::pinned_conf(&conf(cx)?, pin(cx)?)?;
-    journal.backup(&path)?;
-    fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
-    // `pacman -Sy` skips a database that is not newer than its own copy, so the copy of a newer
-    // publication would stay. Journaled with pacman.conf, so the two always match.
-    for file in [format!("{REPO}.db"), format!("{REPO}.db.sig")] {
-        let path = cx.paths.system("/var/lib/pacman/sync").join(file);
-        if path.exists() {
-            journal.backup(&path)?;
-            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
-        }
-    }
-    Ok(true)
 }
 
 /// An installed package the pinned publication has at another version.
@@ -85,25 +57,13 @@ struct Moves {
     newer: Vec<Move>,
 }
 
-/// Compares what is installed with the pin. The database pacman last synced answers for a pin it
-/// already reads, unless `fresh`: a `pacman.conf` edited by hand has not been synced yet.
-fn moves(cx: &Cx, fresh: bool) -> Result<Moves> {
-    let pinned = if !fresh && at_pin(cx)? {
-        let out = cx.runner.check(&Cmd::new("pacman").args(["-Sl", REPO]))?;
-        let row = |l: &str| {
-            let mut words = l.split_whitespace().skip(1).map(str::to_string);
-            Some((words.next()?, words.next()?))
-        };
-        out.stdout.lines().filter_map(row).collect()
-    } else {
-        versions(cx.fetch, pin(cx)?)?
-    };
+fn moves(cx: &Cx, publication: &Publication) -> Result<Moves> {
     let installed = cx.runner.check(&Cmd::new("pacman").args(["-Q", "--color", "never"]))?.stdout;
     let mut moves = Moves { up: vec![], newer: vec![] };
     for (name, live) in installed.lines().filter_map(|l| l.split_once(' ')) {
-        let Some(want) = pinned.get(name).filter(|v| *v != live) else { continue };
-        let m = Move { name: name.into(), live: live.into(), pinned: want.clone() };
-        match cx.runner.check(&Cmd::new("vercmp").args([want.as_str(), live]))?.stdout.trim() {
+        let Some(want) = publication.version(name).filter(|v| *v != live) else { continue };
+        let m = Move { name: name.into(), live: live.into(), pinned: want.into() };
+        match cx.runner.check(&Cmd::new("vercmp").args([want, live]))?.stdout.trim() {
             "1" => moves.up.push(m),
             "-1" => moves.newer.push(m),
             other => bail!("vercmp {want} {live} answered `{other}`"),
@@ -114,25 +74,29 @@ fn moves(cx: &Cx, fresh: bool) -> Result<Moves> {
 
 /// Whether an upgrade has something to do that no declared package shows.
 pub(crate) fn behind(cx: &Cx) -> Result<bool> {
-    Ok(!moves(cx, false)?.up.is_empty())
+    Ok(!moves(cx, &Publication::load(cx)?)?.up.is_empty())
 }
 
 pub(crate) fn drift(cx: &Cx) -> Result<Vec<String>> {
-    let mut notes = previous::drift(cx)?;
+    let mut notes = previous::drift(cx).unwrap_or_else(|e| vec![format!("the previous boot entry: {e:#}")]);
     if !at_pin(cx)? {
         notes.push(format!("[{REPO}] is not at {}, which the lock pins", pin(cx)?));
         return Ok(notes);
     }
-    match moves(cx, false)?.up.len() {
+    let publication = Publication::load(cx)?;
+    if !publication.in_place(cx)? {
+        notes.push(format!("pacman's list of Aurora's packages is not the one of {}", publication.tag));
+    }
+    match moves(cx, &publication)?.up.len() {
         0 => {}
-        n => notes.push(format!("{n} package(s) of Aurora's repo are older than in {}", pin(cx)?)),
+        n => notes.push(format!("{n} package(s) of Aurora's repo are older than in {}", publication.tag)),
     }
     Ok(notes)
 }
 
 /// Keeps the running system bootable, ahead of everything that lets the kernel move.
 pub(crate) fn keep_previous(cx: &Cx) -> Result<()> {
-    let kernel = moves(cx, true)?.up.iter().any(|m| m.name == KERNEL);
+    let kernel = moves(cx, &Publication::load(cx)?)?.up.iter().any(|m| m.name == KERNEL);
     previous::ensure(cx, kernel)
 }
 
@@ -143,7 +107,7 @@ pub fn lines(cx: &Cx) -> Vec<String> {
     if aurora::on_previous(&cx.paths.root) {
         return vec!["this is the previous system; apply is refused here".into()];
     }
-    let moves = match moves(cx, false) {
+    let moves = match Publication::load(cx).and_then(|p| moves(cx, &p)) {
         Ok(m) => m,
         Err(e) => return vec![format!("cannot compare the installed packages with {pin}: {e:#}")],
     };
@@ -151,7 +115,7 @@ pub fn lines(cx: &Cx) -> Vec<String> {
     let mut out: Vec<String> =
         moves.up.iter().filter(watched).map(|m| format!("{} {} -> {}", m.name, m.live, m.pinned)).collect();
     if moves.up.iter().any(|m| m.name == KERNEL)
-        && let Ok(Some(why)) = previous::unsupported(cx)
+        && let Ok(Boot::Limine(why) | Boot::Other(why)) = previous::boot(cx)
     {
         out.push(format!("this kernel is not kept as a previous boot entry: {why}"));
     }
@@ -165,17 +129,6 @@ pub fn lines(cx: &Cx) -> Vec<String> {
     out
 }
 
-/// Fails when the kernel would move with a package install that no drift announced, which is so
-/// after a `pacman.conf` edited by hand: pacman's database is then another publication's, and no
-/// previous entry was made.
-pub(crate) fn check_synced(cx: &Cx) -> Result<()> {
-    let moved = |fresh| -> Result<bool> { Ok(moves(cx, fresh)?.up.iter().any(|m| m.name == KERNEL)) };
-    if at_pin(cx)? && moved(true)? && !moved(false)? {
-        bail!("pacman's database is not the one of {}; run `sudo pacman -Syy` and apply again", pin(cx)?);
-    }
-    Ok(())
-}
-
 /// Upgrades to the pin without installing anything new.
 pub(crate) fn upgrade(cx: &Cx) -> Result<()> {
     check_conf(cx)?;
@@ -186,13 +139,34 @@ pub(crate) fn upgrade(cx: &Cx) -> Result<()> {
 const KERNEL: &str = "linux-aurora";
 const LIMINE_CHECK: &str = "/usr/bin/aurora-limine-check";
 
-/// Runs Aurora's own check of what the Mac boots next, after a transaction. Its hooks can fail
-/// without failing pacman.
+/// This Mac may not start. No retry of the packages makes that go away, so it is its own type.
+#[derive(Debug)]
+pub(crate) struct BootFailure(String);
+
+impl fmt::Display for BootFailure {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "do not reboot: the packages changed, and {}", self.0)
+    }
+}
+
+impl std::error::Error for BootFailure {}
+
+/// Checks what the Mac boots next, and that the previous entry still starts, after every
+/// transaction: Aurora's hooks write both and can fail without failing pacman.
 pub(crate) fn check_boot(cx: &Cx) -> Result<()> {
-    if !here(cx) || !cx.paths.system(LIMINE_CHECK).exists() {
+    if !here(cx) {
         return Ok(());
     }
-    let out = cx.runner.run(&Cmd::new(LIMINE_CHECK))?;
+    let checked = previous::boot(cx).and_then(|boot| match boot {
+        Boot::Other(_) => Ok(()),
+        Boot::Kept | Boot::Limine(_) => limine_check(cx).and_then(|()| previous::verify(cx)),
+    });
+    checked.map_err(|e| BootFailure(format!("{e:#}")).into())
+}
+
+/// Aurora's own check. `--require` fails an install it would otherwise skip as not Limine's.
+pub(crate) fn limine_check(cx: &Cx) -> Result<()> {
+    let out = cx.runner.run(&Cmd::new(LIMINE_CHECK).arg("--require"))?;
     if out.status == 0 {
         return Ok(());
     }
@@ -200,14 +174,14 @@ pub(crate) fn check_boot(cx: &Cx) -> Result<()> {
     if failed.is_empty() {
         failed = out.stderr.lines().collect();
     }
-    bail!(
-        "do not reboot: the packages changed, and {LIMINE_CHECK} says this Mac would not boot them:\n  {}",
-        failed.join("\n  ")
-    )
+    bail!("{LIMINE_CHECK} says this Mac would not boot what is installed:\n  {}", failed.join("\n  "))
 }
 
 pub(crate) fn check(cx: &Cx, d: &Distro) -> Result<()> {
     aurora::pinned_conf(&conf(cx)?, pin(cx)?)?;
+    if !aurora::on_previous(&cx.paths.root) {
+        previous::boot(cx)?;
+    }
     if !d.kernel_args.is_empty() {
         bail!(
             "distro: kernel_args are not for Aurora Silicon, whose kernel command line is built into the image its \
@@ -222,8 +196,8 @@ pub(crate) fn check(cx: &Cx, d: &Distro) -> Result<()> {
     if installed.is_empty() {
         return Ok(());
     }
-    let ours = repo_names(cx)?;
-    match installed.keys().find(|n| ours.contains(*n)) {
+    let ours = Publication::load(cx)?;
+    match installed.keys().find(|n| ours.has(n)) {
         Some(name) => bail!("`!{name}` would remove a package of Aurora's repo, which fspec never does; leave it out"),
         None => Ok(()),
     }
@@ -235,8 +209,8 @@ pub(crate) fn removable(cx: &Cx, installed: Vec<String>) -> Result<Vec<String>> 
     if !here(cx) || installed.is_empty() {
         return Ok(installed);
     }
-    let ours = repo_names(cx)?;
-    let (kept, gone): (Vec<_>, Vec<_>) = installed.into_iter().partition(|n| aurora::protected(n) || ours.contains(n));
+    let ours = Publication::load(cx)?;
+    let (kept, gone): (Vec<_>, Vec<_>) = installed.into_iter().partition(|n| aurora::protected(n) || ours.has(n));
     for name in kept {
         match aurora::protected(&name) {
             true => eprintln!("fspec: keeping {name}: this Mac boots, updates or protects its speakers with it"),
@@ -244,13 +218,6 @@ pub(crate) fn removable(cx: &Cx, installed: Vec<String>) -> Result<Vec<String>> 
         }
     }
     Ok(gone)
-}
-
-/// Every package name in Aurora's repo. Without that list a stock name would replace Aurora's
-/// build, so a query that fails is an error.
-fn repo_names(cx: &Cx) -> Result<BTreeSet<String>> {
-    let out = cx.runner.check(&Cmd::new("pacman").arg("-Slq").arg(REPO))?;
-    Ok(out.stdout.split_whitespace().map(str::to_string).collect())
 }
 
 /// The names of `missing` that one of Aurora's installed packages provides, each with that
@@ -265,36 +232,47 @@ pub(crate) fn stand_ins(cx: &Cx, missing: &[String]) -> Result<BTreeMap<String, 
         if by == name {
             continue;
         }
-        let ours: &BTreeSet<String> = match &ours {
-            Some(names) => names,
-            None => ours.insert(repo_names(cx)?),
+        let ours: &Publication = match &ours {
+            Some(publication) => publication,
+            None => ours.insert(Publication::load(cx)?),
         };
-        if ours.contains(by) {
+        if ours.has(by) {
             found.insert(name.clone(), version.to_string());
         }
     }
     Ok(found)
 }
 
-/// `names` as pacman should install them: without those Aurora's packages already provide, and
-/// Aurora's build of a name that has one.
+/// `names` as pacman should install them: Aurora's build of a name that has one, without those
+/// Aurora's packages already provide, and without the ones installed newer than the pin. pacman
+/// downgrades a package it is told to install, though an upgrade leaves it alone.
 pub(crate) fn targets(cx: &Cx, names: &[String]) -> Result<Vec<String>> {
     let provided = stand_ins(cx, names)?;
     let names: Vec<&String> = names.iter().filter(|n| !provided.contains_key(*n)).collect();
     if names.is_empty() {
         return Ok(vec![]);
     }
-    let ours = repo_names(cx)?;
-    Ok(names
-        .into_iter()
-        .map(|n| match format!("{n}{SUFFIX}") {
-            build if !ours.contains(n) && ours.contains(&build) => build,
-            _ => n.clone(),
-        })
-        .collect())
+    let ours = Publication::load(cx)?;
+    let newer: Vec<String> = moves(cx, &ours)?.newer.into_iter().map(|m| m.name).collect();
+    let newer = |n: &str| newer.iter().any(|m| m == n);
+    let mut targets = Vec::new();
+    for name in names {
+        // pacman also takes `aurora/mesa-aurora` and `mesa-aurora=1:27.0-1`.
+        let bare = name.rsplit('/').next().unwrap_or(name).split(['=', '<', '>']).next().unwrap_or(name);
+        let build = format!("{bare}{SUFFIX}");
+        let group = if ours.has(bare) { vec![] } else { ours.group(bare) };
+        if group.iter().any(|n| newer(n)) {
+            targets.extend(group.into_iter().filter(|n| !newer(n)).map(str::to_string));
+        } else if !ours.has(bare) && ours.has(&build) {
+            targets.extend((!newer(&build)).then_some(build));
+        } else if !newer(bare) {
+            targets.push(name.clone());
+        }
+    }
+    Ok(targets)
 }
 
-/// Fails before anything changes when installing `names` would pull in another platform's kernel
+/// Fails before any package changes when installing `names` would pull in another platform's kernel
 /// or boot chain as a dependency. A dry run pacman itself cannot finish says nothing here: the
 /// install reports that.
 pub(crate) fn check_adds(cx: &Cx, names: &[String]) -> Result<()> {

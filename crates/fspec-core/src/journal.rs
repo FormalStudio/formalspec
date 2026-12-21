@@ -172,14 +172,16 @@ fn undo(step: &Undo, runner: &dyn Runner) -> Result<()> {
             if let Some(b) = backup.as_ref().filter(|b| fs::symlink_metadata(b).is_err()) {
                 bail!("not restoring {}: its backup {} is missing", path.display(), b.display());
             }
-            remove_any(path)?;
-            if let Some(b) = backup {
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
+            let is_file = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+            match backup {
+                Some(b) if is_file(b) && is_file(path) => restore_file(b, path),
+                Some(b) => {
+                    remove_any(path)?;
+                    copy_any(b, path)
                 }
-                copy_any(b, path).with_context(|| format!("restoring {}", path.display()))?;
+                None => remove_any(path),
             }
-            Ok(())
+            .with_context(|| format!("restoring {}", path.display()))
         }
         Undo::Move { from, to } => {
             if fs::symlink_metadata(from).is_ok() {
@@ -189,6 +191,18 @@ fn undo(step: &Undo, runner: &dyn Runner) -> Result<()> {
         }
         Undo::Run { cmd } | Undo::Late { cmd } => runner.check(cmd).map(drop),
     }
+}
+
+/// Puts a file back with a rename, so that a crash in a rollback leaves one of the two: without an
+/// `/etc/pacman.conf` a Mac no longer passes for the host whose journal would restore it.
+fn restore_file(backup: &Path, path: &Path) -> Result<()> {
+    let name = path.file_name().context("path has no file name")?.to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.fspec-undo"));
+    remove_any(&tmp)?;
+    copy_any(backup, &tmp)?;
+    fs::File::open(&tmp)?.sync_all()?;
+    fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 /// Rename `from` to `to`, copying across filesystems when a rename cannot.
@@ -223,6 +237,10 @@ pub fn copy_any(from: &Path, to: &Path) -> Result<()> {
         fs::set_permissions(to, meta.permissions())?;
     } else if meta.is_file() {
         fs::copy(from, to)?;
+        // pacman downloads a database again only when the server's is newer than its own copy.
+        // Best effort: a copy without write permission takes no new time.
+        let times = fs::FileTimes::new().set_modified(meta.modified()?);
+        let _ = fs::File::options().write(true).open(to).and_then(|f| f.set_times(times));
     }
     // FIFOs and sockets, like the `supervise/` pipes in a running runit or s6 service directory,
     // belong to the supervisor, which recreates them.
@@ -243,6 +261,23 @@ pub fn remove_any(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::runner::RecordingRunner;
+
+    #[test]
+    fn a_restored_file_replaces_the_new_one_whole_and_keeps_its_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, new) = (dir.path().join("pacman.conf"), dir.path().join("new"));
+        fs::write(&path, "old").unwrap();
+        let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::File::options().write(true).open(&path).unwrap().set_modified(then).unwrap();
+        let mut j = Journal::begin(&dir.path().join("state"), 1).unwrap();
+        j.backup(&path).unwrap();
+        fs::write(&path, "new").unwrap();
+        fs::hard_link(&path, &new).unwrap();
+        j.rollback(&RecordingRunner::default()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+        assert_eq!(fs::read_to_string(&new).unwrap(), "new");
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), then);
+    }
 
     #[test]
     fn rollback_restores_files_and_runs_commands() {

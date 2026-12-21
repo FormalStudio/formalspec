@@ -13,6 +13,7 @@ mod managers;
 mod pacman;
 mod pkgs;
 mod previous;
+mod publication;
 #[cfg(test)]
 mod tests;
 mod uki;
@@ -31,6 +32,14 @@ pub use brew::BrewBackend;
 pub use distro::DistroBackend;
 pub use flatpak::FlatpakBackend;
 pub use managers::{AptBackend, DnfBackend, MossBackend, PacmanBackend, XbpsBackend, ZypperBackend};
+
+/// Between two steps of a change that has to survive a stop at any point: tests stop here.
+#[cfg(not(test))]
+fn step() -> Result<()> {
+    Ok(())
+}
+#[cfg(test)]
+use tests::mac::step;
 
 fn pkg(r: &Resource) -> Result<&Pkg> {
     match r {

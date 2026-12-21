@@ -1,8 +1,9 @@
 //! Advisory locks that agents and people running fspec at once queue on. The holder writes who it
 //! is into the lock file, so a waiter can say what it is waiting for.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{Read, Seek, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -113,6 +114,26 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::rename(&tmp, path).with_context(|| format!("renaming {} into place", tmp.display()))
 }
 
+/// [`write_atomic`] for a file the system cannot do without: on disk before it takes the place of
+/// the old one, whose permissions it keeps.
+pub fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().context("path has no parent")?;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let name = path.file_name().context("path has no file name")?.to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let mode = fs::metadata(path).map_or(0o644, |m| m.permissions().mode() & 0o7777);
+    let written = File::create(&tmp).and_then(|mut f| {
+        f.write_all(bytes)?;
+        f.set_permissions(fs::Permissions::from_mode(mode))?;
+        f.sync_all()
+    });
+    if let Err(e) = written.and_then(|()| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("replacing {}", path.display()));
+    }
+    File::open(dir)?.sync_all().with_context(|| format!("syncing {}", dir.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,6 +163,20 @@ mod tests {
         assert!(!waiter.is_finished());
         drop(first);
         assert!(waiter.join().unwrap().unwrap());
+    }
+
+    #[test]
+    fn a_synced_write_never_opens_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, old) = (dir.path().join("pacman.conf"), dir.path().join("old"));
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        // The old inode under a second name: a write into it, torn or not, would show here.
+        fs::hard_link(&path, &old).unwrap();
+        write_synced(&path, b"new").unwrap();
+        assert_eq!((fs::read(&path).unwrap(), fs::read(&old).unwrap()), (b"new".to_vec(), b"old".to_vec()));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

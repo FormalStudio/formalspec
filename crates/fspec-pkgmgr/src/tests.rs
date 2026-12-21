@@ -12,7 +12,7 @@ use fspec_core::{Paths, State};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-mod previous;
+pub(crate) mod mac;
 
 use crate::{
     AptBackend, AtollBackend, BrewBackend, DistroBackend, DnfBackend, FlatpakBackend, MossBackend, PacmanBackend,
@@ -2241,31 +2241,45 @@ fn aurora_res(packages: &[&str]) -> Desired {
     d
 }
 
-/// Pins the host to a publication with `packages` (`linux-aurora-7.3-86`).
-fn pin_aurora(w: &mut World, tag: &str, packages: &[&str]) {
+/// The pacman database of `packages` (`linux-aurora-7.3-86`), each with its `desc`.
+fn aurora_db_with(packages: &[(&str, &str)]) -> Vec<u8> {
     let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     let mut tar = tar::Builder::new(gz);
-    for dir in packages {
+    for (dir, desc) in packages {
         let mut h = tar::Header::new_gnu();
-        h.set_size(0);
-        tar.append_data(&mut h, format!("{dir}/desc"), &b""[..]).unwrap();
+        h.set_size(desc.len() as u64);
+        tar.append_data(&mut h, format!("{dir}/desc"), desc.as_bytes()).unwrap();
     }
-    let db = tar.into_inner().unwrap().finish().unwrap();
-    w.lock.aurora.insert("h".into(), LockedAurora { snapshot: tag.into() });
-    w.fetch = std::mem::take(&mut w.fetch).with(&format!("{}/aurora.db", fspec_core::aurora::snapshot_url(tag)), db);
+    tar.into_inner().unwrap().finish().unwrap()
 }
 
-/// A Mac on Aurora Silicon with Aurora's Mesa, on the `pacman.conf` Aurora ships.
+fn aurora_db(packages: &[&str]) -> Vec<u8> {
+    aurora_db_with(&packages.iter().map(|p| (*p, "")).collect::<Vec<_>>())
+}
+
+/// A Mac on Aurora Silicon that GRUB starts, with Aurora's Mesa, on the `pacman.conf` Aurora ships.
 fn aurora() -> World {
     let Resource::Distro(d) = aurora_res(&[]).resource else { unreachable!() };
     let mut w = World::new("aarch64-linux", Some(System::Distro(d)));
-    fs::create_dir_all(w.paths.root.join("etc")).unwrap();
-    fs::write(w.paths.root.join("etc/pacman.conf"), AURORA_CONF).unwrap();
-    pin_aurora(&mut w, "testing-20261221.8", &["linux-aurora-7.3-85"]);
+    let files = [
+        ("/etc/pacman.conf", AURORA_CONF),
+        ("/etc/fstab", ""),
+        ("/boot/grub/grub.cfg", ""),
+        ("/boot/efi/EFI/BOOT/BOOTAA64.EFI", ""),
+    ];
+    for (path, body) in files {
+        let path = w.paths.system(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+    let url = format!("{}/aurora.db", fspec_core::aurora::snapshot_url("testing-20261221.8"));
+    let packages = ["aura-1-1", "firefox-1-1", "linux-aurora-7.3-85", "mesa-aurora-1:27.0-1", "upower-aurora-1.91-8"];
+    w.fetch = std::mem::take(&mut w.fetch).with(&url, aurora_db(&packages)).with(&format!("{url}.sig"), "");
+    w.lock.aurora.insert("h".into(), LockedAurora { snapshot: "testing-20261221.8".into() });
     w.answer("pacman -Q", 1, "");
     w.answer("pacman -Q mesa", 0, "mesa-aurora 1:27.0-1\n");
     w.answer("pacman -Q --color never", 0, "");
-    w.answer("pacman -Slq aurora", 0, "aura\nfirefox\nlinux-aurora\nmesa-aurora\nupower-aurora\n");
+    w.answer("findmnt -no FSTYPE --mountpoint", 0, "vfat\n");
     w
 }
 
@@ -2299,7 +2313,7 @@ fn aurora_never_installs_a_locked_file_beside_a_newer_system() {
     let file =
         Artifact { url: Some("https://m/htop-1.pkg.tar.zst".into()), hash: Some(sri(b"x")), ..Default::default() };
     w.lock.upsert(locked("htop", "pacman:", Some("1"), &[("aarch64-linux", file)]));
-    w.apply(Scope::System, &[pkg("htop", json!({"kind": "pacman"}), "pinned")]).unwrap();
+    w.apply(Scope::System, &[aurora_res(&[]), pkg("htop", json!({"kind": "pacman"}), "pinned")]).unwrap();
     assert_eq!(pacman_changes(&w), ["pacman -Syu --noconfirm --needed --overwrite /etc/* htop"]);
 }
 
@@ -2402,22 +2416,15 @@ fn aurora_never_removes_a_package_of_its_repo() {
 }
 
 #[test]
-fn aurora_installs_no_stock_name_when_its_repo_cannot_be_listed() {
-    let w = aurora();
-    w.answer("pacman -Q mesa", 1, "");
-    w.answer("pacman -Slq aurora", 1, "");
+fn aurora_installs_no_stock_name_without_its_publication() {
+    let mut w = aurora();
+    w.fetch = MapFetch::default();
     let err = w.apply(Scope::System, &[aurora_res(&["mesa"])]).unwrap_err();
-    assert!(format!("{err:#}").contains("pacman -Slq aurora"), "{err:#}");
+    assert!(format!("{err:#}").contains("testing-20261221.8/aurora.db"), "{err:#}");
     assert_eq!(pacman_changes(&w), Vec::<String>::new());
 }
 
 const NEXT: &str = "testing-20261221.10";
-
-/// Moves the lock to the publication [`NEXT`] with `packages`, where `installed` is live.
-fn move_pin(w: &mut World, packages: &[&str], installed: &str) {
-    pin_aurora(w, NEXT, packages);
-    w.answer("pacman -Q --color never", 0, installed);
-}
 
 const UPGRADE: &str = "pacman -Syu --noconfirm --needed --overwrite /etc/*";
 
@@ -2427,61 +2434,4 @@ fn an_aurora_host_without_a_pin_fails_the_plan() {
     w.lock.aurora.clear();
     let plan = w.plan(Scope::System, &[aurora_res(&[])]).unwrap();
     assert!(plan.unsupported[0].contains("pins no Aurora publication for host h; run `fspec update`"), "{plan}");
-}
-
-#[test]
-fn moving_the_aurora_pin_points_pacman_at_it_and_names_the_kernel() {
-    let mut w = aurora();
-    w.apply(Scope::System, &[aurora_res(&[])]).unwrap();
-    assert!(w.plan(Scope::System, &[aurora_res(&[])]).unwrap().changes.is_empty());
-    let installed = "aura 1.0-2\nlinux-aurora 7.3-85\nhtop 3.4-1\nupower-aurora 1.90-1\n";
-    move_pin(&mut w, &["aura-1.0-2", "linux-aurora-7.3-86", "upower-aurora-1.91-1"], installed);
-    w.answer("vercmp", 0, "1\n");
-    let plan = w.plan(Scope::System, &[aurora_res(&[])]).unwrap();
-    assert!(plan.to_string().contains("which the lock pins"), "{plan}");
-    let lines = crate::aurora_lines(&w.cx(Scope::System));
-    assert_eq!(lines[0], "linux-aurora 7.3-85 -> 7.3-86");
-    assert_eq!(lines[2], format!("1 other package(s) move to {NEXT}"));
-
-    w.take();
-    // pacman keeps its copy of a newer publication's database unless it is gone.
-    let db = w.paths.system("/var/lib/pacman/sync/aurora.db");
-    fs::create_dir_all(db.parent().unwrap()).unwrap();
-    fs::write(&db, "synced").unwrap();
-    w.answer("pacman -Syu", 1, "");
-    w.apply(Scope::System, &[aurora_res(&[])]).unwrap_err();
-    assert_eq!(fs::read_to_string(w.paths.system("/etc/pacman.conf")).unwrap(), AURORA_CONF);
-    assert_eq!(fs::read_to_string(&db).unwrap(), "synced");
-    w.answer("pacman -Syu", 0, "");
-    w.take();
-    w.apply(Scope::System, &[aurora_res(&[])]).unwrap();
-    assert!(!db.exists());
-    assert_eq!(pacman_changes(&w), [UPGRADE]);
-    let conf = fs::read_to_string(w.paths.system("/etc/pacman.conf")).unwrap();
-    assert_eq!(conf, AURORA_CONF.replace("testing-20261221.8", NEXT));
-}
-
-#[test]
-fn an_aurora_package_newer_than_the_pin_is_named_and_stays() {
-    let mut w = aurora();
-    fs::write(w.paths.system("/etc/pacman.conf"), AURORA_CONF.replace("testing-20261221.8", NEXT)).unwrap();
-    move_pin(&mut w, &["linux-aurora-7.3-85"], "linux-aurora 7.3-86\n");
-    w.answer("pacman -Sl aurora", 0, "aurora linux-aurora 7.3-85 [installed: 7.3-86]\n");
-    w.answer("vercmp 7.3-85 7.3-86", 0, "-1\n");
-    let lines = crate::aurora_lines(&w.cx(Scope::System));
-    assert_eq!(lines, [format!("linux-aurora 7.3-86 is newer than 7.3-85 in {NEXT} and stays")]);
-    w.apply(Scope::System, &[aurora_res(&[])]).unwrap();
-    assert_eq!(pacman_changes(&w), Vec::<String>::new());
-}
-
-#[test]
-fn an_apply_says_do_not_reboot_when_auroras_boot_check_fails() {
-    let w = aurora();
-    let check = w.paths.system("/usr/bin/aurora-limine-check");
-    fs::create_dir_all(check.parent().unwrap()).unwrap();
-    fs::write(check, "").unwrap();
-    w.apply(Scope::System, &[aurora_res(&["htop"])]).unwrap();
-    w.answer("/usr/bin/aurora-limine-check", 1, "ok: state native\nFAIL: .linux differs: stale UKI\n");
-    let err = format!("{:#}", w.apply(Scope::System, &[aurora_res(&["btop"])]).unwrap_err());
-    assert!(err.contains("do not reboot") && err.contains("\n  FAIL: .linux differs") && !err.contains("ok:"), "{err}");
 }
