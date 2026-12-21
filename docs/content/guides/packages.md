@@ -278,6 +278,9 @@ host that applies a package the lock has no artifact for fails with
 `pkg <name> has no artifact for <platform> in fspec.lock, run fspec update`. The
 [lock file reference](../reference/lock-file.md) describes every field.
 
+On a Mac with Aurora Silicon, a package without an ARM build gets its x86_64 one, run by an
+emulator. See [Programs without an ARM build](system-layer.md#programs-without-an-arm-build).
+
 ### Pin a version
 
 `version` locks an exact upstream version instead of the newest:
@@ -504,4 +507,6 @@ repository fails saying ``a private repository? set GITHUB_TOKEN or run `gh auth
 | `? no backend applies pkg:<name> on <host> (...)` | The source does not exist on this host: a distro source of another distro, `brew` on Linux, `flatpak` on macOS. Give the host another source |
 | `? pkg:<name>: share links into /usr/local/share, which only Linux searches` | `share` on a macOS host. `apps` and `etc` fail the same way on the platform that lacks them |
 | `` bins: `<name>` not among its executables (...) `` | A name in `bins` is not an executable the package ships. The message lists the ones it found |
+| `cannot tell whether <url> exists; fex = True takes the x86_64 build without asking` | On Aurora Silicon, the server refused the request for an ARM build. Try again, or set `fex = True` on the package if there is none |
+| `pkg:<name> has fex = <value>, which fspec.lock does not follow yet, run fspec update` | You changed `fex` and did not update the lock |
 | `it has no executables to link, no share and no apps` | The package is data only. Add `share` (Linux) or `apps` (macOS) to say where it goes |

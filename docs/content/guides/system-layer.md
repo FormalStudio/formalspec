@@ -434,6 +434,36 @@ installer first; `fspec switch`, `fspec forget`, `fspec disk` and the fspec inst
 An apply can upgrade the kernel, as any `pacman -Syu` can. Reboot before you load a module the
 running kernel has not loaded yet.
 
+### Programs without an ARM build
+
+A package whose upstream has no ARM build runs its x86_64 one under FEX, Aurora's x86 emulator.
+You declare nothing for it: `fspec update` looks for an ARM build first, and names each package that
+has none:
+
+```console
+$ fspec update
++ nixfmt 1.5.0, x86_64 under FEX: nixfmt is x86_64, and github:NixOS/nixfmt has no ARM build of it
+```
+
+`fspec plan` and `fspec apply` repeat the reason. When a later release has an ARM build, the next
+`fspec update` moves the package to it. This works for `aqua`, `github`, `url`, `cargo` and `flatpak`
+packages. `pkg(..., fex = True)` takes the x86_64 build even when there is an ARM one, and
+`fex = False` fails the update instead of taking it.
+
+fspec adds FEX and the packages it needs to the host's distro packages, and leaves them installed
+when no package needs them any more.
+
+- **Start these programs from `/opt/fspec/current/bin`.** FEX needs 4 KiB memory pages, and the
+  command there is a launcher that provides them. A path under `/opt/fspec/current/pkgs/<name>/`
+  skips the launcher, and the program fails. Copying the command copies the launcher, not the
+  program.
+- **AppImages** unpack themselves into a temporary directory at each start, because an AppImage
+  cannot mount itself with 4 KiB pages. One that updates itself cannot replace its copy in the store.
+- **Not under FEX:** system services and timers, `etc` links, setuid programs, kernel modules and npm
+  packages without arm64 support. User services work.
+- **The AUR.** fspec does not build AUR packages. Declare the program's own release with `github(...)`
+  or `url(...)`.
+
 ## AerynOS
 
 On AerynOS, `aerynos(packages = [...])` and `pkg(..., source = moss())` run `moss install` and

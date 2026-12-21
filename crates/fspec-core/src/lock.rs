@@ -128,6 +128,13 @@ pub struct Artifact {
     /// line each, as uv compiles them for all platforms.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requirements: Vec<String>,
+    /// What an Aurora Silicon host's linked programs were built for, read from the file itself:
+    /// `aarch64`, `x86_64`, or `none` for scripts and data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elf: Option<String>,
+    /// Why this artifact runs under FEX.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fex: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -140,6 +147,15 @@ pub struct LockedSystem {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct LockedZypper {
     pub snapshot: String,
+}
+
+impl LockedPkg {
+    /// What the host of `facts` installs: its platform's artifact, on Aurora the one that runs
+    /// under FEX first, else the platform-independent one.
+    pub fn artifact(&self, facts: &crate::Facts) -> Option<&Artifact> {
+        let fex = facts.is_aurora().then(|| self.artifacts.get(crate::fex::KEY)).flatten();
+        fex.or_else(|| self.artifacts.get(&facts.platform())).or_else(|| self.artifacts.get("any"))
+    }
 }
 
 impl Lock {

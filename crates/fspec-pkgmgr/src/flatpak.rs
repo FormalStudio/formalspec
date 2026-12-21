@@ -3,6 +3,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use fspec_core::apply::{Backend, Cx, Op, Phase, Records};
 use fspec_core::facts::Os;
+use fspec_core::fex;
 use fspec_core::journal::{Journal, Undo};
 use fspec_core::resource::{Pkg, PkgMode, Resource, Source};
 use fspec_core::runner::Cmd;
@@ -31,8 +32,28 @@ fn app(p: &Pkg) -> Result<App> {
     Ok(App { id: id.clone().unwrap_or_else(|| p.name.clone()), remote: remote.clone(), repo: repo.clone() })
 }
 
+/// The commit to pin. On Aurora `any` is an x86_64 host's, which the ARM ref does not have.
 fn locked_commit(cx: &Cx, p: &Pkg) -> Result<Option<String>> {
-    Ok(locked(cx, p)?.and_then(|l| l.artifacts.get("any")).and_then(|a| a.commit.clone()))
+    let Some(l) = locked(cx, p)? else { return Ok(None) };
+    let ours = match cx.facts.is_aurora() {
+        true => l.artifacts.get(fex::KEY).or_else(|| l.artifacts.get(&cx.facts.platform())),
+        false => l.artifacts.get("any"),
+    };
+    Ok(ours.and_then(|a| a.commit.clone()))
+}
+
+/// The app as this host installs it: the x86_64 ref when the lock runs it under FEX.
+fn here(cx: &Cx, p: &Pkg) -> Result<App> {
+    let a = app(p)?;
+    let fex = cx.facts.is_aurora() && locked(cx, p)?.is_some_and(|l| l.artifacts.contains_key(fex::KEY));
+    let id = if fex && !a.id.contains('/') { format!("{}/x86_64/stable", a.id) } else { a.id };
+    Ok(App { id, ..a })
+}
+
+/// The app a record is about, under the ref it was installed with.
+fn installed(e: &Entry) -> Result<App> {
+    let a = app(pkg(&e.resource)?)?;
+    Ok(App { id: text(&e.record, "id").unwrap_or(a.id), ..a })
 }
 
 fn want(cx: &Cx, p: &Pkg) -> Result<Want> {
@@ -40,7 +61,7 @@ fn want(cx: &Cx, p: &Pkg) -> Result<Want> {
         PkgMode::Pinned => locked_commit(cx, p)?,
         PkgMode::SelfManaged => None,
     };
-    Ok(Want { app: app(p)?, pin })
+    Ok(Want { app: here(cx, p)?, pin })
 }
 
 fn install_cmd(a: &App) -> Cmd {
@@ -146,7 +167,7 @@ impl Backend for FlatpakBackend {
         if p.mode != PkgMode::Pinned {
             return Ok(gl.collect());
         }
-        let a = app(p)?;
+        let a = installed(entry)?;
         let output = cx.runner.run(&Cmd::new("flatpak").args(["info", "--system", "--show-commit"]).arg(&a.id))?;
         if output.status != 0 {
             return Ok(vec![format!("{} is not installed", a.id)]);
@@ -171,7 +192,7 @@ impl Backend for FlatpakBackend {
         let mut records = Records::new();
         for op in ops {
             let had = match &op.current {
-                Some(e) => Some((app(pkg(&e.resource)?)?, text(&e.record, "commit"))),
+                Some(e) => Some((installed(e)?, text(&e.record, "commit"))),
                 None => None,
             };
             let Some(d) = &op.desired else {

@@ -21,9 +21,10 @@ use fspec_core::apply::{apply_held, desired_from_generation, lock_scope, plan_sc
 use fspec_core::engine;
 use fspec_core::facts::{Facts, local_hostname};
 use fspec_core::fetch::LiveFetch;
+use fspec_core::fex;
 use fspec_core::resource::{Pkg, Source, System};
 use fspec_core::runner::{Cmd, LiveRunner, LogRunner, Runner};
-use fspec_core::{Cx, Host, Lock, Paths, Plan, Resource, Scope, State};
+use fspec_core::{Cx, Desired, Host, Lock, Paths, Plan, Resource, Scope, State};
 use fspec_remote::{Planned, Probe, Remote, Target};
 
 #[derive(Parser)]
@@ -1869,7 +1870,7 @@ fn plan_local(paths: &Paths, pinned: &Pinned, host: &Host, scope: Option<ScopeAr
     let scopes: Vec<Scope> = scope.map(|s| vec![s.into()]).unwrap_or(SCOPES.to_vec());
     let me = account(paths)?;
     stranger(host, &me, &scopes);
-    let desired = engine::unless_unlocked(host.desired_for(&me), &env.lock);
+    let desired = env.desired(host, &me);
     let mut plans = Vec::new();
     for scope in scopes {
         // The system scope reads root-only files (sudoers drop-ins, the ESP), as apply writes them.
@@ -1879,7 +1880,10 @@ fn plan_local(paths: &Paths, pinned: &Pinned, host: &Host, scope: Option<ScopeAr
             continue;
         }
         let state = State::load(&state_dir(paths, scope).join("state.json"))?;
-        plans.push(plan_scope(&env.cx(scope, &state), &backends::all(), &desired, &state)?);
+        let mut plan = plan_scope(&env.cx(scope, &state), &backends::all(), &desired, &state)?;
+        plan.unsupported.extend(env.fex_refused(scope, &desired));
+        plan.fex = env.fex_lines(scope, &desired);
+        plans.push(plan);
     }
     if scope.is_none() {
         plans.push(plan_others(paths, pinned, host)?);
@@ -1906,7 +1910,7 @@ fn plan_others(paths: &Paths, pinned: &Pinned, host: &Host) -> Result<Plan> {
 
 /// [`plan_others`] for the account `me`, as root or where no pass needs it.
 fn plan_others_as(paths: &Paths, pinned: &Pinned, host: &Host, me: &str) -> Result<Plan> {
-    let mut all = Plan { host: host.name.clone(), changes: vec![], unsupported: vec![] };
+    let mut all = Plan { host: host.name.clone(), changes: vec![], unsupported: vec![], fex: vec![] };
     let Some(others) = others(paths, pinned, host, me)? else { return Ok(all) };
     let args = ["plan", "--json", "--local", "--scope", "user", "--host", host.name.as_str()];
     for (name, uid) in &others.users {
@@ -2160,7 +2164,11 @@ fn apply_local(
         let dir = state_dir(paths, scope);
         let held = lock_scope(&dir, wait)?;
         let state = State::load(&dir.join("state.json"))?;
-        let mut desired = engine::unless_unlocked(host.desired_for(&me), &env.lock);
+        let mut desired = env.desired(host, &me);
+        let refused = env.fex_refused(scope, &desired);
+        if !refused.is_empty() {
+            bail!("cannot apply:\n  {}", refused.join("\n  "));
+        }
         if skip_secrets {
             let left_out;
             (desired, left_out) =
@@ -2170,8 +2178,9 @@ fn apply_local(
             }
             skipped.extend(left_out.into_iter().map(|(path, _)| path));
         }
-        let plan = apply_held(&env.cx(scope, &state), &backends::all(), &desired, pinned.commit.as_deref(), &held)?;
+        let mut plan = apply_held(&env.cx(scope, &state), &backends::all(), &desired, pinned.commit.as_deref(), &held)?;
         fspec_core::activity::changed(plan.changes.len() as u64);
+        plan.fex = env.fex_lines(scope, &desired);
         println!("{plan}");
     }
     if !skipped.is_empty() {
@@ -2377,6 +2386,30 @@ impl<'a> Env<'a> {
         })
     }
 
+    /// What `account` converges here: the host's resources, and on Aurora what FEX needs when the
+    /// lock runs a package under it.
+    fn desired(&self, host: &Host, account: &str) -> Vec<Desired> {
+        let desired = engine::unless_unlocked(host.desired_for(account), &self.lock);
+        match self.facts.is_aurora() {
+            true => fex::with_runtime(desired, &self.lock),
+            false => desired,
+        }
+    }
+
+    fn fex_lines(&self, scope: Scope, desired: &[Desired]) -> Vec<String> {
+        match self.facts.is_aurora() {
+            true => fex::lines(desired, &self.lock, scope),
+            false => vec![],
+        }
+    }
+
+    fn fex_refused(&self, scope: Scope, desired: &[Desired]) -> Vec<String> {
+        match self.facts.is_aurora() {
+            true => fex::refused(desired, &self.lock, scope),
+            false => vec![],
+        }
+    }
+
     fn cx(&self, scope: Scope, state: &State) -> Cx<'_> {
         Cx {
             paths: self.paths,
@@ -2396,10 +2429,11 @@ impl<'a> Env<'a> {
 }
 
 fn merge(plans: Vec<Plan>) -> Plan {
-    let mut all = Plan { host: plans[0].host.clone(), changes: vec![], unsupported: vec![] };
+    let mut all = Plan { host: plans[0].host.clone(), changes: vec![], unsupported: vec![], fex: vec![] };
     for p in plans {
         all.changes.extend(p.changes);
         all.unsupported.extend(p.unsupported);
+        all.fex.extend(p.fex);
     }
     all.changes.sort_by(|a, b| (&a.user, &a.key).cmp(&(&b.user, &b.key)));
     all

@@ -18,9 +18,9 @@ pub struct Update {
     pub errors: Vec<String>,
 }
 
-/// One lock entry. Hosts may declare it differently (a github `asset` glob per OS), or take a
-/// pacman package from other repos (CachyOS's), so each distinct declaration resolves for its own
-/// platforms and the results merge.
+/// One lock entry. Hosts may declare it differently (a github `asset` glob per OS), take a pacman
+/// package from other repos (CachyOS's) or run x86_64 builds under FEX (Aurora's), so each
+/// distinct declaration resolves for its own platforms and the results merge.
 struct Decl {
     variants: Vec<(Pkg, PacmanRepos, BTreeSet<String>)>,
     age: Option<i64>,
@@ -50,22 +50,22 @@ pub fn update(hosts: &[Host], old: &Lock, only: &[String], cx: &Cx) -> Result<Up
             let Resource::Pkg(p) = r else { continue };
             let repos = match p.source {
                 Source::Pacman(_) => PacmanRepos::of(host),
+                _ if host.is_aurora() && (crate::fex::concerns(&p.source) || p.fex.is_some()) => PacmanRepos::Aurora,
                 _ => PacmanRepos::Arch,
             };
             let d = decls
                 .entry((p.name.clone(), p.source.to_string()))
                 .or_insert_with(|| Decl { variants: vec![], age: None });
-            let i = match d
-                .variants
-                .iter()
-                .position(|(v, r, _)| v.source == p.source && v.version == p.version && *r == repos)
-            {
-                Some(i) => i,
-                None => {
-                    d.variants.push((p.clone(), repos, BTreeSet::new()));
-                    d.variants.len() - 1
-                }
-            };
+            let i =
+                match d.variants.iter().position(|(v, r, _)| {
+                    v.source == p.source && v.version == p.version && v.fex == p.fex && *r == repos
+                }) {
+                    Some(i) => i,
+                    None => {
+                        d.variants.push((p.clone(), repos, BTreeSet::new()));
+                        d.variants.len() - 1
+                    }
+                };
             if p.channel == Channel::Bleeding {
                 d.variants[i].0.channel = Channel::Bleeding;
             }
@@ -79,6 +79,7 @@ pub fn update(hosts: &[Host], old: &Lock, only: &[String], cx: &Cx) -> Result<Up
         }
     }
 
+    cx.known.lock().unwrap().extend(crate::fex::known(old));
     let mut lock = Lock { pkg: vec![], ..old.clone() };
     let mut changes = Vec::new();
     let wanted = decls.keys().filter(|(n, _)| only.is_empty() || only.contains(n)).count() as u64;
@@ -105,7 +106,7 @@ pub fn update(hosts: &[Host], old: &Lock, only: &[String], cx: &Cx) -> Result<Up
             Ok(mut new) => {
                 keep_cache(before, &mut new);
                 if let Some(line) = describe(before, &new) {
-                    changes.push(line);
+                    changes.push(line + &fex_move(before, &new));
                 }
                 lock.upsert(new);
             }
@@ -169,6 +170,16 @@ fn label(p: &LockedPkg) -> String {
         .or_else(|| p.rev.as_deref().map(short))
         .or_else(|| p.artifacts.values().find_map(|a| a.commit.as_deref().map(short)))
         .unwrap_or_else(|| "(unpinned)".into())
+}
+
+/// Why a package starts to run its x86_64 build on Aurora, or that it stopped.
+fn fex_move(before: Option<&LockedPkg>, new: &LockedPkg) -> String {
+    let fex = |p: &LockedPkg| p.artifacts.get(fspec_core::fex::KEY).map(|a| a.fex.clone().unwrap_or_default());
+    match (before.and_then(fex), fex(new)) {
+        (None, Some(why)) => format!(", x86_64 under FEX: {why}"),
+        (Some(_), None) => ", now its ARM build instead of x86_64 under FEX".into(),
+        _ => String::new(),
+    }
 }
 
 fn describe(before: Option<&LockedPkg>, new: &LockedPkg) -> Option<String> {

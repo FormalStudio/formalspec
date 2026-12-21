@@ -333,6 +333,12 @@ pub(crate) fn remove(
             eprintln!("fspec: keeping {name}: this Mac boots, updates or protects its speakers with it");
             continue;
         }
+        if aurora::here(cx) && fspec_core::fex::is_runtime(name) {
+            eprintln!(
+                "fspec: keeping {name}: other x86_64 programs may run through it; `pacman -Rs {name}` removes it"
+            );
+            continue;
+        }
         installed.push(name.clone());
     }
     if installed.is_empty() {

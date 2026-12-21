@@ -4,6 +4,7 @@
 
 pub mod archive;
 mod dev;
+pub mod fex;
 pub mod gc;
 mod generation;
 mod npm;
@@ -143,7 +144,7 @@ fn target<'a>(cx: &'a Cx, p: &'a Pkg) -> Result<Target<'a>> {
     fspec_core::patches::check(cx.spec_dir, &p.patches, locked.patches.as_deref())
         .with_context(|| format!("pkg {}", p.name))?;
     let platform = cx.facts.platform();
-    let found = locked.artifacts.get(&platform).or_else(|| locked.artifacts.get("any"));
+    let found = locked.artifact(cx.facts);
     if let Source::Git { url, .. } = &p.source {
         let rev = locked.rev.as_deref().with_context(|| format!("pkg {} has no rev in fspec.lock", p.name))?;
         // The recipe is part of what was built: a changed `build` or image builds anew. The cache
@@ -187,6 +188,10 @@ fn target<'a>(cx: &'a Cx, p: &'a Pkg) -> Result<Target<'a>> {
     }
     if !p.build.is_empty() {
         identity = format!("{identity}+{}", archive::hash8(&serde_json::to_string(&p.build)?));
+    }
+    // The launchers are part of the tree, so its x86_64 build under FEX is another tree.
+    if artifact.fex.is_some() {
+        identity = format!("{identity}+{}", fex::LAUNCHERS);
     }
     let dirname = format!("{}-{}-{version}", archive::hash8(&identity), p.name);
     Ok(Target {
@@ -352,6 +357,7 @@ impl Backend for StoreBackend {
                 Kind::Archive { origin, dirname, artifact } => {
                     if root.join("store").join(&dirname).exists()
                         || missing_tool(p, &origin, &search_path(), npm::BREW).is_some()
+                        || !p.build.is_empty() && artifact.fex.is_some() && !fex::ready(cx)
                     {
                         continue;
                     }
@@ -364,6 +370,7 @@ impl Backend for StoreBackend {
         let stage = |(p, origin, dirname, artifact): &(&Pkg, Origin, String, &Artifact)| -> Result<()> {
             let staged = staging.join("store").join(dirname);
             unpack_into(cx, p, origin, dirname, &staged, staging)?;
+            fex::finish(cx, p, artifact, dirname, &staged)?;
             // A wrong `bins`, `links` or `share` fails here, before an earlier phase has
             // installed the distro's packages that a rollback would then remove again.
             bins_of(p, artifact, &staged)
@@ -595,10 +602,14 @@ fn build_download(cx: &Cx, p: &Pkg, dest: &Path, src: &Path) -> Result<()> {
     fs::rename(dest, src)?;
     fs::create_dir_all(dest)?;
     let (program, args) = p.build.split_first().context("build has a command")?;
-    let cmd = Cmd::new(program)
-        .args(args)
-        .env("FSPEC_SRC", src.display().to_string())
-        .env("FSPEC_OUT", dest.display().to_string());
+    let fex = cx.facts.is_aurora()
+        && cx.lock.pkg(&p.name, &p.source.to_string()).is_some_and(|l| l.artifacts.contains_key(fspec_core::fex::KEY));
+    let cmd = match fex {
+        // The build may run what it was given: `./app.AppImage --appimage-extract`.
+        true => Cmd::new(fspec_core::fex::USERPAGES).args(["4k", program]),
+        false => Cmd::new(program),
+    };
+    let cmd = cmd.args(args).env("FSPEC_SRC", src.display().to_string()).env("FSPEC_OUT", dest.display().to_string());
     let built = cx.runner.check(&cmd).with_context(|| format!("building {}", p.name));
     fs::remove_dir_all(src)?;
     built.map(drop)
@@ -674,6 +685,7 @@ fn install(cx: &Cx, p: &Pkg, staging: &Path, journal: &mut Journal) -> Result<In
                     // Prepare skipped it: its build tool was not installed yet.
                     let Kind::Archive { origin, .. } = &target(cx, p)?.kind else { unreachable!() };
                     unpack_into(cx, p, origin, &dirname, &from, staging)?;
+                    fex::finish(cx, p, artifact, &dirname, &from)?;
                 }
                 fs::rename(&from, &live).or_else(|_| copy_any(&from, &live).and_then(|()| remove_any(&from)))?;
                 if let Some(relabel) = relabel(&cx.paths.system("/sys/fs/selinux/enforce"), &live) {
@@ -848,7 +860,7 @@ fn bins_of(p: &Pkg, artifact: &Artifact, dir: &Path) -> Result<BTreeMap<String, 
         })?;
         bins.insert(name.clone(), rel);
     }
-    Ok(bins)
+    Ok(fex::through_launchers(bins, dir))
 }
 
 /// The executables of a tree the lock names none for. A tree laid out as an install prefix, with
@@ -880,7 +892,7 @@ fn discover(dir: &Path) -> BTreeMap<String, String> {
             for entry in entries {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
-                if meta.is_dir() && depth == 0 {
+                if meta.is_dir() && depth == 0 && name != fex::DIR {
                     subdirs.push((entry.path(), format!("{prefix}{name}/")));
                 } else if meta.is_file() && is_executable(&meta) && !name.starts_with('.') {
                     bins.entry(name.clone()).or_insert(format!("{prefix}{name}"));
@@ -901,7 +913,7 @@ fn prefix_bin(dir: &Path) -> Option<(PathBuf, String)> {
     if is_dir(&dir.join("usr/bin")) {
         return Some((dir.join("usr/bin"), "usr/".into()));
     }
-    let mut entries = fs::read_dir(dir).ok()?.flatten();
+    let mut entries = fs::read_dir(dir).ok()?.flatten().filter(|e| e.file_name() != fex::DIR);
     let (Some(only), None) = (entries.next(), entries.next()) else { return None };
     let bin = only.path().join("bin");
     is_dir(&bin).then(|| (bin, format!("{}/", only.file_name().to_string_lossy())))

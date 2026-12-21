@@ -7,6 +7,7 @@ mod aqua;
 mod cargo;
 pub mod catalog;
 mod distro;
+mod fex;
 pub use distro::PacmanRepos;
 mod git;
 mod github;
@@ -18,9 +19,9 @@ mod service;
 mod snapshot;
 pub mod update;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Result, anyhow};
 use fspec_core::facts::Facts;
@@ -45,6 +46,9 @@ pub struct Cx<'a> {
     pub(crate) registry: OnceLock<aqua::Registry>,
     /// Every name in an Aurora host's pacman repos, read once per update, or why it could not be.
     pub(crate) aurora: OnceLock<Result<BTreeSet<String>, String>>,
+    /// What each artifact an Aurora host may run was built for, by hash: read by this update, or
+    /// recorded in the lock it started from.
+    pub(crate) known: Mutex<BTreeMap<String, fspec_store::fex::Machine>>,
     /// The catalogs an unresolved name is searched in for suggestions; `None` suggests nothing.
     pub catalog: Option<catalog::Catalog>,
 }
@@ -59,6 +63,7 @@ impl<'a> Cx<'a> {
             spec_dir: PathBuf::new(),
             registry: OnceLock::new(),
             aurora: OnceLock::new(),
+            known: Mutex::default(),
             catalog: None,
         }
     }
@@ -80,7 +85,8 @@ pub fn resolve(pkg: &Pkg, platforms: &[String], min_age: Option<i64>, cx: &Cx) -
     resolve_from(pkg, platforms, min_age, &PacmanRepos::Arch, cx)
 }
 
-/// [`resolve`] for hosts whose pacman packages come from `repos`.
+/// [`resolve`] for hosts whose pacman packages come from `repos`. Those of an Aurora host also
+/// take a package's x86_64 build where it has no ARM one.
 pub fn resolve_from(
     pkg: &Pkg,
     platforms: &[String],
@@ -116,39 +122,11 @@ pub fn resolve_from(
             ctx()
         ));
     }
-    let result = match &pkg.source {
-        Source::Aqua { name } => aqua::resolve(name, &pkg.name, version, platforms, cutoff, cx, &mut locked),
-        Source::Github { repo, asset } => {
-            github::resolve(repo, asset.as_deref(), version, platforms, cutoff, cx, &mut locked)
+    let result = match (repos, &pkg.source) {
+        (PacmanRepos::Aurora, s) if fex::concerns(s) || pkg.fex == Some(true) => {
+            fex::resolve(pkg, cutoff, cx, &mut locked)
         }
-        Source::Npm { name } => npm::resolve(name, version, cutoff, cx, &mut locked),
-        Source::Cargo { name } => cargo::resolve(name, version, platforms, cutoff, cx, &mut locked),
-        Source::Flatpak { id, remote, repo } => {
-            service::flatpak(id.as_deref().unwrap_or(&pkg.name), remote, repo.as_deref(), platforms, cx, &mut locked)
-        }
-        // formulae.brew.sh knows only Homebrew's own taps; a third-party one installs what it has.
-        Source::Brew { tap: Some(_), .. } => Ok(()),
-        Source::Brew { name, cask, .. } => service::brew(name.as_deref().unwrap_or(&pkg.name), *cask, cx, &mut locked),
-        Source::Git { url, rev, paths, .. } => git::resolve(url, rev, paths, cx, &mut locked),
-        Source::Nix { attr } => service::nix(attr, cx, &mut locked),
-        Source::Dnf(_) | Source::Pacman(_) | Source::Apt(_) | Source::Xbps(_) => {
-            distro::resolve(&pkg.source, &pkg.name, platforms, repos, cx, &mut locked)
-        }
-        // moss installs from a repository stream, not from package files, and rolls back through
-        // its own states, so its packages lock by name only. zypper packages do too: the
-        // host's pinned Tumbleweed snapshot fixes their versions.
-        Source::Moss(_) | Source::Zypper(_) => Ok(()),
-        Source::Python => python::resolve(version, platforms, cx, &mut locked),
-        Source::Url { url } => python::url(url, cx, &mut locked),
-        Source::Pypi { .. } => Err(anyhow!("pypi(...) packages belong in a dev.star, which fspec dev locks")),
-        Source::Mac { from, appcast, ed_key } => match (from.as_deref(), appcast) {
-            (None, Some(feed)) => mac::appcast(feed, ed_key.as_deref(), cutoff, cx, &mut locked),
-            (Some(Source::Github { repo, asset }), None) => {
-                mac::github(repo, asset.as_deref(), platforms, cutoff, cx, &mut locked)
-            }
-            (Some(Source::Url { url }), None) => python::url(url, cx, &mut locked),
-            _ => Err(anyhow!("mac() takes a github(...) or url(...) source, or an appcast")),
-        },
+        _ => by_source(pkg, platforms, cutoff, repos, cx, &mut locked),
     };
     result.map_err(|e| match e.downcast_ref::<aqua::NotFound>().and_then(|nf| catalog::suggest(&nf.0, cx)) {
         Some(similar) => anyhow!("{}: {e:#}; {similar}", ctx()),
@@ -164,4 +142,47 @@ pub fn resolve_from(
             Some(fspec_core::patches::hash(&cx.spec_dir, &pkg.patches).map_err(|e| anyhow!("{}: {e:#}", ctx()))?);
     }
     Ok(locked)
+}
+
+fn by_source(
+    pkg: &Pkg,
+    platforms: &[String],
+    cutoff: Option<i64>,
+    repos: &PacmanRepos,
+    cx: &Cx,
+    out: &mut LockedPkg,
+) -> Result<()> {
+    let version = pkg.version.as_deref();
+    match &pkg.source {
+        Source::Aqua { name } => aqua::resolve(name, &pkg.name, version, platforms, cutoff, cx, out),
+        Source::Github { repo, asset } => github::resolve(repo, asset.as_deref(), version, platforms, cutoff, cx, out),
+        Source::Npm { name } => npm::resolve(name, version, cutoff, cx, out),
+        Source::Cargo { name } => cargo::resolve(name, version, platforms, cutoff, cx, out),
+        Source::Flatpak { id, remote, repo } => {
+            service::flatpak(id.as_deref().unwrap_or(&pkg.name), remote, repo.as_deref(), platforms, cx, out)
+        }
+        // formulae.brew.sh knows only Homebrew's own taps; a third-party one installs what it has.
+        Source::Brew { tap: Some(_), .. } => Ok(()),
+        Source::Brew { name, cask, .. } => service::brew(name.as_deref().unwrap_or(&pkg.name), *cask, cx, out),
+        Source::Git { url, rev, paths, .. } => git::resolve(url, rev, paths, cx, out),
+        Source::Nix { attr } => service::nix(attr, cx, out),
+        Source::Dnf(_) | Source::Pacman(_) | Source::Apt(_) | Source::Xbps(_) => {
+            distro::resolve(&pkg.source, &pkg.name, platforms, repos, cx, out)
+        }
+        // moss installs from a repository stream, not from package files, and rolls back through
+        // its own states, so its packages lock by name only. zypper packages do too: the
+        // host's pinned Tumbleweed snapshot fixes their versions.
+        Source::Moss(_) | Source::Zypper(_) => Ok(()),
+        Source::Python => python::resolve(version, platforms, cx, out),
+        Source::Url { url } => python::url(url, cx, out),
+        Source::Pypi { .. } => Err(anyhow!("pypi(...) packages belong in a dev.star, which fspec dev locks")),
+        Source::Mac { from, appcast, ed_key } => match (from.as_deref(), appcast) {
+            (None, Some(feed)) => mac::appcast(feed, ed_key.as_deref(), cutoff, cx, out),
+            (Some(Source::Github { repo, asset }), None) => {
+                mac::github(repo, asset.as_deref(), platforms, cutoff, cx, out)
+            }
+            (Some(Source::Url { url }), None) => python::url(url, cx, out),
+            _ => Err(anyhow!("mac() takes a github(...) or url(...) source, or an appcast")),
+        },
+    }
 }

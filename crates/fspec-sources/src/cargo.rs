@@ -4,6 +4,7 @@ use serde::Deserialize;
 
 use crate::Cx;
 use crate::age::parse_time;
+use crate::fex::NoBuild;
 use crate::github::{Platform, artifact, match_asset, pick_release_tagged};
 
 #[derive(Deserialize)]
@@ -66,7 +67,11 @@ pub fn resolve(
             ));
         };
         let release = pick_release_tagged(repo, &version, cx).map_err(|e| none(p, format!("({e:#})")))?;
-        let asset = match_asset(&release.assets, None, Platform::parse(p)?).map_err(|e| none(p, format!("({e:#})")))?;
+        let asset = match_asset(&release.assets, None, Platform::parse(p)?).map_err(|e| {
+            let gone = e.is::<NoBuild>();
+            let e = none(p, format!("({e:#})"));
+            if gone { NoBuild(e.to_string()).into() } else { e }
+        })?;
         out.artifacts.insert(p.clone(), artifact(asset, cx)?);
     }
     Ok(())

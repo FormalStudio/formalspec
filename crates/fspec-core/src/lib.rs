@@ -7,6 +7,7 @@ pub mod dev;
 pub mod engine;
 pub mod facts;
 pub mod fetch;
+pub mod fex;
 pub mod flock;
 pub mod journal;
 pub mod lock;

@@ -1637,6 +1637,62 @@ any other machine: the disk holds macOS's own boot partitions. The engine
 needs nothing special. It is the static `aarch64-linux` build that CI and the
 remote bootstrap already make.
 
+#### x86_64 builds under FEX
+
+Aurora carries a fork of FEX, which runs x86_64 programs, so a package whose
+upstream has no ARM build still installs there. A native build always wins. For
+`aqua`, `github`, `url` and `cargo` packages `fspec update` takes, in order, the
+source's own ARM build, the same file spelled for ARM (the asset beside it in
+the GitHub release, or the url with `arm64` or `aarch64` in place of the x86_64
+name), then the x86_64 one. A flatpak takes its aarch64 ref, then the x86_64
+one. The source stays the declared one: a name pacman also has is not switched
+to it.
+
+The file decides, not its name. `nixfmt` is an x86_64 program without saying so,
+and a glob that names x86_64 can match a script. So update reads the ELF header
+of the programs the package links, unpacking an archive or a `.deb` for it, and
+records what it found as `elf`; an unchanged hash is not downloaded again. A
+package without programs, such as a font, is never an x86_64 one.
+
+Only an answer that there is no ARM build selects FEX: a 404, or a release
+without a matching asset. A 403, a rate limit or a timeout fails that package,
+and its old lock entry stays. Some servers answer 403 for a file that does not
+exist; `fex = True` on the `pkg` takes the x86_64 build without asking, and
+`fex = False` fails rather than take it. The next update that finds an ARM build
+moves the package back.
+
+The lock is where the choice lives. An x86_64 artifact has the key
+`aarch64-linux-fex`, not `x86_64-linux`, so an Aurora host can hold an ARM build
+and a PC its own in one entry, and an ARM host that is not on Aurora never picks
+it up. Its `fex` is the reason. Plan and apply print that reason per package and
+decide nothing.
+
+FEX needs 4 KiB pages and an Aurora session has 16 KiB ones, with which FEX
+starts and the program fails. So each command of such a package gets a launcher
+in its store tree, `.fspec-fex/<command>`, which starts the program through
+`/usr/bin/userpages 4k`, and `current/bin` links to that. A process with 4 KiB
+pages cannot serve a FUSE mount on Aurora's kernels, so the launcher also sets
+`APPIMAGE_EXTRACT_AND_RUN`, with which an AppImage unpacks itself at each start
+instead of mounting. A path through `current/pkgs/<name>/` misses the launcher:
+plan refuses it in a unit and names a file that holds one. The `build` command
+of an x86_64 download runs under `userpages` too, since it often runs the
+download, and waits for the commit when FEX is not installed yet.
+
+`aurora-userpages`, `fex-emu` and `mesa-aurora-fex-guest`, plus
+`aurora-flatpak-gl-x86_64` for a flatpak, join the host's distro packages while
+the lock has an entry under FEX. They stay when the last one goes, because Steam
+and Aurora's own packages use them too.
+
+FEX runs programs, not parts of the system. A kernel module, a setuid command,
+an `etc` link and a system service or timer that starts an x86_64 package are
+refused; a user service is fine. An npm package runs in the machine's ARM node,
+which loads no x86_64 addon, so one whose `cpu` leaves out arm64 is refused as
+well. x86_64 pacman packages never reach the root: their libraries are in
+neither the system nor FEX's image. fspec builds nothing from the AUR, since a
+PKGBUILD nobody reviewed would run and install as root; a `pacman()` name no
+repo has fails the update with what the AUR and Arch have, and what to declare
+instead.
+
 ## Switching distros
 
 Personal files are never managed. FormalSpec only touches paths it declared or

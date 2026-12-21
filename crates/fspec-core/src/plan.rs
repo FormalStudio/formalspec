@@ -16,6 +16,9 @@ pub struct Plan {
     /// Resources no backend on this host can apply yet. `apply` refuses while any remain.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsupported: Vec<String>,
+    /// The packages of an Aurora Silicon host that run their x86_64 build under FEX, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fex: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -94,7 +97,7 @@ pub fn plan(host: &str, desired: &[Desired], system: &State, user: &State) -> Re
         changes.push(Change { key, scope, action: Action::Remove, detail: detail(&entry.resource), user: None });
     }
     changes.sort_by(|a, b| a.key.cmp(&b.key));
-    Ok(Plan { host: host.into(), changes, unsupported: vec![] })
+    Ok(Plan { host: host.into(), changes, unsupported: vec![], fex: vec![] })
 }
 
 fn changed_fields(old: &Resource, new: &Resource) -> Vec<String> {
@@ -156,6 +159,9 @@ impl fmt::Display for Plan {
         for u in &self.unsupported {
             writeln!(f, "  ? {u}")?;
         }
+        for line in &self.fex {
+            writeln!(f, "  fex {line}")?;
+        }
         let (add, change, remove) = self.counts();
         if add + change + remove == 0 {
             write!(f, "  no changes")
@@ -181,6 +187,7 @@ mod tests {
             parts: Default::default(),
             etc: Default::default(),
             apps: vec![],
+            fex: None,
             mode: Default::default(),
             channel: Default::default(),
             patches: vec![],

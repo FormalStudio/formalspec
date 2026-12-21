@@ -4,10 +4,12 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, anyhow, bail};
+use fspec_core::fetch::is_not_found;
 use fspec_core::lock::{Artifact, LockedPkg};
 use serde::Deserialize;
 
 use crate::Cx;
+use crate::fex::NoBuild;
 use crate::github::{Platform, pick_release, pick_release_tagged, trim_v};
 use crate::hash::hash_of;
 
@@ -269,7 +271,7 @@ pub fn resolve(
     for p in platforms {
         let plat = Platform::parse(p)?;
         if !supported(&def.supported_envs, plat) {
-            bail!("{repo} does not support {p} (supported_envs: {})", def.supported_envs.join(", "));
+            bail!(NoBuild(format!("{repo} does not support {p} (supported_envs: {})", def.supported_envs.join(", "))));
         }
         let r = for_platform(&def, plat);
         let vars = Vars::new(&tag, prefix, plat, &r);
@@ -285,7 +287,8 @@ pub fn resolve(
             let name = expand(asset_tpl, &vars)?;
             let asset = release.assets.iter().find(|a| a.name == name).ok_or_else(|| {
                 let names: Vec<_> = release.assets.iter().map(|a| a.name.as_str()).collect();
-                anyhow!("{repo} {tag}: expected asset `{name}` for {p} but the release has: {}", names.join(", "))
+                let has = names.join(", ");
+                NoBuild(format!("{repo} {tag}: expected asset `{name}` for {p} but the release has: {has}"))
             })?;
             (asset.browser_download_url.clone(), asset.digest.clone(), name)
         };
@@ -301,15 +304,12 @@ pub fn resolve(
         if single && bins.is_empty() {
             bins.push(pkg_name.to_string());
         }
-        out.artifacts.insert(
-            p.clone(),
-            Artifact {
-                url: Some(url.clone()),
-                hash: Some(hash_of(&url, digest.as_deref(), cx)?),
-                bins,
-                ..Default::default()
-            },
-        );
+        let hash = hash_of(&url, digest.as_deref(), cx).map_err(|e| match is_not_found(&e) && kind == "http" {
+            true => NoBuild(format!("{repo} {tag}: {url} does not exist")).into(),
+            false => e,
+        })?;
+        out.artifacts
+            .insert(p.clone(), Artifact { url: Some(url.clone()), hash: Some(hash), bins, ..Default::default() });
     }
     Ok(())
 }

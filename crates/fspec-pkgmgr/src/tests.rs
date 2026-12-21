@@ -2325,3 +2325,43 @@ fn aurora_installs_nothing_through_a_pacman_conf_that_ranks_or_trusts_its_repo_l
     assert!(format!("{err:#}").contains("needs `SigLevel"), "{err:#}");
     assert_eq!(pacman_changes(&w), Vec::<String>::new());
 }
+
+#[test]
+fn aurora_installs_the_x86_64_ref_of_a_flatpak_under_fex_and_moves_to_the_arm_one() {
+    let mut w = aurora();
+    let want = [flatpak("spotify", "com.spotify.Client")];
+    let lock = |key: &str, id: &str| locked("spotify", "flatpak:com.spotify.Client", None, &[(key, commit(id))]);
+    // A PC's commit is no use here.
+    w.lock.upsert(lock("any", "pc"));
+    assert!(w.plan(Scope::System, &want).unwrap().unsupported[0].contains("run `fspec update`"));
+
+    w.lock.upsert(lock(fspec_core::fex::KEY, "x86"));
+    w.apply(Scope::System, &want).unwrap();
+    let id = "com.spotify.Client/x86_64/stable";
+    let flatpaks = |w: &World| w.take().into_iter().filter(|l| !l.starts_with(INFO)).collect::<Vec<_>>();
+    assert_eq!(flatpaks(&w), [format!("{INSTALL} {id}"), format!("{PIN} --commit=x86 {id}")]);
+
+    w.lock.upsert(lock("aarch64-linux", "arm"));
+    w.answer(INFO, 0, "x86\n");
+    assert!(is_drift(&w.plan(Scope::System, &want).unwrap()));
+    w.take();
+    w.apply(Scope::System, &want).unwrap();
+    assert_eq!(
+        flatpaks(&w),
+        [
+            format!("{UNINSTALL} {id}"),
+            format!("{INSTALL} com.spotify.Client"),
+            format!("{PIN} --commit=arm com.spotify.Client")
+        ]
+    );
+}
+
+#[test]
+fn aurora_keeps_what_fex_needs_when_no_package_needs_it_any_more() {
+    let w = aurora();
+    w.apply(Scope::System, &[aurora_res(&["fex-emu"])]).unwrap();
+    w.take();
+    w.answer("pacman -Q fex-emu", 0, "fex-emu 2610-2\n");
+    w.apply(Scope::System, &[aurora_res(&[])]).unwrap();
+    assert_eq!(pacman_changes(&w), Vec::<String>::new());
+}

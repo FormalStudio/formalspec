@@ -54,3 +54,57 @@ fn unknown_host_fails() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("no host named `nope`"));
 }
+
+#[test]
+fn a_mac_on_aurora_names_what_runs_under_fex_and_adds_what_that_needs() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("root");
+    fs::create_dir_all(root.join("etc")).unwrap();
+    let conf = "[aurora]\nSigLevel = Required DatabaseRequired\nServer = https://a\n[core]\nServer = https://c\n";
+    fs::write(root.join("etc/pacman.conf"), conf).unwrap();
+    let plan = |modules: &str, args: &[&str]| {
+        let spec = format!(
+            "hosts = [host(name = \"mac\", platform = \"aarch64-linux\", modules = [{modules}],\n\
+             system = arch(hardware = \"aurora-silicon\", packages = [\"git\"]))]\n"
+        );
+        fs::write(work.path().join("spec.star"), spec).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_fspec"))
+            .arg("--spec")
+            .arg(work.path().join("spec.star"))
+            .arg("--root")
+            .arg(&root)
+            .arg("--home")
+            .arg(root.join("home/u"))
+            .args(args)
+            .args(["--host", "mac"])
+            .output()
+            .unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (out.status.success(), text(&out.stdout), text(&out.stderr))
+    };
+    let lock = |key: &str| {
+        let lock = format!(
+            "[[pkg]]\nname = \"nixfmt\"\nsource = \"github:NixOS/nixfmt\"\nversion = \"1.5.0\"\n\n\
+             [pkg.{key}]\nurl = \"https://example/nixfmt\"\nhash = \"sha256-x\"\n"
+        );
+        let why = if key.ends_with("fex") { "elf = \"x86_64\"\nfex = \"nixfmt is x86_64\"\n" } else { "" };
+        fs::write(work.path().join("fspec.lock"), lock + why).unwrap();
+    };
+    let nixfmt = "pkg(\"nixfmt\", source = github(\"NixOS/nixfmt\", asset = \"nixfmt\"))";
+
+    lock("aarch64-linux-fex");
+    let (ok, out, err) = plan(nixfmt, &["plan"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("  fex pkg:nixfmt runs its x86_64 build: nixfmt is x86_64\n"), "{out}");
+    assert!(out.contains("  fex needs aurora-userpages, fex-emu, mesa-aurora-fex-guest from the distro"), "{out}");
+
+    let system = format!("{nixfmt}, service(\"fmt\", exec = \"/opt/fspec/current/bin/nixfmt\")");
+    let (_, out, _) = plan(&system, &["plan"]);
+    assert!(out.contains("  ? service:fmt is a system service"), "{out}");
+    let (ok, _, err) = plan(&system, &["apply"]);
+    assert!(!ok && err.contains("does not run the x86_64 build of nixfmt under FEX"), "{err}");
+
+    lock("aarch64-linux");
+    let (ok, out, err) = plan(nixfmt, &["plan"]);
+    assert!(ok && !out.contains("fex"), "{out}{err}");
+}

@@ -21,7 +21,7 @@ pub fn flatpak(
     let repo = match (remote_url(remote), flatpakrepo) {
         (Some(url), _) => url.to_string(),
         (None, Some(file)) => repo_url(file, cx)?,
-        (None, None) => return flatpak_local(id, remote, cx, out),
+        (None, None) => return flatpak_local(id, remote, flatpak_arch(platforms), cx, out),
     };
     let refs = match id.split('/').collect::<Vec<_>>()[..] {
         [name, arch, branch] => vec![format!("app/{name}/{arch}/{branch}"), format!("runtime/{name}/{arch}/{branch}")],
@@ -73,8 +73,14 @@ fn flatpak_arch(platforms: &[String]) -> &str {
     platforms.iter().find_map(|p| p.strip_suffix("-linux")).unwrap_or("x86_64")
 }
 
-fn flatpak_local(id: &str, remote: &str, cx: &Cx, out: &mut LockedPkg) -> Result<()> {
-    let o = cx.runner.check(&Cmd::new("flatpak").args(["remote-info", "--system", remote, id]))?;
+fn flatpak_local(id: &str, remote: &str, arch: &str, cx: &Cx, out: &mut LockedPkg) -> Result<()> {
+    let mut cmd = Cmd::new("flatpak").args(["remote-info", "--system"]);
+    if !id.contains('/') && cx.local.0 == "aarch64-linux" && arch != "aarch64"
+        || cx.local.0 == "x86_64-linux" && arch == "aarch64"
+    {
+        cmd = cmd.arg(format!("--arch={arch}"));
+    }
+    let o = cx.runner.check(&cmd.args([remote, id]))?;
     let field = |key: &str| o.stdout.lines().find_map(|l| l.trim().strip_prefix(key)).map(|v| v.trim().to_string());
     let commit =
         field("Commit:").ok_or_else(|| anyhow!("`flatpak remote-info {remote} {id}` printed no Commit line"))?;

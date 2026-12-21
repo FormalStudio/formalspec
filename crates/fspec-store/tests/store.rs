@@ -1110,3 +1110,126 @@ fn prepare_downloads_packages_at_once() {
     assert!(names.iter().all(|n| w.root().join("current/bin").join(n).exists()));
     assert!(fetch.most.load(std::sync::atomic::Ordering::SeqCst) > 1);
 }
+
+fn aurora_world() -> World {
+    let system = serde_json::from_value(
+        json!({"kind": "distro", "distro": "arch", "init": "systemd", "hardware": "aurora-silicon"}),
+    )
+    .unwrap();
+    World { facts: Facts::declared("m", "aarch64-linux", Some(&system)).unwrap(), ..World::new() }
+}
+
+fn elf(machine: char) -> String {
+    format!("\x7fELF\x02\x01\x01{}{machine}\0{}", "\0".repeat(11), "\0".repeat(44))
+}
+
+/// Locks `tool` for the Mac, under FEX or as its ARM build.
+fn lock_on_aurora(w: &mut World, body: Vec<u8>, fex: bool) {
+    let mut l = locked("tool", "aqua:tool", "1.0.0", "https://example/tool", &body);
+    let mut a = l.artifacts.remove(PLATFORM).unwrap();
+    a.fex = fex.then(|| "no ARM build".into());
+    l.artifacts.insert(if fex { fspec_core::fex::KEY } else { "aarch64-linux" }.into(), a);
+    w.lock.upsert(l);
+    w.fetch = MapFetch::default().with("https://example/tool", body);
+}
+
+#[test]
+fn an_x86_64_package_starts_through_a_launcher_with_4k_pages() {
+    let mut w = aurora_world();
+    let (x86, arm) = (elf('\x3e'), "\x7fELF\x02\x01\x01".to_string() + &"\0".repeat(11));
+    lock_on_aurora(
+        &mut w,
+        tgz(&[
+            ("tool-1/bin/tool", &x86, 0o755),
+            ("tool-1/bin/run", "#!/bin/sh\n", 0o755),
+            ("tool-1/lib/x", &arm, 0o644),
+        ]),
+        true,
+    );
+    let want = [with_fields(aqua("tool"), json!({"links": {"other": "tool"}}))];
+    w.apply(&want).unwrap();
+    let store = fs::canonicalize(w.root().join("current/pkgs/tool")).unwrap();
+    let live = format!("/opt/fspec/store/{}", store.file_name().unwrap().to_str().unwrap());
+    let launcher = |name: &str| fs::read_to_string(w.root().join("current/bin").join(name)).unwrap();
+    let starts = |path: &str| {
+        format!("#!/bin/sh\nexport APPIMAGE_EXTRACT_AND_RUN=1\nexec /usr/bin/userpages 4k '{live}/{path}' \"$@\"\n")
+    };
+    assert_eq!(launcher("tool"), starts("tool-1/bin/tool"));
+    // The script starts x86_64 programs of its own.
+    assert_eq!(launcher("run"), starts("tool-1/bin/run"));
+    // The other name reaches the program as its own.
+    assert_eq!(launcher("other"), starts(".fspec-fex/.exec/other"));
+    assert_eq!(fs::read_to_string(store.join(".fspec-fex/.exec/other")).unwrap(), x86);
+    assert!(w.plan(&want).changes.is_empty());
+
+    // An ARM build in a later lock replaces the launchers.
+    let native = tgz(&[("tool-1/bin/tool", "#!/bin/sh\necho native\n", 0o755)]);
+    lock_on_aurora(&mut w, native, false);
+    w.lock.pkg[0].artifacts.remove(fspec_core::fex::KEY);
+    w.apply(&[aqua("tool")]).unwrap();
+    assert_eq!(w.run("tool"), "native");
+}
+
+#[test]
+fn an_x86_64_program_the_lock_calls_native_is_refused_on_aurora_only() {
+    let body = tgz(&[("tool", &elf('\x3e'), 0o755)]);
+    let mut w = aurora_world();
+    lock_on_aurora(&mut w, body.clone(), false);
+    let err = w.apply(&[aqua("tool")]).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("`tool` is an x86_64 program") && !w.root().join("current").exists(),
+        "{err:#}"
+    );
+    let mut w = World::new();
+    lock_tool(&mut w, body);
+    w.apply(&[aqua("tool")]).unwrap();
+}
+
+#[test]
+fn setuid_programs_and_kernel_modules_do_not_run_under_fex() {
+    for (file, mode, says) in [("tool", 0o4755, "is a setuid x86_64 program"), ("nic.ko.zst", 0o644, "kernel module")] {
+        let mut w = aurora_world();
+        let files = [("d/run", elf('\x3e'), 0o755), (&format!("d/{file}"), elf('\x3e'), mode)];
+        let files: Vec<_> = files.iter().map(|(p, b, m)| (*p, b.as_str(), *m)).collect();
+        lock_on_aurora(&mut w, tgz(&files), true);
+        let err = w.apply(&[aqua("tool")]).unwrap_err();
+        assert!(format!("{err:#}").contains(says), "{err:#}");
+    }
+}
+
+#[test]
+fn a_build_of_an_x86_64_download_runs_with_4k_pages_once_fex_is_there() {
+    let mut w = aurora_world();
+    let url = "https://example/Kopuz_x86_64.AppImage";
+    let body = elf('\x3e').into_bytes();
+    let mut l = locked("kopuz", &format!("url:{url}"), "1", url, &body);
+    let mut a = l.artifacts.remove(PLATFORM).unwrap();
+    a.fex = Some("no ARM build".into());
+    l.artifacts.insert(fspec_core::fex::KEY.into(), a);
+    w.lock.upsert(l);
+    w.fetch = MapFetch::default().with(url, body);
+    let extract = with_fields(
+        pkg("kopuz", json!({"kind": "url", "url": url}), "pinned"),
+        json!({"build": ["sh", "-c", "./kopuz --appimage-extract"], "share": {"icons/k": "."}}),
+    );
+    let ran = |w: &World| {
+        let runner = RecordingRunner::default();
+        let ops = [fspec_core::Op {
+            key: extract.resource.key(),
+            desired: Some(extract.clone()),
+            current: None,
+            drift: vec![],
+        }];
+        let staging = w.root().join("staging");
+        StoreBackend.prepare(&Cx { runner: &runner, ..w.cx() }, &ops, &staging).unwrap();
+        runner.lines()
+    };
+    // The packages phase of a first apply has yet to install FEX.
+    assert_eq!(ran(&w), Vec::<String>::new());
+    for p in ["usr/bin/userpages", "proc/sys/fs/binfmt_misc/FEX-x86_64"] {
+        let p = w.paths.root.join(p);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, "").unwrap();
+    }
+    assert_eq!(ran(&w), ["/usr/bin/userpages 4k sh -c './kopuz --appimage-extract'"]);
+}

@@ -111,6 +111,7 @@ mod tests {
             parts: Default::default(),
             etc: Default::default(),
             apps: vec![],
+            fex: None,
             mode: Default::default(),
             channel: Default::default(),
             patches: vec![],

@@ -539,6 +539,10 @@ pub struct Pkg {
     /// /Applications under their own name. A package with `apps` may have no executables.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub apps: Vec<String>,
+    /// On Aurora Silicon: `true` takes the x86_64 build under FEX even when there is an ARM one,
+    /// `false` fails when there is none. Unset prefers the ARM build. Other hosts ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fex: Option<bool>,
     /// App data paths removed with the package.
     #[serde(default)]
     pub data: Vec<String>,

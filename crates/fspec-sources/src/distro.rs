@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
 
 use anyhow::{Context, Result, anyhow, bail};
+use fspec_core::fetch::is_not_found;
 use fspec_core::lock::{Artifact, LockedPkg};
 use fspec_core::resource::{DistroPkgs, Host, Source, System};
 use fspec_core::runner::Cmd;
@@ -223,14 +224,17 @@ fn tar_files(bytes: Vec<u8>, keep: impl Fn(&str) -> bool) -> Result<BTreeMap<Str
     Ok(files)
 }
 
+/// Official mirrors carry x86_64 only; Arch Linux ARM has its own mirrors and keys.
+fn arch_repos() -> Vec<(String, &'static str)> {
+    ARCH_REPOS.iter().map(|r| (format!("{ARCH_MIRROR}/{r}/os/x86_64"), *r)).collect()
+}
+
 /// The package in Arch's repos.
 fn arch_db(name: &str, arch: &str, cx: &Cx) -> Result<Option<Found>> {
-    // Official mirrors carry x86_64 only; Arch Linux ARM has its own mirrors and keys.
     if arch != "x86_64" {
         return Ok(None);
     }
-    let repos: Vec<(String, &str)> = ARCH_REPOS.iter().map(|r| (format!("{ARCH_MIRROR}/{r}/os/{arch}"), *r)).collect();
-    match pacman_db(name, &repos, cx)? {
+    match pacman_db(name, &arch_repos(), cx)? {
         Some(f) => Ok(Some(f)),
         None => bail!("{name} is in neither the core nor the extra repo of {ARCH_MIRROR}"),
     }
@@ -274,7 +278,40 @@ fn aurora_names(names: &[String], cx: &Cx) -> Result<()> {
     let known = index.as_ref().map_err(|e| anyhow!("reading Aurora's repos: {e}"))?;
     match names.iter().find(|n| !known.contains(n.trim_start_matches('!'))) {
         None => Ok(()),
-        Some(n) => bail!("{n} is in none of the repos of an Aurora host: {}", repos.map(|(r, _)| r).join(", ")),
+        Some(n) => bail!(
+            "{n} is in none of the repos of an Aurora host: {}. {}",
+            repos.map(|(r, _)| r).join(", "),
+            elsewhere(n, cx)
+        ),
+    }
+}
+
+/// What to declare for a package pacman has no ARM build of. fspec builds nothing from the AUR: a
+/// PKGBUILD is a stranger's script, and makepkg installs what it built as root. An x86_64 package
+/// is no way out either, since its dependencies are in neither this system nor FEX's root image.
+fn elsewhere(name: &str, cx: &Cx) -> String {
+    const X86: &str = "declare its own release with github(...) or url(...), an AppImage or a self-contained archive, \
+                       whose x86_64 build runs under FEX";
+    let srcinfo = format!("https://aur.archlinux.org/cgit/aur.git/plain/.SRCINFO?h={name}");
+    match cx.fetch.get(&srcinfo) {
+        Ok(body) => {
+            let text = String::from_utf8_lossy(&body);
+            let arches: Vec<&str> = text.lines().filter_map(|l| l.trim().strip_prefix("arch = ")).collect();
+            if arches.iter().any(|a| matches!(*a, "any" | "aarch64")) {
+                "The AUR builds it for ARM, which fspec does not do as root from an unreviewed PKGBUILD: declare \
+                     the upstream it packages with github(...), url(...) or git(...), or build it with makepkg \
+                     yourself and leave it out here"
+                    .into()
+            } else {
+                format!("The AUR has it for {} only, against libraries FEX has no copy of: {X86}", arches.join(", "))
+            }
+        }
+        Err(e) if is_not_found(&e) => match pacman_db(name, &arch_repos(), cx) {
+            Ok(Some(_)) => format!("Arch has it for x86_64 only, against libraries FEX has no copy of: {X86}"),
+            Ok(None) => "Neither Arch nor the AUR has a package of that name".into(),
+            Err(e) => format!("Arch's own repos could not be read: {e:#}"),
+        },
+        Err(e) => format!("The AUR could not be read: {e:#}"),
     }
 }
 

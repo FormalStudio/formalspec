@@ -5,6 +5,7 @@ use serde::Deserialize;
 
 use crate::Cx;
 use crate::age::parse_time;
+use crate::fex::NoBuild;
 use crate::hash::hash_of;
 
 #[derive(Deserialize, Clone, Debug)]
@@ -96,14 +97,17 @@ pub fn pick_release(
     })
 }
 
+pub(crate) fn release(repo: &str, tag: &str, cx: &Cx) -> Result<Release> {
+    let url = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
+    serde_json::from_value(cx.fetch.get_json(&url)?).with_context(|| format!("parsing {url}"))
+}
+
 /// The release a crate version was tagged as (`1.2.3`, `v1.2.3`, `name-v1.2.3`).
 pub fn pick_release_tagged(repo: &str, version: &str, cx: &Cx) -> Result<Release> {
     for tag in [format!("v{version}"), version.to_string()] {
-        let url = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
-        match cx.fetch.get_json(&url) {
-            Ok(body) => return serde_json::from_value(body).with_context(|| format!("parsing {url}")),
+        match release(repo, &tag, cx) {
             Err(e) if is_not_found(&e) => continue,
-            Err(e) => return Err(e),
+            r => return r,
         }
     }
     bail!("{repo} has no release tagged v{version} or {version}")
@@ -163,6 +167,27 @@ fn tokens(name: &str) -> Vec<String> {
         })
         .filter(|t| !t.is_empty())
         .collect()
+}
+
+/// Whether an asset's name says it is for x86_64.
+pub(crate) fn names_x86(name: &str) -> bool {
+    tokens(name).iter().any(|t| t == "x8664")
+}
+
+/// The ARM asset named like the x86_64 asset `x86` but for the architecture, which either name may
+/// leave out (`nixfmt` and `nixfmt-aarch64`), or, when there is none, but for the libc too.
+pub(crate) fn sibling<'a>(assets: &'a [Asset], x86: &str) -> Option<&'a Asset> {
+    let without = |name: &str, drop: &[&str]| -> Vec<String> {
+        tokens(name).into_iter().filter(|t| !drop.contains(&t.as_str())).collect()
+    };
+    let arm = |a: &&Asset| {
+        let t = tokens(&a.name);
+        t.iter().any(|t| t == "arm64") && !t.iter().any(|t| t == "x8664")
+    };
+    [&["x8664", "arm64"][..], &["x8664", "arm64", "gnu", "musl", "static"]].into_iter().find_map(|drop| {
+        let want = without(x86, drop);
+        assets.iter().filter(arm).find(|a| without(&a.name, drop) == want)
+    })
 }
 
 fn ext_score(name: &str) -> i32 {
@@ -247,7 +272,7 @@ pub fn match_asset<'a>(assets: &'a [Asset], glob: Option<&str>, p: Platform) -> 
             return Ok(pool[0]);
         }
         let names: Vec<_> = pool.iter().map(|a| a.name.as_str()).collect();
-        bail!("no asset for {}/{}; candidates: {}", p.goos, p.goarch, names.join(", "));
+        bail!(NoBuild(format!("no asset for {}/{}; candidates: {}", p.goos, p.goarch, names.join(", "))));
     };
     let top: Vec<&Asset> = scored.iter().filter(|(s, _)| *s == best).map(|(_, a)| *a).collect();
     if top.len() > 1 {
@@ -317,6 +342,20 @@ mod tests {
         let err = pick(a, None, "x86_64-linux").unwrap_err().to_string();
         assert!(err.contains("t-linux-x86_64-a.tar.gz") && err.contains("t-linux-x86_64-b.tar.gz"), "{err}");
         assert_eq!(pick(a, Some("*-b.tar.gz"), "x86_64-linux").unwrap(), "t-linux-x86_64-b.tar.gz");
+    }
+
+    #[test]
+    fn an_arm_sibling_differs_in_its_architecture_only() {
+        let find = |names: &[&str], x86: &str| sibling(&assets(names), x86).map(|a| a.name.clone());
+        let kopuz = &["Kopuz_1.2_x86_64.AppImage", "Kopuz_1.2_aarch64.dmg", "Kopuz_1.2_arm64.AppImage"];
+        assert_eq!(find(kopuz, kopuz[0]).as_deref(), Some(kopuz[2]));
+        assert_eq!(find(&kopuz[..2], kopuz[0]), None);
+        assert_eq!(find(&["nixfmt", "nixfmt-aarch64"], "nixfmt").as_deref(), Some("nixfmt-aarch64"));
+        assert_eq!(find(&["nixfmt"], "nixfmt"), None);
+        let bun = &["bun-linux-x64.zip", "bun-darwin-aarch64.zip"];
+        assert_eq!(find(bun, bun[0]), None);
+        let libc = &["t-x86_64-unknown-linux-musl.tar.gz", "t-aarch64-unknown-linux-gnu.tar.gz"];
+        assert_eq!(find(libc, libc[0]).as_deref(), Some(libc[1]));
     }
 
     #[test]
