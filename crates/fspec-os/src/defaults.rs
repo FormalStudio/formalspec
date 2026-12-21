@@ -1,4 +1,5 @@
-//! macOS `defaults` keys, in the user's domains or, with `system`, in /Library/Preferences.
+//! macOS `defaults` keys, in the user's domains, with `current_host` in their per-host (ByHost)
+//! domains, or with `system` in /Library/Preferences.
 //!
 //! Scalars are written with their type flag (`-bool`, `-int`, `-float`, `-string`). Arrays and
 //! dicts use `-array` and `-dict` with every element given as an XML plist fragment, so element
@@ -41,12 +42,15 @@ impl Backend for DefaultsBackend {
         if d.key.is_empty() || d.key.starts_with('-') {
             bail!("defaults:{} {} has an invalid key", d.domain, d.key);
         }
+        if d.system && d.current_host {
+            bail!("defaults:{} {} cannot be both system and current_host", d.domain, d.key);
+        }
         write_args(&to_plist(&d.value)?).map(drop)
     }
 
     fn drift(&self, cx: &Cx, entry: &Entry) -> Result<Vec<String>> {
         let Resource::Defaults(d) = &entry.resource else { return Ok(vec![]) };
-        Ok(match read(cx.runner, &d.target(), &d.key)? {
+        Ok(match read(cx.runner, d)? {
             Live::Unreadable => vec![],
             Live::Absent => vec!["key is missing".into()],
             Live::Value(v) if !same(d, &v, &to_plist(&d.value)?) => vec![format!("value is {}", brief(&v))],
@@ -60,7 +64,7 @@ impl Backend for DefaultsBackend {
         for op in ops {
             let Resource::Defaults(d) = op.resource() else { unreachable!("defaults claims defaults") };
             let want = to_plist(&d.value)?;
-            let live = read(cx.runner, &d.target(), &d.key)?;
+            let live = read(cx.runner, d)?;
             if op.is_removal() {
                 match live {
                     Live::Value(v) if same(d, &v, &want) => {
@@ -152,26 +156,32 @@ enum Live {
     Value(Value),
 }
 
-fn read(runner: &dyn Runner, domain: &str, key: &str) -> Result<Live> {
-    let out = runner.run(&Cmd::new("defaults").args(["export", domain, "-"]))?;
+fn read(runner: &dyn Runner, d: &Defaults) -> Result<Live> {
+    let out = runner.run(&defaults(d).args(["export", &d.target(), "-"]))?;
     if out.status != 0 || out.stdout.trim().is_empty() {
         return Ok(Live::Unreadable);
     }
     let Some(dict) = Value::from_reader_xml(out.stdout.as_bytes())?.into_dictionary() else {
         return Ok(Live::Unreadable);
     };
-    Ok(match dict.get(key) {
+    Ok(match dict.get(&d.key) {
         Some(v) => Live::Value(v.clone()),
         None => Live::Absent,
     })
 }
 
+/// `defaults`, with `-currentHost` before the verb for a per-host key.
+fn defaults(d: &Defaults) -> Cmd {
+    let cmd = Cmd::new("defaults");
+    if d.current_host { cmd.arg("-currentHost") } else { cmd }
+}
+
 fn write(d: &Defaults, v: &Value) -> Result<Cmd> {
-    Ok(Cmd::new("defaults").args(["write", &d.target(), &d.key]).args(write_args(v)?))
+    Ok(defaults(d).args(["write", &d.target(), &d.key]).args(write_args(v)?))
 }
 
 fn delete(d: &Defaults) -> Cmd {
-    Cmd::new("defaults").args(["delete", &d.target(), &d.key])
+    defaults(d).args(["delete", &d.target(), &d.key])
 }
 
 fn to_plist(v: &serde_json::Value) -> Result<Value> {

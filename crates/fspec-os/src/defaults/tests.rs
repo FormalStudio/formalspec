@@ -164,6 +164,58 @@ fn a_system_key_is_written_to_library_preferences_as_root() {
 }
 
 #[test]
+fn a_current_host_key_goes_through_the_per_host_domain() {
+    let w = World::darwin();
+    let backends: &[&dyn Backend] = &[&DefaultsBackend];
+    let r = resource(json!({"kind": "defaults", "domain": "com.apple.screensaver",
+        "key": "idleTime", "value": 0, "current_host": true}));
+    assert_eq!(r.scope(), Scope::User);
+    assert_eq!(r.key().id, "-currentHost com.apple.screensaver idleTime");
+    assert_ne!(r.key(), def("com.apple.screensaver", "idleTime", json!(0)).key());
+    let want = vec![desired(r)];
+    w.runner.respond_once("defaults -currentHost export com.apple.screensaver -", export(""));
+    apply_scope(&w.cx(Scope::User), backends, &want).unwrap();
+    assert_eq!(
+        w.runner.lines(),
+        [
+            "defaults -currentHost export com.apple.screensaver -",
+            "defaults -currentHost write com.apple.screensaver idleTime -int 0",
+        ]
+    );
+
+    let state = || State::load(&w.paths.user_state_dir().join("state.json")).unwrap();
+    w.runner.respond_once(
+        "defaults -currentHost export com.apple.screensaver -",
+        export("<key>idleTime</key><integer>1200</integer>"),
+    );
+    let p = plan_scope(&w.cx(Scope::User), backends, &want, &state()).unwrap();
+    assert!(matches!(&p.changes[0].action, Action::Drift { notes } if notes == &["value is 1200"]));
+
+    w.runner.respond(
+        "defaults -currentHost export com.apple.screensaver -",
+        export("<key>idleTime</key><integer>0</integer>"),
+    );
+    assert!(plan_scope(&w.cx(Scope::User), backends, &want, &state()).unwrap().changes.is_empty());
+    w.runner.calls.lock().unwrap().clear();
+    apply_scope(&w.cx(Scope::User), backends, &[]).unwrap();
+    assert_eq!(
+        w.runner.lines(),
+        [
+            "defaults -currentHost export com.apple.screensaver -",
+            "defaults -currentHost delete com.apple.screensaver idleTime",
+        ]
+    );
+}
+
+#[test]
+fn check_refuses_system_with_current_host() {
+    let w = World::darwin();
+    let r = resource(json!({"kind": "defaults", "domain": "com.apple.screensaver",
+        "key": "idleTime", "value": 0, "system": true, "current_host": true}));
+    assert!(DefaultsBackend.check(&w.cx(Scope::System), &r).is_err());
+}
+
+#[test]
 fn dock_tiles_match_on_their_paths_after_the_dock_rewrites_them() {
     let w = World::darwin();
     let backends: &[&dyn Backend] = &[&DefaultsBackend];

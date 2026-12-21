@@ -334,6 +334,18 @@ machine-wide domain in `/Library/Preferences` instead, as root, in the system sc
 defaults("com.apple.SoftwareUpdate", "AutomaticallyInstallMacOSUpdates", False, system = True),
 ```
 
+Some keys only count per machine: macOS reads them from the user's ByHost domain
+(`~/Library/Preferences/ByHost`), which `defaults -currentHost` writes. `current_host = True`
+writes there, still as you in the user scope. The screen saver's idle time is one; this turns the
+screen saver off, so it never starts and locks the session:
+
+```starlark
+defaults("com.apple.screensaver", "idleTime", 0, current_host = True),
+```
+
+`plan` shows such a key as `defaults:-currentHost com.apple.screensaver idleTime`. A key cannot be
+both `system` and `current_host`.
+
 fspec journals the previous value, so a failed apply restores it. Removing a `defaults` line
 deletes the key only while it still holds the value fspec wrote; a key you changed since stays,
 with a message. `plan` shows `value is ...` or `key is missing` as drift.

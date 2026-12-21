@@ -358,15 +358,17 @@ On Linux a missing account is created with `useradd`, and an existing one gets t
 ## defaults
 
 ```starlark
-defaults(domain, key, value, system = False)
+defaults(domain, key, value, system = False, current_host = False)
 ```
 
 A macOS `defaults` key. `value` is a bool, int, float, string, list or dict. `system = True`
-writes the machine-wide domain in `/Library/Preferences` as root.
+writes the machine-wide domain in `/Library/Preferences` as root. `current_host = True` writes the
+user's per-host (ByHost) domain, like `defaults -currentHost`; it cannot be combined with `system`.
 
 ```starlark
 defaults("com.apple.dock", "autohide", True)
 defaults("NSGlobalDomain", "KeyRepeat", 2)
+defaults("com.apple.screensaver", "idleTime", 0, current_host = True)
 ```
 
 ## setting

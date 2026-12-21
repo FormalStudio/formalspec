@@ -426,6 +426,7 @@ impl Resource {
             Resource::Timer(t) => t.name.clone(),
             Resource::User(u) => u.name.clone(),
             Resource::Secret(s) => s.path.clone(),
+            Resource::Defaults(d) if d.current_host => format!("-currentHost {} {}", d.domain, d.key),
             Resource::Defaults(d) => format!("{} {}", d.target(), d.key),
             Resource::Setting(s) => format!("{} {}", s.tool.name(), s.key),
             Resource::Repo(r) => r.name.clone(),
@@ -943,6 +944,9 @@ pub struct Defaults {
     /// The machine-wide domain in /Library/Preferences, written as root.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub system: bool,
+    /// The user's per-host domain (ByHost), which `defaults -currentHost` reads and writes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub current_host: bool,
 }
 
 impl Defaults {

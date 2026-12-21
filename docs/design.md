@@ -127,7 +127,7 @@ A config evaluates to a list of resources:
 | `service` | A system or user service, rendered for the host's init |
 | `user` | Account, UID, shell, groups |
 | `secret` | An age-encrypted file decrypted at apply |
-| `defaults` | A macOS `defaults` key, `system = True` for /Library/Preferences |
+| `defaults` | A macOS `defaults` key, `system = True` for /Library/Preferences, `current_host = True` for ByHost |
 | `setting` | A macOS system setting behind `pmset`, `systemsetup`, the firewall or `mdutil` |
 | `image` | A bootc base image for the system layer |
 | `timer` | A scheduled job (systemd timer, cron, launchd) |
@@ -1317,7 +1317,9 @@ sets it on a later apply. Removing a `user` stops managing it and
 leaves the account and its home. `defaults` journals the previous value
 of each key so a failed apply restores it, and removal deletes a key only while
 it still holds the value fspec wrote. `defaults(..., system = True)` writes the
-machine-wide domain in /Library/Preferences as root, in the system scope.
+machine-wide domain in /Library/Preferences as root, in the system scope, and
+`defaults(..., current_host = True)` the user's per-host (ByHost) domain through
+`defaults -currentHost`, in the user scope.
 
 `setting(tool, key, value)` covers the macOS settings that have a command and
 no defaults domain: `setting("pmset", "sleep", 0)` runs `pmset -a sleep 0` and
