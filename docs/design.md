@@ -615,7 +615,10 @@ GTK theme lookups walk `XDG_DATA_DIRS`, which defaults to
 `XCURSOR_PATH`). Each link points straight at the store path and is replaced
 when the package changes, removed with it, and reported as drift when missing.
 A destination must sit inside a directory (`icons/<theme>`, never `icons`), and
-apply refuses to replace anything there that is not a link. A package with
+apply refuses to replace anything there that is not a link. An icon inside a
+theme (`icons/hicolor/...`), linked here or written by `file`, also stamps the
+theme's directory when it holds an `icon-theme.cache`: GTK trusts the cache
+until the directory is newer than it. A package with
 neither executables, `share` nor `apps` is refused. `share` is Linux only.
 
 A package's own system config goes under `/etc` with `etc`, the same kind of

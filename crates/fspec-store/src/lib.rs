@@ -20,6 +20,7 @@ use anyhow::{Context, Result, bail};
 use fspec_core::apply::Records;
 use fspec_core::facts::{Init, Os};
 use fspec_core::fetch::Fetch;
+use fspec_core::icons::outdate_cache;
 use fspec_core::journal::{Journal, copy_any, remove_any};
 use fspec_core::lock::{Artifact, LockedPkg};
 use fspec_core::par;
@@ -821,7 +822,9 @@ fn share(cx: &Cx, base: &str, dest: &str, target: &Path, journal: &mut Journal) 
     journal.backup(&at)?;
     remove_any(&at)?;
     fs::create_dir_all(at.parent().context("a share path has a parent")?)?;
-    std::os::unix::fs::symlink(target, &at).with_context(|| format!("linking {}", at.display()))
+    std::os::unix::fs::symlink(target, &at).with_context(|| format!("linking {}", at.display()))?;
+    outdate_cache(&at);
+    Ok(())
 }
 
 fn app_name(app: &str) -> &str {
@@ -869,6 +872,7 @@ fn unshare(cx: &Cx, base: &str, dest: &str, journal: &mut Journal) -> Result<()>
     if is_link(&at) {
         journal.backup(&at)?;
         remove_any(&at)?;
+        outdate_cache(&at);
     }
     Ok(())
 }

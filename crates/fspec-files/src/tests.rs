@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 
 use fspec_core::apply::{apply_scope, plan_scope, state_dir};
@@ -134,6 +134,34 @@ fn managed_writes_records_hash_and_reports_drift() {
     w.apply(&want([f.clone()])).unwrap();
     assert_eq!(w.read(".config/a.txt"), "hello\n");
     assert!(w.plan(&want([f])).changes.is_empty());
+}
+
+#[test]
+fn an_icon_outdates_the_cache_of_its_theme_and_no_other() {
+    let w = World::new();
+    let stale = |theme: &str| {
+        let dir = w.at(&format!(".local/share/icons/{theme}"));
+        let secs = |p: PathBuf| fs::metadata(p).unwrap().mtime();
+        secs(dir.join("icon-theme.cache")) < secs(dir)
+    };
+    // The cache is written in the same second as the icon.
+    let cache = |theme: &str| {
+        let dir = w.at(&format!(".local/share/icons/{theme}"));
+        fs::create_dir_all(dir.join("48x48/apps")).unwrap();
+        fs::write(dir.join("icon-theme.cache"), "").unwrap();
+        let now = std::time::SystemTime::now();
+        fs::File::open(dir.join("icon-theme.cache")).unwrap().set_modified(now).unwrap();
+        fs::File::open(dir).unwrap().set_modified(now).unwrap();
+    };
+    cache("hicolor");
+    cache("Colloid");
+    w.apply(&want([text("~/.local/share/icons/hicolor/48x48/apps/a.png", "png")])).unwrap();
+    assert!(stale("hicolor"));
+    assert!(!stale("Colloid"));
+
+    cache("hicolor");
+    w.apply(&want([])).unwrap();
+    assert!(stale("hicolor"));
 }
 
 #[test]

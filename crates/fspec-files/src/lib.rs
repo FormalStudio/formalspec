@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail};
 use fspec_core::Scope;
 use fspec_core::apply::{Op, Records};
 use fspec_core::facts::Init;
+use fspec_core::icons::outdate_cache;
 use fspec_core::journal::{Journal, Undo, remove_any};
 use fspec_core::resource::{File, FileMode, Format, OnDrift, Resource, Secret};
 use fspec_core::runner::Cmd;
@@ -153,6 +154,9 @@ impl Backend for FileBackend {
                 Resource::Secret(s) => commit_secret(cx, op, s, staging, journal).with_context(|| s.path.clone())?,
                 _ => continue,
             };
+            if let Some(path) = target_path(cx, op.resource())? {
+                outdate_cache(&path);
+            }
             if let Some(record) = record {
                 records.insert(op.key.clone(), record);
             }
@@ -174,6 +178,7 @@ impl Backend for FileBackend {
             {
                 let path = cx.resolve(&f.path)?;
                 commit_link(cx, op, f, &path, journal).with_context(|| f.path.clone())?;
+                outdate_cache(&path);
             }
         }
         Ok(())

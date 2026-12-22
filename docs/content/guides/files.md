@@ -396,6 +396,9 @@ The home of the user running fspec stays usable even when it sits under a protec
   `/nix/store` that no longer exists, is replaced by a real directory.
 - Writing a file under `/etc/systemd/system`, `/etc/systemd/user` or `~/.config/systemd/user` runs
   `systemctl daemon-reload` (with `--user` in the user scope), so systemd sees the unit.
+- Writing or removing an icon under `icons/<theme>` updates the time of the theme's directory when
+  it holds an `icon-theme.cache`, so GTK and GNOME Shell stop trusting the old cache and show the
+  icon. Icons a package puts there with `share` do the same.
 - State keeps the sha256 of each managed file, the link target of each link, and the last-applied
   value of each owned key. [Paths](../reference/paths.md) lists where the state files live.
 

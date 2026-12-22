@@ -9,6 +9,7 @@ pub mod facts;
 pub mod fetch;
 pub mod fex;
 pub mod flock;
+pub mod icons;
 pub mod journal;
 pub mod lock;
 pub mod moss;
