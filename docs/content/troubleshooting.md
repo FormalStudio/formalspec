@@ -14,7 +14,8 @@ step, the step comes first and the cause follows under `Caused by:`:
 Error: preparing store
 
 Caused by:
-    pkg ripgrep is not in fspec.lock, run fspec update
+    0: checking ripgrep
+    1: it has no executables to link, no share and no apps
 ```
 
 Read the last line first. It is the actual cause.
@@ -42,17 +43,9 @@ updated, so you can also wait for the reset and run `fspec update` again.
 ## Apply tells you to run fspec update
 
 ```
-Error: preparing store
-
-Caused by:
-    pkg ripgrep is not in fspec.lock, run fspec update
-```
-
-```
-Error: preparing store
-
-Caused by:
-    pkg ripgrep has no artifact for aarch64-darwin in fspec.lock, run fspec update
+Error: cannot apply:
+  pkg:fd: pkg fd is not in fspec.lock, run fspec update
+  pkg:ripgrep: pkg ripgrep has no artifact for aarch64-darwin in fspec.lock, run fspec update
 ```
 
 ```
@@ -87,11 +80,8 @@ host desktop
 ```
 
 ```
-Error: preparing store
-
-Caused by:
-    0: pkg bluez
-    1: patches changed, run fspec update
+Error: cannot apply:
+  pkg:bluez: pkg bluez: patches changed, run fspec update
 ```
 
 **Cause.** The lock records a hash of each package's `patches = [...]` files. You edited a patch

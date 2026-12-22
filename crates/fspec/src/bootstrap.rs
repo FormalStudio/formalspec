@@ -5,6 +5,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result};
 use fspec_core::engine::{BIN, NAME};
+use fspec_core::fetch::LiveFetch;
 use fspec_core::resource::Builder;
 use fspec_core::runner::{Cmd, Runner};
 use fspec_core::{Host, Lock, Paths, State};
@@ -106,7 +107,10 @@ fn resolve(
     let work = tempfile::tempdir()?;
     let out = work.path().join("out");
     match reference {
-        Some(reference) => fspec_store::pull_built(runner, reference, &work.path().join("oci"), &out, NAME)?,
+        Some(reference) => {
+            let fetch = LiveFetch::new();
+            fspec_store::pull_built(runner, &fetch, &lock, reference, &work.path().join("oci"), &out, NAME)?
+        }
         None => {
             let cache = fspec_build::cache_root()?;
             let pkg = fspec_core::engine::build_for(platform);

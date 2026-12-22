@@ -1,5 +1,5 @@
 //! Packages built by CI are pulled from an OCI registry with the `oras` CLI, through the
-//! runner, so the host needs `oras` and no compiler.
+//! runner, so the host needs `oras`, which the same apply may install, and no compiler.
 
 use std::fs;
 use std::path::Path;
@@ -21,14 +21,16 @@ struct Layer {
     annotations: std::collections::BTreeMap<String, String>,
 }
 
-/// `oras` as a pull runs it: on `path`, else the one in the store's own `bin`. A spec can install
+pub const ORAS: &str = "oras";
+
+/// The `oras` this host already has: on `path`, else in the store's own `bin`. A spec can install
 /// oras as a store package, and sudo's `secure_path` leaves that directory out.
-pub fn find(path: &str, bin: &Path) -> String {
-    let own = bin.join("oras");
-    if !std::env::split_paths(path).any(|d| d.join("oras").is_file()) && own.is_file() {
-        return own.display().to_string();
+pub fn find(path: &str, bin: &Path) -> Option<String> {
+    if std::env::split_paths(path).any(|d| d.join(ORAS).is_file()) {
+        return Some(ORAS.into());
     }
-    "oras".into()
+    let own = bin.join(ORAS);
+    own.is_file().then(|| own.display().to_string())
 }
 
 /// Pull `reference` (`registry/repo@sha256:...`) into `dir` with `oras` and return the artifact's
@@ -71,10 +73,10 @@ mod tests {
         fs::create_dir_all(&on_path).unwrap();
         fs::create_dir_all(&store).unwrap();
         let path = on_path.display().to_string();
-        assert_eq!(find(&path, &store), "oras");
+        assert_eq!(find(&path, &store), None);
         fs::write(store.join("oras"), "").unwrap();
-        assert_eq!(find(&path, &store), store.join("oras").display().to_string());
+        assert_eq!(find(&path, &store), Some(store.join("oras").display().to_string()));
         fs::write(on_path.join("oras"), "").unwrap();
-        assert_eq!(find(&path, &store), "oras");
+        assert_eq!(find(&path, &store).as_deref(), Some("oras"));
     }
 }

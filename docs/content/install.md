@@ -81,7 +81,7 @@ evaluating gets the locked one from `fspec apply --host <it>` run on a machine t
 | `gh` or `GITHUB_TOKEN` | More than 60 GitHub API requests an hour during `fspec update`, and private GitHub repositories (`gh:` loads, `git(...)` sources, release assets) |
 | `npm` | npm packages with runtime dependencies |
 | `podman` or `docker` | `git(...)` builds with `image =`, `lib()` lookups for apt, pacman and xbps, `container` in `dev.star` |
-| `oras` | Pulling CI-built packages from an OCI registry |
+| `oras` | Pulling CI-built packages from an OCI registry. A store package the spec declares does too |
 | `secret-tool` | Keyring items in [`fspec sync`](guides/sync.md) |
 
 ## Next step

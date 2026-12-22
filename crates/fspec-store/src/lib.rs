@@ -19,13 +19,14 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use fspec_core::apply::Records;
 use fspec_core::facts::{Init, Os};
+use fspec_core::fetch::Fetch;
 use fspec_core::journal::{Journal, copy_any, remove_any};
 use fspec_core::lock::{Artifact, LockedPkg};
 use fspec_core::par;
 use fspec_core::resource::{Pkg, PkgMode, Scope, Source};
 use fspec_core::runner::{Cmd, Runner};
 use fspec_core::state::Entry;
-use fspec_core::{Backend, Cx, Lock, Op, Phase, Resource, State};
+use fspec_core::{Backend, Cx, Facts, Lock, Op, Phase, Resource, State};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -37,11 +38,37 @@ pub use dev::{Unpacked, unpack_for_project};
 pub struct StoreBackend;
 
 /// Pull a CI-built package by its locked OCI reference into `scratch` and unpack it into `dest`,
-/// outside any apply: how a remote apply hands an older host the locked engine.
-pub fn pull_built(runner: &dyn Runner, reference: &str, scratch: &Path, dest: &Path, name: &str) -> Result<()> {
-    let oras = oci::find(&search_path(), Path::new("/opt/fspec/current/bin"));
-    let body = oci::pull(runner, &oras, reference, scratch)?;
+/// outside any apply: how a remote apply hands an older host the locked engine. A machine without
+/// `oras`, such as one before its first apply, pulls with the one `lock` has for it.
+pub fn pull_built(
+    runner: &dyn Runner,
+    fetch: &dyn Fetch,
+    lock: &Lock,
+    reference: &str,
+    scratch: &Path,
+    dest: &Path,
+    name: &str,
+) -> Result<()> {
+    let oras = match oci::find(&search_path(), Path::new("/opt/fspec/current/bin")) {
+        Some(oras) => Some(oras),
+        // An artifact with a name like this one's is refused, so the pull leaves it alone.
+        None => locked_oras(fetch, lock, &Facts::probe_local().0, &scratch.join(".oras"))?,
+    };
+    let body = oci::pull(runner, oras.as_deref().unwrap_or(oci::ORAS), reference, scratch)?;
     archive::unpack(&body, dest, name)
+}
+
+/// The `oras` that `lock` has a download of for `platform`, unpacked into `dest`.
+fn locked_oras(fetch: &dyn Fetch, lock: &Lock, platform: &str, dest: &Path) -> Result<Option<String>> {
+    let download = |l: &LockedPkg| {
+        let artifact = l.artifacts.get(platform)?;
+        Some((artifact.url.clone()?, artifact.hash.clone()?))
+    };
+    let Some((url, hash)) = lock.named(oci::ORAS).find_map(download) else { return Ok(None) };
+    let body = fetch.get(&url)?;
+    archive::verify(&body, &hash).with_context(|| format!("verifying {url}"))?;
+    archive::unpack(&body, dest, oci::ORAS).with_context(|| format!("unpacking {url}"))?;
+    Ok(discover(dest).get(oci::ORAS).map(|rel| dest.join(rel).display().to_string()))
 }
 
 /// Unpack a package archive `fspec build` wrote into `dest`.
@@ -194,13 +221,35 @@ fn target<'a>(cx: &'a Cx, p: &'a Pkg) -> Result<Target<'a>> {
 }
 
 /// A self_managed package keeps whatever it has once installed.
-fn keeps_installed(cx: &Cx, op: &Op, p: &Pkg) -> Option<Installed> {
+fn keeps_installed(cx: &Cx, current: Option<&Entry>, p: &Pkg) -> Option<Installed> {
     if p.mode != PkgMode::SelfManaged {
         return None;
     }
-    let Entry { resource: Resource::Pkg(old), record, .. } = op.current.as_ref()? else { return None };
+    let Entry { resource: Resource::Pkg(old), record, .. } = current? else { return None };
     let inst = Installed::from_record(record)?;
     (old.source == p.source && inst.exists(&cx.paths.fspec_root())).then_some(inst)
+}
+
+fn is_oras(p: &Pkg) -> bool {
+    p.name == oci::ORAS || p.bins.iter().any(|b| b == oci::ORAS)
+}
+
+/// The `oras` to pull with: the one this apply installs, in the store or still in `staging`, else
+/// the one the host has.
+fn oras(cx: &Cx, ops: &[Op], staging: &Path) -> Result<Option<String>> {
+    for op in ops.iter().filter(|o| !o.is_removal()) {
+        let p = pkg_of(op)?;
+        if !is_oras(p) || keeps_installed(cx, op.current.as_ref(), p).is_some() {
+            continue;
+        }
+        let Target { dirname, artifact, .. } = target(cx, p)?;
+        let trees = [cx.paths.fspec_root(), staging.to_path_buf()].map(|d| d.join("store").join(&dirname));
+        let Some(tree) = trees.into_iter().find(|t| t.is_dir()) else { continue };
+        if let Some(rel) = bins_of(p, artifact, &tree)?.get(oci::ORAS) {
+            return Ok(Some(tree.join(rel).display().to_string()));
+        }
+    }
+    Ok(oci::find(&search_path(), &cx.paths.fspec_root().join("current/bin")))
 }
 
 fn pkg_of(op: &Op) -> Result<&Pkg> {
@@ -285,7 +334,15 @@ impl Backend for StoreBackend {
                 bail!("parts: `{dest}` must be a path inside the package and take a url(...) source");
             }
         }
-        Ok(())
+        let Err(e) = target(cx, p) else { return Ok(()) };
+        // What is installed and stays as it is needs nothing from the lock.
+        let state = State::load(&cx.state_dir().join("state.json"))?;
+        let entry = state.entries.get(&r.key());
+        let stays = match entry {
+            Some(entry) => entry.resource == *r && self.drift(cx, entry)?.is_empty(),
+            None => false,
+        };
+        if stays || keeps_installed(cx, entry, p).is_some() { Ok(()) } else { Err(e) }
     }
 
     /// The lock moved past the installed version (pinned only), or a link went missing.
@@ -327,29 +384,34 @@ impl Backend for StoreBackend {
 
     /// Downloads and registry pulls wait on the network, so they run at once, each into its own
     /// staging directory. Builds run after them, one at a time: each takes the whole machine
-    /// and shares the build cache.
+    /// and shares the build cache. An `oras` comes before all of them, for the pulls.
     fn prepare(&self, cx: &Cx, ops: &[Op], staging: &Path) -> Result<()> {
         let root = cx.paths.fspec_root();
         let mut archives = Vec::new();
         for op in ops.iter().filter(|o| !o.is_removal()) {
             let p = pkg_of(op)?;
-            if keeps_installed(cx, op, p).is_some() {
+            if keeps_installed(cx, op.current.as_ref(), p).is_some() {
                 continue;
             }
             let Target { origin, dirname, artifact, .. } = target(cx, p)?;
             if root.join("store").join(&dirname).exists()
-                || missing_tool(p, &origin, &search_path(), npm::BREW).is_some()
                 || !p.build.is_empty() && artifact.fex.is_some() && !fex::ready(cx)
             {
                 continue;
             }
             archives.push((p, origin, dirname, artifact));
         }
-        let (builds, fetches): (Vec<_>, Vec<_>) =
-            archives.into_iter().partition(|(_, origin, _, _)| matches!(origin, Origin::Build { .. }));
         let stage = |(p, origin, dirname, artifact): &(&Pkg, Origin, String, &Artifact)| -> Result<()> {
+            let tool = oras(cx, ops, staging)?;
+            let waits = match origin {
+                Origin::Oci { .. } => tool.is_none(),
+                _ => missing_tool(p, origin, &search_path(), npm::BREW).is_some(),
+            };
+            if waits {
+                return Ok(());
+            }
             let staged = staging.join("store").join(dirname);
-            unpack_into(cx, p, origin, dirname, &staged, staging)?;
+            unpack_into(cx, p, origin, tool.as_deref(), dirname, &staged, staging)?;
             fex::finish(cx, p, artifact, dirname, &staged)?;
             // A wrong `bins`, `links` or `share` fails here, before an earlier phase has
             // installed the distro's packages that a rollback would then remove again.
@@ -357,6 +419,10 @@ impl Backend for StoreBackend {
                 .and_then(|bins| check_tree(p, &bins, &staged))
                 .with_context(|| format!("checking {}", p.name))
         };
+        let (first, rest): (Vec<_>, Vec<_>) = archives.into_iter().partition(|(p, ..)| is_oras(p));
+        first.iter().try_for_each(stage)?;
+        let (builds, fetches): (Vec<_>, Vec<_>) =
+            rest.into_iter().partition(|(_, origin, _, _)| matches!(origin, Origin::Build { .. }));
         par::try_map(&fetches, stage)?;
         builds.iter().try_for_each(stage)
     }
@@ -395,10 +461,10 @@ impl Backend for StoreBackend {
             if op.is_removal() {
                 continue;
             }
-            let inst = match keeps_installed(cx, op, p) {
+            let inst = match keeps_installed(cx, op.current.as_ref(), p) {
                 // A self-managed package keeps its tree, not the apps an older spec listed.
                 Some(kept) => Installed { apps: p.apps.clone(), ..kept },
-                None => match install(cx, p, staging, journal) {
+                None => match install(cx, p, ops, staging, journal) {
                     Ok(inst) => inst,
                     Err(e) => match awaited_tool(cx, op, p).filter(|t| fspec_core::runner::not_found(&e, t)) {
                         Some(tool) => {
@@ -512,7 +578,15 @@ fn unpack(cx: &Cx, body: &[u8], dest: &Path, name: &str) -> Result<()> {
     archive::unpack(body, dest, name)
 }
 
-fn unpack_into(cx: &Cx, p: &Pkg, origin: &Origin, dirname: &str, dest: &Path, scratch: &Path) -> Result<()> {
+fn unpack_into(
+    cx: &Cx,
+    p: &Pkg,
+    origin: &Origin,
+    oras: Option<&str>,
+    dirname: &str,
+    dest: &Path,
+    scratch: &Path,
+) -> Result<()> {
     match origin {
         Origin::Build { url, rev } => {
             let (platform, out) = (cx.facts.platform(), scratch.join("build").join(dirname));
@@ -535,8 +609,8 @@ fn unpack_into(cx: &Cx, p: &Pkg, origin: &Origin, dirname: &str, dest: &Path, sc
             unpack(cx, &body, dest, &p.name).with_context(|| format!("unpacking {}", built.display()))?;
         }
         Origin::Oci { reference } => {
-            let oras = oci::find(&search_path(), &cx.paths.fspec_root().join("current/bin"));
-            let body = oci::pull(cx.runner, &oras, reference, &scratch.join("oci").join(dirname))
+            let scratch = scratch.join("oci").join(dirname);
+            let body = oci::pull(cx.runner, oras.unwrap_or(oci::ORAS), reference, &scratch)
                 .with_context(|| format!("pulling {reference}"))?;
             unpack(cx, &body, dest, &p.name).with_context(|| format!("unpacking {reference}"))?;
         }
@@ -653,7 +727,7 @@ struct Sidecar {
 }
 
 /// Put the package's tree in the store (unless it is already there) and work out its executables.
-fn install(cx: &Cx, p: &Pkg, staging: &Path, journal: &mut Journal) -> Result<Installed> {
+fn install(cx: &Cx, p: &Pkg, ops: &[Op], staging: &Path, journal: &mut Journal) -> Result<Installed> {
     let root = cx.paths.fspec_root();
     let t = target(cx, p)?;
     let Target { dirname, artifact, .. } = &t;
@@ -665,7 +739,8 @@ fn install(cx: &Cx, p: &Pkg, staging: &Path, journal: &mut Journal) -> Result<In
         let from = staging.join("store").join(dirname);
         if !from.exists() {
             // Prepare skipped it: its build tool was not installed yet.
-            unpack_into(cx, p, &t.origin, dirname, &from, staging)?;
+            let oras = oras(cx, ops, staging)?;
+            unpack_into(cx, p, &t.origin, oras.as_deref(), dirname, &from, staging)?;
             fex::finish(cx, p, artifact, dirname, &from)?;
         }
         fs::rename(&from, &live).or_else(|_| copy_any(&from, &live).and_then(|()| remove_any(&from)))?;
@@ -928,6 +1003,27 @@ mod tests {
         fs::write(bin.join("oras"), "").unwrap();
         assert_eq!(missing_tool(&npm, &url, path, &kegs), None);
         assert_eq!(missing_tool(&git, &oci, path, &kegs), None);
+    }
+
+    #[test]
+    fn a_machine_without_oras_gets_the_locked_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = b"\x7fELF oras".to_vec();
+        let mut lock = Lock::default();
+        let download = serde_json::json!({"url": "https://example/oras", "hash": sri_sha256(&body)});
+        for locked in [
+            serde_json::json!({"name": "oras", "source": "brew"}),
+            serde_json::json!({"name": "oras", "source": "github:oras-project/oras", "aarch64-linux": download}),
+        ] {
+            lock.upsert(serde_json::from_value(locked).unwrap());
+        }
+        let fetch = fspec_core::fetch::MapFetch::default().with("https://example/oras", body.clone());
+        let at = dir.path().join(".oras");
+        assert_eq!(locked_oras(&fetch, &lock, "x86_64-linux", &at).unwrap(), None);
+        let found = locked_oras(&fetch, &lock, "aarch64-linux", &at).unwrap().unwrap();
+        assert_eq!(fs::read(&found).unwrap(), body);
+        let other = fspec_core::fetch::MapFetch::default().with("https://example/oras", b"other".to_vec());
+        assert!(locked_oras(&other, &lock, "aarch64-linux", &at).is_err());
     }
 
     #[test]

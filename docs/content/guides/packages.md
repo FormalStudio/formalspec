@@ -196,8 +196,12 @@ its `bin` entries are linked. A package with dependencies is installed with
 `npm install --omit=dev --prefix <dir>`, so the host needs `npm` on `PATH`. A Mac with Homebrew's
 `node@24` (or another `node@N`) and no `npm` on `PATH` uses the one in that keg. On a new Mac the
 first apply reaches these packages before Homebrew has installed Node, so it defers them and the
-second apply installs them. The same goes for CI-built `git(...)` packages, which need `oras`:
-on `PATH`, or installed by the spec as a store package, which root's `PATH` under sudo leaves out.
+second apply installs them.
+
+CI-built `git(...)` packages need `oras`. Declared as a store package, such as
+`github("oras-project/oras")`, it is installed first and the same apply pulls with it. Otherwise it
+has to be on `PATH`. On a new Mac that gets `oras` from Homebrew, these packages also wait for the
+second apply.
 
 ### cargo
 
@@ -261,10 +265,11 @@ fspec update ripgrep fd
 The other entries stay as they are. A name no host declares fails with
 ``no host declares a package named `<name>` ``.
 
-Each entry holds an artifact for every platform the hosts that declare the package run on. A
-host that applies a package the lock has no artifact for fails with
-`pkg <name> has no artifact for <platform> in fspec.lock, run fspec update`. The
-[lock file reference](../reference/lock-file.md) describes every field.
+Each entry holds an artifact for every platform the hosts that declare the package run on.
+`fspec plan` lists every package it would install that the lock has no artifact for, as
+`pkg <name> has no artifact for <platform> in fspec.lock, run fspec update`, and `fspec apply`
+stops there with the same list. The [lock file reference](../reference/lock-file.md) describes
+every field.
 
 On a Mac with Aurora Silicon, a package without an ARM build gets its x86_64 one, run by an
 emulator. See [Programs without an ARM build](system-layer.md#programs-without-an-arm-build).

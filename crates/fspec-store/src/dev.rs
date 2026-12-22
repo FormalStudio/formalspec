@@ -35,7 +35,8 @@ pub fn unpack_for_project(cx: &Cx, p: &Pkg, shared: &Path, own: &Path) -> Result
                 remove_any(&work)?;
             }
             let tree = work.join("tree");
-            unpack_into(cx, p, &t.origin, &t.dirname, &tree, &work)
+            let oras = crate::oras(cx, &[], &work)?;
+            unpack_into(cx, p, &t.origin, oras.as_deref(), &t.dirname, &tree, &work)
                 .with_context(|| format!("unpacking {} {}", p.name, t.version))?;
             fs::rename(&tree, &dir).with_context(|| format!("moving {} into {}", p.name, own.display()))?;
             remove_any(&work)?;

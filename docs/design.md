@@ -375,10 +375,12 @@ change: GitHub's Ubuntu runners have podman.
 title). The lock pins the manifest digest.
 
 **On the host.** A package whose locked artifact has `oci` is pulled with
-`oras pull <ref> -o <staging>` through the `Runner` (so `oras` must be on
-PATH), the layer file is hashed against the layer digest in
+`oras pull <ref> -o <staging>` through the `Runner`, the layer file is hashed
+against the layer digest in
 `oras manifest fetch <ref>`, unpacked, and installed like any other store
-package. A reference without a digest is refused. The store keys a `git`
+package. The `oras` is the one the same apply installs as a store package, which
+is unpacked before anything is pulled, else the one on PATH or in `current/bin`.
+A reference without a digest is refused. The store keys a `git`
 package by its url, rev, patches and recipe, not by where the build came from,
 so a host that built it before CI recorded the digest keeps its copy. The host
 takes `oci` only when the artifact's `build` is its own key for the package: a
@@ -2810,7 +2812,8 @@ host whose applies recorded no commit (a dirty or unversioned tree), keeps the
 error. The error leads with the revision mismatch and names `fspec apply --host`
 from a machine on the locked engine as the way to upgrade. On another revision it hands the same
 command to the locked engine once: the installed `/usr/local/bin/fspec` when
-that is the locked one, otherwise a pulled or built copy, which is installed to
+that is the locked one, otherwise a pulled or built copy (a machine without
+`oras` pulls with the lock's own download of it), which is installed to
 `/usr/local/bin/fspec` with sudo first, as a remote apply installs it. The system
 scope's sudo end runs that same engine, skips this check (`--local`), and a narrow
 sudo rule names only that path, so a copy run from a temporary directory would
@@ -3046,6 +3049,8 @@ whose shape belongs to the backend that applied it.
 
 Backends implement one trait: `handles` claims resources on a host (exactly one
 backend per resource, or `plan` lists it as unsupported and `apply` refuses),
+`check` adds to that list what else would fail an apply, such as a package to
+install that the lock has no artifact for,
 `drift` reports live divergence for unchanged resources, `prepare` fetches and
 renders into a staging directory (the store also checks there that a package
 holds the `bins`, `links`, `share`, `etc` and `apps` the spec names, so a wrong

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use fspec_core::engine;
+use fspec_core::fetch::LiveFetch;
 use fspec_core::lock::{Lock, SHIPPED_LOADS, loads_cache};
 use fspec_core::runner::{Cmd, Output, Runner};
 use fspec_core::{Facts, Host, Paths, Plan, State};
@@ -301,7 +302,8 @@ impl Remote<'_> {
         match locked_engine(&lock, &platform) {
             Some(reference) => {
                 eprintln!("fspec: {alias} {}, installing the locked fspec there first", runs(engine));
-                fspec_store::pull_built(self.runner, reference, &tmp.path().join("oci"), &dest, engine::NAME)
+                let (fetch, scratch) = (LiveFetch::new(), tmp.path().join("oci"));
+                fspec_store::pull_built(self.runner, &fetch, &lock, reference, &scratch, &dest, engine::NAME)
                     .context("pulling the locked fspec, which needs oras on this machine")?;
             }
             None => self.build_engine(host, alias, &platform, engine, &lock, tmp.path(), &dest)?,

@@ -951,6 +951,67 @@ fn a_ci_built_package_is_pulled_with_oras_and_installed() {
     assert!(w.plan(&[git_pkg()]).changes.is_empty());
 }
 
+/// The store has it in staging while the packages are prepared, whatever the order of the names, and
+/// at its own path when the version was installed before.
+#[test]
+fn a_declared_oras_is_installed_first_and_pulls_the_rest_of_the_same_apply() {
+    struct Shared(std::sync::Arc<FakeOras>);
+    impl Runner for Shared {
+        fn run(&self, cmd: &Cmd) -> anyhow::Result<Output> {
+            assert!(Path::new(&cmd.program).is_file(), "{cmd}");
+            self.0.run(cmd)
+        }
+    }
+    let mut zoras = aqua("zoras");
+    let Resource::Pkg(p) = &mut zoras.resource else { unreachable!() };
+    p.bins = vec!["oras".into()];
+    let want = [git_pkg(), zoras];
+    let mut w = World::new();
+    lock_git(&mut w, REF);
+    let body = tgz(&[("oras", "#!/bin/sh\n", 0o755)]);
+    w.lock.upsert(locked("zoras", "aqua:zoras", "1.4.0", "https://example/oras.tgz", &body));
+    w.fetch = MapFetch::default().with("https://example/oras.tgz", body);
+    let fake = std::sync::Arc::new(FakeOras::new(tar_zst("tool", "#!/bin/sh\necho from ci\n")));
+    w.runner = Box::new(Shared(fake.clone()));
+    w.apply(&want).unwrap();
+    assert_eq!(w.run("tool"), "from ci");
+    let pull = std::mem::take(&mut *fake.calls.lock().unwrap()).remove(0);
+    assert!(pull.contains("/staging/") && pull.contains(&format!("/oras pull {REF}")), "{pull}");
+
+    w.apply(&[]).unwrap();
+    for entry in fs::read_dir(w.root().join("store")).unwrap().flatten() {
+        if entry.file_name().to_string_lossy().contains("-tool-") && entry.path().is_dir() {
+            fs::remove_dir_all(entry.path()).unwrap();
+        }
+    }
+    w.apply(&want).unwrap();
+    let pull = fake.calls.lock().unwrap().remove(0);
+    assert!(pull.starts_with(&w.root().join("store").display().to_string()), "{pull}");
+}
+
+#[test]
+fn the_plan_names_every_package_the_lock_cannot_install_here() {
+    let mut w = World::new();
+    lock_tool(&mut w, hello("1.0.0"));
+    w.apply(&[aqua("tool")]).unwrap();
+    // The installed one needs nothing from the lock until something about it changes.
+    for name in ["tool", "geist-font", "geist-mono"] {
+        let mut l = locked(name, &format!("aqua:{name}"), "1.0.0", "https://example/x", b"");
+        let artifact = l.artifacts.remove(PLATFORM).unwrap();
+        l.artifacts.insert("x86_64-linux".into(), artifact);
+        w.lock.upsert(l);
+    }
+    let missing =
+        |name: &str| format!("pkg:{name}: pkg {name} has no artifact for {PLATFORM} in fspec.lock, run fspec update");
+    let want = [aqua("tool"), aqua("geist-font"), aqua("geist-mono")];
+    assert_eq!(w.plan(&want).unsupported, [missing("geist-font"), missing("geist-mono")]);
+    let err = format!("{:#}", w.apply(&want).unwrap_err());
+    assert!(err.contains(&missing("geist-font")) && err.contains(&missing("geist-mono")), "{err}");
+
+    fs::remove_file(w.root().join("current/bin/hello")).unwrap();
+    assert_eq!(w.plan(&want[..1]).unsupported, [missing("tool")]);
+}
+
 #[test]
 fn an_oci_layer_that_does_not_match_its_manifest_is_refused() {
     let mut w = World::new();
