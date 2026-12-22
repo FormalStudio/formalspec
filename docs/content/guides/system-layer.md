@@ -379,13 +379,14 @@ a config file the package marks for backup keeps the spec's content and gets the
 `.pacnew`, and any other is replaced until the next apply writes the spec's back.
 
 A `"!name"` entry removes that package. pacman has no removal inside an install, so apply removes it
-right before the install, with `pacman -Rdd` when a package in that install provides what it did
-(`"dracut", "!mkinitcpio"`), and reinstalls it if the install fails. Once the install succeeds the
-removal stands even if a later part of the apply fails, as zypper's single transaction does, since
-the replacement stays and would conflict. When nothing in the install replaces it, the removal is a
-plain `pacman -R` and fails when an installed package still needs it. Declare the replacement by
-name in that case. With nothing to install, a failed apply undoes the removal. A name that another
-installed package only provides (tuned-ppd provides power-profiles-daemon) is not installed.
+right before the install of what replaces it (`"dracut", "!mkinitcpio"`), and reinstalls it if the
+install fails. Once the install succeeds the removal stands even if a later part of the apply fails,
+as zypper's single transaction does, since the replacement stays and would conflict. The removal is
+a `pacman -R` that counts what the new packages provide as installed. It fails, with pacman's
+reason, when an installed package needs something they do not provide: `jack2-dbus` needs `jack2`
+itself, so replacing that with `pipewire-jack` takes a `"!jack2-dbus"` too. With nothing to install,
+a failed apply undoes the removal. A name that another installed package only provides (tuned-ppd
+provides power-profiles-daemon) is not installed.
 
 `pkg(..., source = pacman())` on a CachyOS host locks the file from the first of those repos that
 carries the package, also when `fspec update` runs on a machine that is not CachyOS: it reads the

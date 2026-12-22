@@ -13,15 +13,21 @@ use crate::runner::{Cmd, Runner};
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "undo", rename_all = "snake_case")]
 pub enum Undo {
-    /// Put `backup` back at `path`, or remove `path` when nothing was there before.
-    RestorePath { path: PathBuf, backup: Option<PathBuf> },
+    /// Put `backup` back at `path`, or remove `path` when nothing was there before. One marked
+    /// `for_commands` may be written again to undo a command, so it goes again after each try.
+    RestorePath {
+        path: PathBuf,
+        backup: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        for_commands: bool,
+    },
     /// Move `from` back to `to`, if `from` is still there. Used for app data in and out of the trash.
     Move { from: PathBuf, to: PathBuf },
     /// Reverse a package manager, init or bootc operation.
     Run { cmd: Cmd },
-    /// A command that is not needed, and would fail, once `unless` exits 0: putting back a package
-    /// whose replacement is in.
-    RunUnless { cmd: Cmd, unless: Cmd },
+    /// A command that is not needed, and would fail, once `unless` prints `prints`: putting back a
+    /// package whose replacement is in.
+    RunUnless { cmd: Cmd, unless: Cmd, prints: String },
     /// A command that needs every other step undone first, run after them: loading a launchd job
     /// again once the plist and the store's `current` link are back.
     Late { cmd: Cmd },
@@ -30,10 +36,10 @@ pub enum Undo {
 impl Undo {
     fn name(&self) -> String {
         match self {
-            Undo::RestorePath { path, backup: Some(b) } => {
+            Undo::RestorePath { path, backup: Some(b), .. } => {
                 format!("restoring {} from {}", path.display(), b.display())
             }
-            Undo::RestorePath { path, backup: None } => format!("removing {}", path.display()),
+            Undo::RestorePath { path, backup: None, .. } => format!("removing {}", path.display()),
             Undo::Move { from, to } => format!("moving {} back to {}", from.display(), to.display()),
             Undo::Run { cmd } | Undo::RunUnless { cmd, .. } | Undo::Late { cmd } => format!("`{cmd}`"),
         }
@@ -148,6 +154,15 @@ impl Journal {
     /// Save whatever is at `path` (file, symlink or directory) so a rollback restores it, and
     /// record the step. Call before writing, replacing or removing `path`.
     pub fn backup(&mut self, path: &Path) -> Result<()> {
+        self.save(path, false)
+    }
+
+    /// [`Journal::backup`] of a file that undoing a later command needs as this apply writes it.
+    pub fn backup_for_commands(&mut self, path: &Path) -> Result<()> {
+        self.save(path, true)
+    }
+
+    fn save(&mut self, path: &Path, for_commands: bool) -> Result<()> {
         let backup = match fs::symlink_metadata(path) {
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
@@ -157,7 +172,7 @@ impl Journal {
                 Some(dest)
             }
         };
-        self.record(Undo::RestorePath { path: path.into(), backup })
+        self.record(Undo::RestorePath { path: path.into(), backup, for_commands })
     }
 
     /// Replay the steps backwards, [`Undo::Late`] ones last. Keeps going past a failing step and
@@ -170,18 +185,21 @@ impl Journal {
         let mut errors = Vec::new();
         self.steps.sort_by_key(|s| !matches!(s, Undo::Late { .. }));
         let mut failed: Vec<PathBuf> = Vec::new();
+        let mut command_failed = false;
         for i in (0..self.steps.len()).rev() {
             let step = &self.steps[i];
             if let Err(e) = undo(step, runner) {
                 let (name, e) = (step.name(), format!("{e:#}"));
                 errors.push(if e.contains(&name) { e } else { format!("{name}: {e}") });
                 failed.extend(step.paths().map(Path::to_path_buf));
+                command_failed |= step.paths().next().is_none();
                 continue;
             }
             // Tried again, a failed step would write over what an older backup of its path put
             // back here, so that one goes again after it. A late step needs all of them.
             let again = match step {
                 Undo::Late { .. } => !errors.is_empty(),
+                Undo::RestorePath { for_commands: true, .. } if command_failed => true,
                 step => step.paths().any(|p| failed.iter().any(|f| p.starts_with(f) || f.starts_with(p))),
             };
             if again {
@@ -255,7 +273,7 @@ fn committed_generation(path: &Path) -> Result<Option<u64>> {
 
 fn undo(step: &Undo, runner: &dyn Runner) -> Result<()> {
     match step {
-        Undo::RestorePath { path, backup } => {
+        Undo::RestorePath { path, backup, .. } => {
             if let Some(b) = backup.as_ref().filter(|b| fs::symlink_metadata(b).is_err()) {
                 bail!("not restoring {}: its backup {} is missing", path.display(), b.display());
             }
@@ -278,7 +296,7 @@ fn undo(step: &Undo, runner: &dyn Runner) -> Result<()> {
             }
             Ok(())
         }
-        Undo::RunUnless { unless, .. } if runner.run(unless)?.status == 0 => Ok(()),
+        Undo::RunUnless { unless, prints, .. } if runner.run(unless)?.stdout.trim_end() == prints => Ok(()),
         Undo::Run { cmd } | Undo::RunUnless { cmd, .. } | Undo::Late { cmd } => runner.check(cmd).map(drop),
     }
 }
@@ -466,14 +484,37 @@ mod tests {
     #[test]
     fn a_command_with_a_condition_runs_until_it_holds() {
         let dir = tempfile::tempdir().unwrap();
-        let undo = |runner: &RecordingRunner| {
+        let undo = |installed: &str| {
+            let runner = RecordingRunner::default();
+            runner.respond("query", crate::runner::Output { stdout: installed.into(), ..Default::default() });
             let mut j = Journal::begin(dir.path(), 1).unwrap();
-            j.record(Undo::RunUnless { cmd: Cmd::new("reinstall"), unless: Cmd::new("replaced") }).unwrap();
-            j.rollback(runner).unwrap();
+            let unless = Cmd::new("query").arg("rust");
+            j.record(Undo::RunUnless { cmd: Cmd::new("reinstall"), unless, prints: "rust".into() }).unwrap();
+            j.rollback(&runner).unwrap();
             runner.lines()
         };
-        assert_eq!(undo(&fails("replaced")), ["replaced", "reinstall"]);
-        assert_eq!(undo(&RecordingRunner::default()), ["replaced"]);
+        assert_eq!(undo("rustup\n"), ["query rust", "reinstall"]);
+        assert_eq!(undo("rust\n"), ["query rust"]);
+    }
+
+    #[test]
+    fn a_file_a_pending_command_writes_is_restored_after_each_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, conf) = (dir.path().join("state"), dir.path().join("pacman.conf"));
+        fs::write(&conf, "old").unwrap();
+        let mut j = Journal::begin(&state, 1).unwrap();
+        j.backup_for_commands(&conf).unwrap();
+        j.record(Undo::Run { cmd: Cmd::new("reinstall") }).unwrap();
+        j.rollback(&fails("reinstall")).unwrap_err();
+        for runner in [fails("reinstall"), RecordingRunner::default()] {
+            fs::write(&conf, "new").unwrap();
+            let done = Journal::recover(&state, &runner);
+            assert_eq!(
+                (done.is_ok(), fs::read_to_string(&conf).unwrap()),
+                (!state.join("journal.json").exists(), "old".into())
+            );
+        }
+        assert!(!state.join("journal.json").exists());
     }
 
     #[test]

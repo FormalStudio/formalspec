@@ -1758,22 +1758,18 @@ fn a_bang_name_on_pacman_goes_before_the_package_that_replaces_it() {
     let w = World::on("arch", &[]);
     w.answer("pacman -Q rust", 0, "rust 1:1.91.0-1");
     w.answer("pacman -Q rustup", 1, "");
-    // As pacman wraps it.
-    w.answer(
-        "pacman -Si",
-        0,
-        "Name            : rustup\nProvides        : cargo\n                  rust=1.91\nReplaces : None\n",
-    );
+    w.answer("pacman -Sp", 0, "gcc-libs|15|libgcc\nrustup|1.28.2-1|cargo rust=1.91\n");
+    w.answer("pacman -Rp", 0, "rust|1:1.91.0-1|cargo rustfmt\n");
     w.answer("pacman -S --noconfirm --needed --overwrite /etc/* rustup", 1, "");
     assert!(w.apply(Scope::System, &[distro_res("arch", &["rustup", "!rust"])]).is_err());
     let changes = |w: &World| -> Vec<String> {
-        w.take().into_iter().filter(|l| l.starts_with("pacman -R") || l.starts_with("pacman -S ")).collect()
+        w.take().into_iter().filter(|l| l.starts_with("pacman -R ") || l.starts_with("pacman -S ")).collect()
     };
     let lines = changes(&w);
     assert_eq!(
         lines,
         [
-            "pacman -Rdd --noconfirm rust",
+            "pacman -R --noconfirm --assume-installed cargo --assume-installed rust=1.91 rust",
             "pacman -S --noconfirm --needed --overwrite /etc/* rustup",
             "pacman -S --noconfirm --needed --overwrite /etc/* rust"
         ]
@@ -1781,9 +1777,10 @@ fn a_bang_name_on_pacman_goes_before_the_package_that_replaces_it() {
 
     // One that does not provide it replaces nothing, so what needs rust still counts.
     let w = World::on("arch", &[]);
-    w.answer("pacman -Q", 1, "");
+    w.answer("pacman -Q ", 1, "");
     w.answer("pacman -Q rust", 0, "rust 1:1.91.0-1");
-    w.answer("pacman -Si", 0, "Name            : htop\nProvides        : None\n");
+    w.answer("pacman -Sp", 0, "htop|3.5.3-1|\n");
+    w.answer("pacman -Rp", 0, "rust|1:1.91.0-1|cargo\n");
     w.apply(Scope::System, &[distro_res("arch", &["htop", "!rust"])]).unwrap();
     assert_eq!(changes(&w), ["pacman -R --noconfirm rust", "pacman -S --noconfirm --needed --overwrite /etc/* htop"]);
 
@@ -2303,7 +2300,7 @@ fn aurora() -> World {
 }
 
 fn pacman_changes(w: &World) -> Vec<String> {
-    let changes = ["pacman -S --", "pacman -Sy", "pacman -R", "pacman -U"];
+    let changes = ["pacman -S --", "pacman -Syu", "pacman -R ", "pacman -U"];
     w.take().into_iter().filter(|l| changes.iter().any(|c| l.starts_with(c))).collect()
 }
 

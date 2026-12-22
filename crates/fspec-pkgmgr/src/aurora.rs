@@ -30,7 +30,7 @@ const UNCONFIRMED: &str = "boot-unconfirmed";
 
 /// Whether `cmd` can change packages: everything pacman does but a query and a dry run.
 fn mutates(cmd: &Cmd) -> bool {
-    let query = |op: &str| op.starts_with("-Q") || op.starts_with("-T") || op == "-Sp" || op == "-Si";
+    let query = |op: &str| op.starts_with("-Q") || op.starts_with("-T") || op == "-Sp" || op == "-Rp";
     cmd.program.rsplit('/').next() == Some("pacman") && !cmd.args.first().is_some_and(|op| query(op))
 }
 

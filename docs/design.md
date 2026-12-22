@@ -879,7 +879,9 @@ farm links into.
    else. Until it works no apply of that scope runs, so the error names the
    step, why it failed and the `rm` of the journal that gives up on it. An
    older backup of a path that failed to restore stays as well, and so do the
-   steps that go last, since a retry has to end at the same state.
+   steps that go last, since a retry has to end at the same state. So do the
+   files of Aurora's pin while a command is left to undo, which needs the pin
+   in place each time.
 
 Each scope's apply holds `<state dir>/apply.lock` from before that recovery to
 the end, with its pid and start time in the file. A second apply of the same
@@ -1400,12 +1402,14 @@ transaction, including when every positive package is already installed, for one
 (`"tuned-ppd", "!power-profiles-daemon"`); drift reports it when it comes
 back. pacman has no removal inside an install, so on Arch and CachyOS a `!name`
 that is installed under that name (not only provided by another package, as
-tuned-ppd provides power-profiles-daemon) goes right before the install. When a
-package about to arrive provides it, or something it provides (`pacman -Si`:
-rustup for rust, dracut for mkinitcpio's initramfs), that is a `pacman -Rdd`.
-Otherwise it is a plain `pacman -R`, which keeps the dependency check. The
-reinstall is journaled ahead of the removal, and skipped once the new packages
-are in, which it would conflict with.
+tuned-ppd provides power-profiles-daemon) goes right before the install, with
+`pacman -R` and its dependency check. What the packages about to arrive provide
+in its place (rustup for rust, dracut for mkinitcpio's initramfs) counts as
+there: `pacman -Sp` lists them, and each capability goes in as
+`--assume-installed <name>=<version>`. When pacman still refuses, something
+needs what the replacement does not provide, and the apply fails with pacman's
+reason. The reinstall is journaled ahead of the removal, and skipped once the
+new packages are in, which it would conflict with.
 zypper removes a dropped name with `--clean-deps`, so the packages only it
 pulled in go too, and an apply that drops a name skips the solver dry run, which
 cannot see a removal that commits before the adds. A failed apply keeps the packages it installed and writes no state, so

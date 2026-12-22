@@ -419,8 +419,10 @@ impl Backend for DistroBackend {
             {
                 zypper::move_to(cx, journal, s, want)?;
             }
+            // One that is now `!name` goes with what replaces it, below.
+            let negated = |n: &String| fam == Family::Pacman && want.contains(&format!("!{n}"));
             let mut dropped: Vec<String> =
-                had.iter().filter(|n| !want.contains(n) && !n.starts_with('!')).cloned().collect();
+                had.iter().filter(|n| !want.contains(n) && !n.starts_with('!') && !negated(n)).cloned().collect();
             if fam == Family::Zypper && !dropped.is_empty() {
                 for (name, by) in zypper::held(cx, &dropped, want)? {
                     eprintln!("fspec: keeping {name}: removing it would take {by}, which the packages declare");

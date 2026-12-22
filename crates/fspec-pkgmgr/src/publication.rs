@@ -135,7 +135,7 @@ impl Publication {
         files.extend(self.files(cx));
         if let Some(journal) = journal {
             for (path, _) in &files {
-                journal.backup(path)?;
+                journal.backup_for_commands(path)?;
             }
         }
         for (path, bytes) in &files {

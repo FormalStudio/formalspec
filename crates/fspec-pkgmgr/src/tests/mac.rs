@@ -123,7 +123,7 @@ fn image(version: &str) -> Vec<u8> {
 /// Whether the command `line` changes packages.
 fn changes(line: &str) -> bool {
     ["pacman -S", "pacman -R", "pacman -U"].iter().any(|c| line.starts_with(c))
-        && !["pacman -Sp ", "pacman -Si "].iter().any(|c| line.starts_with(c))
+        && !["pacman -Sp ", "pacman -Rp "].iter().any(|c| line.starts_with(c))
 }
 
 impl Drop for Mac {
@@ -356,13 +356,26 @@ impl Mac {
                 ok(self.installed.lock().unwrap().iter().map(|(n, v)| format!("{n} {v}\n")).collect())
             }
             ("pacman-conf", ["DBPath"]) => ok(format!("{}\n", self.db_path)),
-            ("pacman", ["-Si" | "-Qi", names @ ..]) => {
-                let provides = |n: &&str| match *n {
-                    "jack2" | "pipewire-jack" => "jack  libjack.so=0-64",
-                    _ => "None",
+            ("pacman", ["-Sp", "--noconfirm", "--needed", _, _, names @ ..] | ["-Rp", _, _, _, names @ ..]) => {
+                let provides = |n: &str| match n {
+                    "jack2" | "pipewire-jack" => "jack libjack.so=0-64",
+                    _ => "",
                 };
-                let about = |n| format!("Name            : {n}\nProvides        : {}\n\n", provides(n));
-                ok(names.iter().map(about).collect())
+                let installed = self.installed.lock().unwrap();
+                let listed = names.iter().filter(|n| args[0] == "-Rp" || !installed.contains_key(**n));
+                ok(listed.map(|n| format!("{n}|1|{}\n", provides(n))).collect())
+            }
+            ("pacman", ["-Sy"]) => ok(String::new()),
+            ("pacman", ["-Qq", names @ ..]) => {
+                let installed = self.installed.lock().unwrap();
+                // Like -Q, it answers with the package that provides a name.
+                let by = |n: &&str| match *n {
+                    "rust" if !installed.contains_key("rust") => "rustup".to_string(),
+                    n => n.to_string(),
+                };
+                let asked: Vec<String> = names.iter().map(by).filter(|n| installed.contains_key(n)).collect();
+                let names = if names.is_empty() { installed.keys().cloned().collect() } else { asked };
+                ok(names.iter().map(|n| format!("{n}\n")).collect())
             }
             ("pacman", ["-Q", names @ ..]) => {
                 let installed = self.installed.lock().unwrap();
@@ -373,8 +386,20 @@ impl Mac {
                 let stdout = found.iter().map(|(n, v)| format!("{n} {v}\n")).collect();
                 Ok(Output { status, stdout, ..Output::default() })
             }
-            ("pacman", ["-R" | "-Rdd", _, names @ ..]) => {
-                names.iter().for_each(|n| drop(self.installed.lock().unwrap().remove(*n)));
+            ("pacman", ["-R", _, rest @ ..]) => {
+                let assumed =
+                    rest.iter().take(rest.iter().rposition(|a| *a == "--assume-installed").map_or(0, |i| i + 2));
+                let assumed: Vec<&str> = assumed.map(|a| a.split('=').next().unwrap()).collect();
+                let names = &rest[assumed.len()..];
+                let mut installed = self.installed.lock().unwrap();
+                let needs = [("jack2-dbus", "jack2"), ("ffmpeg", "jack")];
+                for (by, what) in needs.iter().filter(|(by, _)| installed.contains_key(*by)) {
+                    if names.contains(&"jack2") && !assumed.contains(what) {
+                        let stderr = format!(":: removing jack2 breaks dependency '{what}' required by {by}");
+                        return Ok(Output { status: 1, stderr, ..Output::default() });
+                    }
+                }
+                names.iter().for_each(|n| drop(installed.remove(*n)));
                 ok(String::new())
             }
             ("pacman", ["-Syu", _, _, _, _, names @ ..]) => match self.transaction(names) {
@@ -1383,10 +1408,13 @@ fn a_removal_ahead_of_an_install_is_checked_like_any_transaction() {
         mac.take().into_iter().map(|(l, _)| l).filter(relevant).collect::<Vec<_>>()
     };
     let check = "/usr/bin/aurora-limine-check --require".to_string();
-    let forced = "pacman -Rdd --noconfirm jack2".to_string();
+    let sync = "pacman -Sy".to_string();
+    let replaced = "pacman -R --noconfirm --assume-installed jack --assume-installed libjack.so=0-64 jack2".to_string();
     let mac = kept();
     run(&mac, &["pipewire-jack"]).0.unwrap();
-    assert_eq!(changes(&mac), [forced.clone(), check.clone(), format!("{UPGRADE} pipewire-jack"), check.clone()]);
+    let install = format!("{UPGRADE} pipewire-jack");
+    let c = || check.clone();
+    assert_eq!(changes(&mac), [sync.clone(), c(), replaced.clone(), c(), install, c()]);
 
     // mesa-aurora provides the only name to install, so nothing replaces jack2: pacman checks what
     // depends on it, and a rollback puts it back.
@@ -1402,7 +1430,7 @@ fn a_removal_ahead_of_an_install_is_checked_like_any_transaction() {
             mac.has("htop", "1");
         }
         run(&mac, &["htop"]).0.unwrap();
-        assert_eq!(changes(&mac)[0], "pacman -R --noconfirm jack2");
+        assert!(changes(&mac).contains(&"pacman -R --noconfirm jack2".to_string()));
         // What was there before the removal says nothing about whether to undo it.
         let journal = mac.text("/var/lib/fspec/journal.json");
         assert_eq!(journal.contains("\"unless\""), !htop, "{journal}");
@@ -1411,10 +1439,10 @@ fn a_removal_ahead_of_an_install_is_checked_like_any_transaction() {
     // Put back, and checked again, when the Mac would not start without it.
     let mut mac = kept();
     mac.has("jack2", "1");
-    mac.unbootable = 1..2;
+    mac.unbootable = 2..3;
     let err = mac.error(&["pipewire-jack", "!jack2"]);
     assert!(err.contains("rolled back: ") && err.contains("do not reboot"), "{err}");
-    assert_eq!(changes(&mac)[..4], [forced, check.clone(), format!("{UPGRADE} jack2"), check]);
+    assert_eq!(changes(&mac)[..6], [sync, c(), replaced, c(), format!("{UPGRADE} jack2"), c()]);
 }
 
 #[test]
@@ -1432,7 +1460,7 @@ fn a_replaced_package_comes_back_after_a_cut_until_its_replacement_is_in() {
         mac
     };
     // The declaration is gone by the next apply, so nothing but the journal knows of jack2.
-    let mac = cut("pacman -Rdd");
+    let mac = cut("pacman -R ");
     assert_eq!(mac.version("jack2"), None);
     mac.apply(&[]).unwrap();
     assert!(mac.version("jack2").is_some());
@@ -1440,6 +1468,43 @@ fn a_replaced_package_comes_back_after_a_cut_until_its_replacement_is_in() {
     let mac = cut("pacman -Syu");
     mac.apply(&[]).unwrap();
     assert!(mac.version("jack2").is_none() && mac.version("pipewire-jack").is_some());
+}
+
+#[test]
+fn a_package_another_one_provides_is_not_the_replacement_being_in() {
+    let mut mac = kept();
+    mac.has("htop", "1");
+    mac.has("rustup", "1");
+    mac.cut = Some(("pacman -R ", Default::default()));
+    assert!(catch_unwind(AssertUnwindSafe(|| mac.apply(&["rust", "!htop"]))).is_err());
+    mac.cut = None;
+    mac.start();
+    assert!(mac.version("htop").is_none() && mac.version("rust").is_none());
+    mac.apply(&[]).unwrap();
+    assert!(mac.version("htop").is_some());
+}
+
+#[test]
+fn what_needs_a_replaced_package_has_to_find_it_in_the_replacement() {
+    let want = ["pipewire-jack", "!jack2"];
+    // ffmpeg needs jack, which both provide. Declared until now, jack2 still goes only once.
+    let mac = kept();
+    mac.apply(&["jack2"]).unwrap();
+    mac.has("ffmpeg", "1");
+    mac.take();
+    mac.apply(&want).unwrap();
+    assert_eq!(mac.take().iter().filter(|(l, _)| l.starts_with("pacman -R ")).count(), 1);
+    assert!(mac.version("jack2").is_none() && mac.version("pipewire-jack").is_some());
+
+    // jack2-dbus needs jack2 itself, and htop provides no jack.
+    for (by, what, want) in [("jack2-dbus", "jack2", want), ("ffmpeg", "jack", ["htop", "!jack2"])] {
+        let mac = kept();
+        mac.has("jack2", "1");
+        mac.has(by, "1");
+        let err = mac.error(&want);
+        assert!(err.contains(&format!("breaks dependency '{what}' required by {by}")), "{err}");
+        assert!(mac.version("jack2").is_some() && mac.version(want[0]).is_none());
+    }
 }
 
 #[test]
@@ -1478,6 +1543,8 @@ fn an_undo_that_failed_is_tried_again_until_it_works_or_is_given_up_on() {
             assert!(err.contains(&part), "{part} in {err}");
         }
         assert!(mac.version("htop").is_none());
+        // The tries put the pin in place, and what was there before is back all the same.
+        assert!(mac.text(CONF).contains(FEED) && !mac.exists(DB) && !mac.exists(SIG));
         (mac, journal)
     };
     let (mut mac, journal) = offline();

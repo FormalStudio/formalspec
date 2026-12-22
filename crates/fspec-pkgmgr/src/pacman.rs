@@ -1,7 +1,7 @@
 //! What a `cachyos()` host needs from pacman beyond installs: fspec's `/etc/pacman.conf` with
 //! CachyOS's repos, and CachyOS's key trusted before the first package from them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 
 use anyhow::{Context, Result, bail};
@@ -12,7 +12,7 @@ use fspec_core::runner::Cmd;
 
 use crate::aurora;
 use crate::family::Family;
-use crate::pkgs::{install, live_versions, reinstall_cmds};
+use crate::pkgs::{install, live_versions, reinstall_cmds, syncs};
 
 /// Whether `/etc/pacman.conf` is the one `cachyos(march = ...)` writes.
 pub(crate) fn conf_current(cx: &Cx, march: Option<&str>) -> bool {
@@ -63,7 +63,7 @@ pub(crate) fn configure(cx: &Cx, journal: &mut Journal, march: Option<&str>) -> 
 }
 
 /// Remove the installed `gone` packages ahead of `adds`, as zypper does in one transaction. pacman
-/// checks what depends on each, except on one that a package about to be installed stands in for.
+/// checks what depends on them, and counts what the packages about to be installed provide as there.
 /// The undo is journaled first, and holds only until the install is in: from then on they stay
 /// removed even when a later part of the apply fails, since a failed apply keeps the distro packages
 /// it installed and the removed ones would conflict with them.
@@ -71,66 +71,64 @@ pub(crate) fn remove_negated(cx: &Cx, journal: &mut Journal, gone: &[String], ad
     let live = live_versions(cx, Family::Pacman, gone)?;
     let installed = aurora::removable(cx, gone.iter().filter(|n| live.contains_key(*n)).cloned().collect())?;
     if !installed.is_empty() {
-        let new = arriving(cx, adds)?;
-        let provided: BTreeSet<&String> = new.values().flatten().collect();
-        let had = described(cx, "-Qi", &installed)?;
-        let replaced =
-            |n: &String| provided.contains(n) || had.get(n).is_some_and(|p| p.iter().any(|p| provided.contains(p)));
-        let (replaced, plain): (Vec<String>, Vec<String>) = installed.into_iter().partition(replaced);
-        for (names, op) in [(plain, "-R"), (replaced, "-Rdd")] {
-            if names.is_empty() {
-                continue;
-            }
-            for cmd in reinstall_cmds(cx, Family::Pacman, &names) {
-                journal.record(match new.is_empty() {
-                    true => Undo::Run { cmd },
-                    false => Undo::RunUnless { cmd, unless: Cmd::new("pacman").arg("-Q").args(new.keys().cloned()) },
-                })?;
-            }
-            cx.runner.check(&Cmd::new("pacman").args([op, "--noconfirm"]).args(names))?;
+        let incoming = incoming(cx, adds)?;
+        // By their own names: `pacman -Q rust` also succeeds for an installed rustup.
+        let present = cx.runner.check(&Cmd::new("pacman").arg("-Qq"))?.stdout;
+        let new: Vec<&str> =
+            incoming.iter().map(|p| p.name.as_str()).filter(|n| !present.lines().any(|l| l == *n)).collect();
+        for cmd in reinstall_cmds(cx, Family::Pacman, &installed) {
+            let unless = Cmd::new("pacman").arg("-Qq").args(new.iter().copied());
+            journal.record(match new.is_empty() {
+                true => Undo::Run { cmd },
+                false => Undo::RunUnless { cmd, unless, prints: new.join("\n") },
+            })?;
         }
+        let mut remove = Cmd::new("pacman").args(["-R", "--noconfirm"]);
+        if !incoming.is_empty() {
+            let had = transaction(cx, &["-Rp", "-dd"], &installed)?;
+            let had: BTreeSet<&str> = had.iter().flat_map(|p| &p.capabilities).map(|c| bare(c)).collect();
+            for capability in incoming.iter().flat_map(|p| &p.capabilities).filter(|c| had.contains(bare(c))) {
+                remove = remove.args(["--assume-installed", capability]);
+            }
+        }
+        cx.runner.check(&remove.args(installed))?;
     }
     if adds.is_empty() { Ok(()) } else { install(cx, Family::Pacman, adds, None) }
 }
 
-/// The packages installing `adds` puts in that are not there yet, each with the names it provides.
-fn arriving(cx: &Cx, adds: &[String]) -> Result<BTreeMap<String, BTreeSet<String>>> {
+/// The packages installing `adds` would put in, dependencies included, from the databases the
+/// install then uses.
+fn incoming(cx: &Cx, adds: &[String]) -> Result<Vec<Listed>> {
     let targets = if aurora::here(cx) { aurora::targets(cx, adds)? } else { adds.to_vec() };
-    let mut found = described(cx, "-Si", &targets)?;
-    let live = live_versions(cx, Family::Pacman, &found.keys().cloned().collect::<Vec<_>>())?;
-    found.retain(|n, _| !live.contains_key(n));
-    Ok(found)
+    if targets.is_empty() {
+        return Ok(vec![]);
+    }
+    if syncs(cx, Family::Pacman) {
+        cx.runner.check(&Cmd::new("pacman").arg("-Sy"))?;
+    }
+    transaction(cx, &["-Sp", "--noconfirm", "--needed"], &targets)
 }
 
-/// What pacman's `op` (`-Si`, `-Qi`) says of `names`: each package with the names it provides, its own
-/// among them. One it does not know, such as a group, is left out.
-fn described(cx: &Cx, op: &str, names: &[String]) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    if names.is_empty() {
-        return Ok(found);
-    }
-    let out = cx.runner.run(&Cmd::new("pacman").arg(op).args(names).env("LC_ALL", "C"))?.stdout;
-    let (mut name, mut field) = (String::new(), "");
-    for line in out.lines() {
-        // A long list goes on in the next line, indented.
-        let value = match line.split_once(" : ").filter(|_| !line.starts_with(' ')) {
-            Some((key, value)) => {
-                field = key.trim();
-                value
-            }
-            None => line,
-        };
-        match field {
-            "Name" if !value.trim().is_empty() => {
-                name = value.trim().to_string();
-                found.entry(name.clone()).or_default().insert(name.clone());
-            }
-            "Provides" if value.trim() != "None" => {
-                let bare = |w: &str| w.split(['=', '<', '>']).next().unwrap_or(w).to_string();
-                found.entry(name.clone()).or_default().extend(value.split_whitespace().map(bare));
-            }
-            _ => {}
-        }
-    }
-    Ok(found)
+struct Listed {
+    name: String,
+    /// `name=version` of its own and what it provides.
+    capabilities: Vec<String>,
+}
+
+/// A capability without its version.
+fn bare(capability: &str) -> &str {
+    capability.split(['=', '<', '>']).next().unwrap_or(capability)
+}
+
+/// The packages in the transaction `op` on `names`, which pacman only prints.
+fn transaction(cx: &Cx, op: &[&str], names: &[String]) -> Result<Vec<Listed>> {
+    let print = Cmd::new("pacman").args(op.iter().copied()).args(["--print-format", "%n|%v|%P"]).args(names);
+    let listed = |line: &str| {
+        let mut fields = line.splitn(3, '|');
+        let (name, version, provides) = (fields.next()?, fields.next()?, fields.next()?);
+        let own = format!("{name}={version}");
+        let capabilities = std::iter::once(own).chain(provides.split_whitespace().map(str::to_string)).collect();
+        Some(Listed { name: name.to_string(), capabilities })
+    };
+    Ok(cx.runner.check(&print)?.stdout.lines().filter_map(listed).collect())
 }

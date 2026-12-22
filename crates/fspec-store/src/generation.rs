@@ -98,5 +98,5 @@ impl Generation {
 
 /// Undo for a path created by this apply.
 pub fn undo_create(journal: &mut Journal, path: &Path) -> Result<()> {
-    journal.record(Undo::RestorePath { path: path.into(), backup: None })
+    journal.record(Undo::RestorePath { path: path.into(), backup: None, for_commands: false })
 }
