@@ -1757,10 +1757,19 @@ fn a_bang_name_swaps_out_a_conflicting_package_and_a_failed_apply_keeps_the_swap
 fn a_bang_name_on_pacman_goes_before_the_package_that_replaces_it() {
     let w = World::on("arch", &[]);
     w.answer("pacman -Q rust", 0, "rust 1:1.91.0-1");
+    w.answer("pacman -Q rustup", 1, "");
+    // As pacman wraps it.
+    w.answer(
+        "pacman -Si",
+        0,
+        "Name            : rustup\nProvides        : cargo\n                  rust=1.91\nReplaces : None\n",
+    );
     w.answer("pacman -S --noconfirm --needed --overwrite /etc/* rustup", 1, "");
     assert!(w.apply(Scope::System, &[distro_res("arch", &["rustup", "!rust"])]).is_err());
-    let lines: Vec<String> =
-        w.take().into_iter().filter(|l| l.starts_with("pacman -R") || l.starts_with("pacman -S")).collect();
+    let changes = |w: &World| -> Vec<String> {
+        w.take().into_iter().filter(|l| l.starts_with("pacman -R") || l.starts_with("pacman -S ")).collect()
+    };
+    let lines = changes(&w);
     assert_eq!(
         lines,
         [
@@ -1769,6 +1778,14 @@ fn a_bang_name_on_pacman_goes_before_the_package_that_replaces_it() {
             "pacman -S --noconfirm --needed --overwrite /etc/* rust"
         ]
     );
+
+    // One that does not provide it replaces nothing, so what needs rust still counts.
+    let w = World::on("arch", &[]);
+    w.answer("pacman -Q", 1, "");
+    w.answer("pacman -Q rust", 0, "rust 1:1.91.0-1");
+    w.answer("pacman -Si", 0, "Name            : htop\nProvides        : None\n");
+    w.apply(Scope::System, &[distro_res("arch", &["htop", "!rust"])]).unwrap();
+    assert_eq!(changes(&w), ["pacman -R --noconfirm rust", "pacman -S --noconfirm --needed --overwrite /etc/* htop"]);
 
     // With nothing to add, the removal keeps pacman's dependency check.
     let w = World::on("arch", &["rustup"]);
@@ -2274,8 +2291,10 @@ fn aurora() -> World {
     }
     let url = format!("{}/aurora.db", fspec_core::aurora::snapshot_url("testing-20261221.8"));
     let packages = ["aura-1-1", "firefox-1-1", "linux-aurora-7.3-85", "mesa-aurora-1:27.0-1", "upower-aurora-1.91-8"];
-    w.fetch = std::mem::take(&mut w.fetch).with(&url, aurora_db(&packages)).with(&format!("{url}.sig"), "");
-    w.lock.aurora.insert("h".into(), LockedAurora { snapshot: "testing-20261221.8".into() });
+    let db = aurora_db(&packages);
+    let sha256 = fspec_store::aurora::digest(&db);
+    w.fetch = std::mem::take(&mut w.fetch).with(&url, db).with(&format!("{url}.sig"), "");
+    w.lock.aurora.insert("h".into(), LockedAurora { snapshot: "testing-20261221.8".into(), sha256 });
     w.answer("pacman -Q", 1, "");
     w.answer("pacman -Q mesa", 0, "mesa-aurora 1:27.0-1\n");
     w.answer("pacman -Q --color never", 0, "");
@@ -2362,7 +2381,7 @@ fn aurora_installs_nothing_through_a_pacman_conf_that_ranks_or_trusts_its_repo_l
 #[test]
 fn aurora_installs_the_x86_64_ref_of_a_flatpak_under_fex_and_moves_to_the_arm_one() {
     let mut w = aurora();
-    let want = [flatpak("spotify", "com.spotify.Client")];
+    let want = [aurora_res(&[]), flatpak("spotify", "com.spotify.Client")];
     let lock = |key: &str, id: &str| locked("spotify", "flatpak:com.spotify.Client", None, &[(key, commit(id))]);
     // A PC's commit is no use here.
     w.lock.upsert(lock("any", "pc"));
@@ -2371,7 +2390,9 @@ fn aurora_installs_the_x86_64_ref_of_a_flatpak_under_fex_and_moves_to_the_arm_on
     w.lock.upsert(lock(fspec_core::fex::KEY, "x86"));
     w.apply(Scope::System, &want).unwrap();
     let id = "com.spotify.Client/x86_64/stable";
-    let flatpaks = |w: &World| w.take().into_iter().filter(|l| !l.starts_with(INFO)).collect::<Vec<_>>();
+    let flatpaks = |w: &World| {
+        w.take().into_iter().filter(|l| l.starts_with("flatpak") && !l.starts_with(INFO)).collect::<Vec<_>>()
+    };
     assert_eq!(flatpaks(&w), [format!("{INSTALL} {id}"), format!("{PIN} --commit=x86 {id}")]);
 
     w.lock.upsert(lock("aarch64-linux", "arm"));

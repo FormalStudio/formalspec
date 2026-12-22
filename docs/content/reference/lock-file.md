@@ -84,13 +84,14 @@ snapshot = "20261020"
 
 [aurora.mbp]
 snapshot = "testing-20261221.8"
+sha256 = "9f2c41…"
 ```
 
 | Table | Meaning |
 | --- | --- |
 | `[system.<host>]` | The image host's bootc image, pinned by digest. Written by `fspec update --images` |
 | `[zypper.<host>]` | The Tumbleweed snapshot the host's repositories point at. Moved by a plain `fspec update` |
-| `[aurora.<host>]` | The publication a Mac on Aurora Silicon installs Aurora's packages from. A plain `fspec update` writes it for a host that has none, and only `fspec update --snapshots` moves it |
+| `[aurora.<host>]` | The publication a Mac on Aurora Silicon installs Aurora's packages from, and the hash of its package list. A plain `fspec update` writes it for a host that has none, adds a missing `sha256`, and only `fspec update --snapshots` moves it |
 
 openSUSE keeps about a month of snapshots, so a snapshot pin older than that stops resolving and
 needs an update.

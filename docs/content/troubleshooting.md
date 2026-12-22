@@ -385,7 +385,9 @@ journal backwards, so the machine and the state file are as they were before. Th
 
 **Fix.** Fix the cause and apply again. If the message says
 `apply failed and rollback was incomplete`, some undo steps failed too and are listed. Fix what
-they name, then run `fspec apply`, which reverts any journal left behind before it starts. See
+they name, then run `fspec apply`, which tries them again before it starts. `undoing an interrupted
+apply` means that they failed again. No apply runs until they work, or until you give up on them
+with the `rm` command the message ends with. See
 [Apply is a transaction](guides/removal-and-rollback.md#apply-is-a-transaction).
 
 ## fspec sync skips or fails an item

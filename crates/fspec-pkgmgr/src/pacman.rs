@@ -1,6 +1,7 @@
 //! What a `cachyos()` host needs from pacman beyond installs: fspec's `/etc/pacman.conf` with
 //! CachyOS's repos, and CachyOS's key trusted before the first package from them.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use anyhow::{Context, Result, bail};
@@ -11,7 +12,7 @@ use fspec_core::runner::Cmd;
 
 use crate::aurora;
 use crate::family::Family;
-use crate::pkgs::{install, install_cmds, live_versions, reinstall_cmds, run_all};
+use crate::pkgs::{install, live_versions, reinstall_cmds};
 
 /// Whether `/etc/pacman.conf` is the one `cachyos(march = ...)` writes.
 pub(crate) fn conf_current(cx: &Cx, march: Option<&str>) -> bool {
@@ -61,33 +62,75 @@ pub(crate) fn configure(cx: &Cx, journal: &mut Journal, march: Option<&str>) -> 
     Ok(changed)
 }
 
-/// Remove the installed `gone` packages ahead of `adds`, the install that replaces them, as
-/// zypper does in one transaction. A failed install puts them back before the error goes up; once
-/// it succeeds they stay removed even when a later part of the apply fails, since a failed apply
-/// keeps the distro packages it installed and the removed ones would conflict with them. A plain
-/// removal keeps pacman's dependency check and is undone with the rest of the apply.
+/// Remove the installed `gone` packages ahead of `adds`, as zypper does in one transaction. pacman
+/// checks what depends on each, except on one that a package about to be installed stands in for.
+/// The undo is journaled first, and holds only until the install is in: from then on they stay
+/// removed even when a later part of the apply fails, since a failed apply keeps the distro packages
+/// it installed and the removed ones would conflict with them.
 pub(crate) fn remove_negated(cx: &Cx, journal: &mut Journal, gone: &[String], adds: &[String]) -> Result<()> {
     let live = live_versions(cx, Family::Pacman, gone)?;
     let installed = aurora::removable(cx, gone.iter().filter(|n| live.contains_key(*n)).cloned().collect())?;
-    if installed.is_empty() {
-        return match adds.is_empty() {
-            true => Ok(()),
-            false => install(cx, Family::Pacman, adds, None),
-        };
-    }
-    let back = reinstall_cmds(cx, Family::Pacman, &installed);
-    let replacing = install_cmds(cx, Family::Pacman, adds, None, None)?;
-    // What Aurora already provides installs nothing, and then nothing replaces what is removed.
-    if adds.is_empty() || replacing.is_empty() {
-        for cmd in back {
-            journal.record(Undo::Run { cmd })?;
+    if !installed.is_empty() {
+        let new = arriving(cx, adds)?;
+        let provided: BTreeSet<&String> = new.values().flatten().collect();
+        let had = described(cx, "-Qi", &installed)?;
+        let replaced =
+            |n: &String| provided.contains(n) || had.get(n).is_some_and(|p| p.iter().any(|p| provided.contains(p)));
+        let (replaced, plain): (Vec<String>, Vec<String>) = installed.into_iter().partition(replaced);
+        for (names, op) in [(plain, "-R"), (replaced, "-Rdd")] {
+            if names.is_empty() {
+                continue;
+            }
+            for cmd in reinstall_cmds(cx, Family::Pacman, &names) {
+                journal.record(match new.is_empty() {
+                    true => Undo::Run { cmd },
+                    false => Undo::RunUnless { cmd, unless: Cmd::new("pacman").arg("-Q").args(new.keys().cloned()) },
+                })?;
+            }
+            cx.runner.check(&Cmd::new("pacman").args([op, "--noconfirm"]).args(names))?;
         }
-        return cx.runner.check(&Family::Pacman.remove(&installed)).map(drop);
     }
-    let removed = cx.runner.check(&Cmd::new("pacman").args(["-Rdd", "--noconfirm"]).args(&installed));
-    let Err(e) = removed.and_then(|_| run_all(cx, &replacing)) else { return Ok(()) };
-    match run_all(cx, &back) {
-        Ok(()) => Err(e),
-        Err(back) => Err(e.context(format!("putting {} back: {back:#}", installed.join(" ")))),
+    if adds.is_empty() { Ok(()) } else { install(cx, Family::Pacman, adds, None) }
+}
+
+/// The packages installing `adds` puts in that are not there yet, each with the names it provides.
+fn arriving(cx: &Cx, adds: &[String]) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let targets = if aurora::here(cx) { aurora::targets(cx, adds)? } else { adds.to_vec() };
+    let mut found = described(cx, "-Si", &targets)?;
+    let live = live_versions(cx, Family::Pacman, &found.keys().cloned().collect::<Vec<_>>())?;
+    found.retain(|n, _| !live.contains_key(n));
+    Ok(found)
+}
+
+/// What pacman's `op` (`-Si`, `-Qi`) says of `names`: each package with the names it provides, its own
+/// among them. One it does not know, such as a group, is left out.
+fn described(cx: &Cx, op: &str, names: &[String]) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if names.is_empty() {
+        return Ok(found);
     }
+    let out = cx.runner.run(&Cmd::new("pacman").arg(op).args(names).env("LC_ALL", "C"))?.stdout;
+    let (mut name, mut field) = (String::new(), "");
+    for line in out.lines() {
+        // A long list goes on in the next line, indented.
+        let value = match line.split_once(" : ").filter(|_| !line.starts_with(' ')) {
+            Some((key, value)) => {
+                field = key.trim();
+                value
+            }
+            None => line,
+        };
+        match field {
+            "Name" if !value.trim().is_empty() => {
+                name = value.trim().to_string();
+                found.entry(name.clone()).or_default().insert(name.clone());
+            }
+            "Provides" if value.trim() != "None" => {
+                let bare = |w: &str| w.split(['=', '<', '>']).next().unwrap_or(w).to_string();
+                found.entry(name.clone()).or_default().extend(value.split_whitespace().map(bare));
+            }
+            _ => {}
+        }
+    }
+    Ok(found)
 }

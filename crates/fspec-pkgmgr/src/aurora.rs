@@ -12,7 +12,7 @@ use fspec_core::apply::Cx;
 use fspec_core::aurora::{self, REPO, SUFFIX, WATCHED};
 use fspec_core::flock::write_synced;
 use fspec_core::journal::Journal;
-use fspec_core::resource::Distro;
+use fspec_core::resource::{Distro, Scope};
 use fspec_core::runner::{Cmd, Output};
 
 use crate::family::Family;
@@ -30,7 +30,7 @@ const UNCONFIRMED: &str = "boot-unconfirmed";
 
 /// Whether `cmd` can change packages: everything pacman does but a query and a dry run.
 fn mutates(cmd: &Cmd) -> bool {
-    let query = |op: &str| op.starts_with("-Q") || op.starts_with("-T") || op == "-Sp";
+    let query = |op: &str| op.starts_with("-Q") || op.starts_with("-T") || op == "-Sp" || op == "-Si";
     cmd.program.rsplit('/').next() == Some("pacman") && !cmd.args.first().is_some_and(|op| query(op))
 }
 
@@ -66,6 +66,7 @@ fn mutate(cx: &Cx, cmd: &Cmd, undoing: bool) -> Result<Output> {
 fn ready(cx: &Cx, undoing: bool) -> Result<()> {
     aurora::refuse_previous(&cx.paths.root)?;
     aurora::check_conf(&conf(cx)?)?;
+    check_database_dir(cx)?;
     let publication = Publication::load(cx)?;
     if undoing {
         previous::ensure(cx, false)?;
@@ -79,19 +80,38 @@ fn ready(cx: &Cx, undoing: bool) -> Result<()> {
     previous::verify(cx)
 }
 
+/// Refuses a pacman that reads its databases from somewhere else than fspec puts the pinned one.
+/// `pacman-conf` answers with `DBPath`, `RootDir` and every `Include` worked in.
+fn check_database_dir(cx: &Cx) -> Result<()> {
+    let out = cx.runner.check(&Cmd::new("pacman-conf").arg("DBPath"))?.stdout;
+    let dir = out.trim();
+    if !dir.is_empty() && dir.trim_end_matches('/') != "/var/lib/pacman" {
+        bail!(
+            "pacman reads its databases from {dir}, and fspec.lock pins the one in /var/lib/pacman; remove DBPath and \
+             RootDir from {}",
+            aurora::PACMAN_CONF
+        );
+    }
+    Ok(())
+}
+
 fn touch(cx: &Cx) -> Result<()> {
     write_synced(&cx.state_dir().join(UNCONFIRMED), b"")
 }
 
-/// The last word on an apply: when it, or one before it that did not finish, moved the pin or ran
+/// The last word on an apply. What it wrote may have been `pacman.conf`, under any name, so the pin is
+/// read back whatever changed. When it, or one before it that did not finish, moved the pin or ran
 /// pacman, the Mac has to start what is installed now.
 pub(crate) fn confirm(cx: &Cx, committing: bool) -> Result<()> {
     let unconfirmed = cx.state_dir().join(UNCONFIRMED);
-    if !here(cx) || !unconfirmed.exists() {
+    if !here(cx) || cx.scope != Scope::System {
         return Ok(());
     }
     if committing && !Publication::load(cx)?.in_place(cx)? {
         bail!("something in this apply took pacman off {}, which fspec.lock pins", pin(cx)?);
+    }
+    if !unconfirmed.exists() {
+        return Ok(());
     }
     if !committing {
         // A stop between Aurora's menu and fspec's hook leaves the previous entry out of it.
@@ -254,6 +274,7 @@ pub(crate) fn limine_check(cx: &Cx) -> Result<()> {
 
 pub(crate) fn check(cx: &Cx, d: &Distro) -> Result<()> {
     aurora::pinned_conf(&conf(cx)?, pin(cx)?)?;
+    check_database_dir(cx)?;
     if !aurora::on_previous(&cx.paths.root) {
         previous::boot(cx)?;
     }

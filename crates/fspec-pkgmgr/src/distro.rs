@@ -347,6 +347,9 @@ impl Backend for DistroBackend {
                 zypper::fetch_key(cx, r)?;
             }
         }
+        if aurora::here(cx) {
+            aurora::prepare(cx, staging)?;
+        }
         if ops.iter().all(Op::is_removal) {
             return Ok(());
         }
@@ -358,9 +361,6 @@ impl Backend for DistroBackend {
             fs::create_dir_all(file.parent().context("the file has a parent")?)?;
             fs::write(&file, adds.join("\n")).with_context(|| format!("writing {}", file.display()))?;
             zypper::check_solvable(cx, &adds)?;
-        }
-        if aurora::here(cx) {
-            aurora::prepare(cx, staging)?;
         }
         let fstype = cx
             .runner
@@ -381,7 +381,7 @@ impl Backend for DistroBackend {
     }
 
     fn open(&self, cx: &Cx, ops: &[Op], journal: &mut Journal) -> Result<()> {
-        if !aurora::here(cx) || ops.iter().all(Op::is_removal) {
+        if !aurora::here(cx) {
             return Ok(());
         }
         let adds: Vec<String> = distro_adds(ops)?.into_iter().filter(|n| !n.starts_with('!')).collect();

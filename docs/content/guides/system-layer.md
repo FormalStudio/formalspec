@@ -378,12 +378,13 @@ there when the package that ships it installs. Every pacman install passes `--ov
 a config file the package marks for backup keeps the spec's content and gets the package's as
 `.pacnew`, and any other is replaced until the next apply writes the spec's back.
 
-A `"!name"` entry removes that package. pacman has no removal inside an install, so apply runs
-`pacman -Rdd` right before the install of the package that replaces it (`"dracut",
-"!mkinitcpio"`), and reinstalls it if that install fails. Once the install succeeds the removal
-stands even if a later part of the apply fails, as zypper's single transaction does, since the
-replacement stays and would conflict. With nothing to install, the removal is a plain
-`pacman -R`, keeps its dependency check, and a failed apply undoes it. A name that another
+A `"!name"` entry removes that package. pacman has no removal inside an install, so apply removes it
+right before the install, with `pacman -Rdd` when a package in that install provides what it did
+(`"dracut", "!mkinitcpio"`), and reinstalls it if the install fails. Once the install succeeds the
+removal stands even if a later part of the apply fails, as zypper's single transaction does, since
+the replacement stays and would conflict. When nothing in the install replaces it, the removal is a
+plain `pacman -R` and fails when an installed package still needs it. Declare the replacement by
+name in that case. With nothing to install, a failed apply undoes the removal. A name that another
 installed package only provides (tuned-ppd provides power-profiles-daemon) is not installed.
 
 `pkg(..., source = pacman())` on a CachyOS host locks the file from the first of those repos that
@@ -422,7 +423,8 @@ installer first; `fspec switch`, `fspec forget`, `fspec disk` and the fspec inst
 - **`pacman.conf`** stays Aurora's, apart from the `Server` line of `[aurora]`. Plan and apply stop
   when `[aurora]` is not the first repository, no longer requires signatures, or reads from a server
   that is not Aurora's. Remove an `[aurora-edge]` overlay first: fspec cannot pin it.
-  A `file` for `/etc/pacman.conf`, or for one it includes for `[aurora]`, fails the plan.
+  A `file` for `/etc/pacman.conf`, or for one it includes for `[aurora]`, fails the plan, and so does
+  a `DBPath` or `RootDir` that moves pacman's databases out of `/var/lib/pacman`.
 - **Aurora's packages stay.** fspec never removes a package that comes from Aurora's repository, nor
   the firmware, boot tools and keyrings from other ones. Dropping `mesa-aurora` from the spec only
   stops declaring it, and `"!mesa-aurora"` fails the plan. Remove one yourself with `pacman -Rs`.
@@ -452,7 +454,10 @@ snapshot mbp testing-20261221.8 -> testing-20261221.10, linux-aurora 7.3.0.auror
 ```toml
 [aurora.mbp]
 snapshot = "testing-20261221.10"
+sha256 = "41c07e…"
 ```
+
+`sha256` is the hash of that publication's package list. A list with another hash is never used.
 
 It takes the newest publication, or with `release_age` on the host the newest one at least that old,
 and never an older one than the lock has. A plain `fspec update` gives a host its first pin and
@@ -473,7 +478,8 @@ Before it changes any package, apply points `[aurora]` in `/etc/pacman.conf` at 
 gives pacman its package list, which holds a `pacman -Syu` you run yourself as well. The other
 repositories are not pinned.
 
-To go back to an older publication, write its name in the lock. Apply points pacman at it, but
+To go back to an older publication, write its name as `snapshot`, delete the `sha256` line and run
+`fspec update`, which fills in the hash and does not move the pin. Apply points pacman at it, but
 leaves newer packages installed and says so in the plan. `sudo pacman -Syuu` downgrades them.
 
 After each change, and after a failed apply is rolled back, apply runs `aurora-limine-check` and
@@ -527,8 +533,8 @@ $ sudo chroot /mnt aurora-limine-check
 ```
 
 `-yy` matters: pacman otherwise keeps the newer package list it already has. When the check reports
-no `FAIL`, write the same tag in `fspec.lock` as the host's `snapshot` and reboot into the normal
-entry. The next `fspec update --snapshots` moves the pin forward again.
+no `FAIL`, put the host's old `snapshot` and `sha256` lines back in `fspec.lock` and reboot into the
+normal entry. The next `fspec update --snapshots` moves the pin forward again.
 
 The previous entry does not undo a bad U-Boot or Aura update. Those start before Limine, and Aurora
 has its own trial for them.

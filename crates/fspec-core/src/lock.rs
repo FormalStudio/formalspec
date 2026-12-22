@@ -165,6 +165,9 @@ pub struct LockedZypper {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct LockedAurora {
     pub snapshot: String,
+    /// Of its `aurora.db`, in hex. The signature says who made a database, not which one it is.
+    #[serde(default)]
+    pub sha256: String,
 }
 
 impl LockedPkg {

@@ -12,12 +12,13 @@ use fspec_core::apply::Cx;
 use fspec_core::aurora::{self, PACMAN_CONF, REPO};
 use fspec_core::flock::write_synced;
 use fspec_core::journal::Journal;
+use fspec_core::lock::LockedAurora;
 use fspec_core::runner::Cmd;
-use fspec_store::aurora::{Package, database_url, packages};
+use fspec_store::aurora::{Package, database_url, digest, packages};
 
 use crate::step;
 
-/// The publications whose signature this process has checked, by their directory in the cache.
+/// The publications this process has checked, by their directory in the cache and their hash.
 static VERIFIED: Mutex<BTreeMap<PathBuf, Arc<Publication>>> = Mutex::new(BTreeMap::new());
 
 pub(crate) struct Publication {
@@ -35,10 +36,19 @@ pub(crate) fn conf(cx: &Cx) -> Result<String> {
 /// The publication `fspec.lock` pins this host to. pacman upgrades the whole system with every
 /// install, so without a pin any apply could change the kernel.
 pub(crate) fn pin<'a>(cx: &'a Cx) -> Result<&'a str> {
-    match cx.lock.aurora.get(&cx.facts.name) {
-        Some(p) => aurora::check_tag(&p.snapshot).map(|()| p.snapshot.as_str()),
-        None => bail!("fspec.lock pins no Aurora publication for host {}; run `fspec update`", cx.facts.name),
+    Ok(&locked(cx)?.snapshot)
+}
+
+fn locked<'a>(cx: &'a Cx) -> Result<&'a LockedAurora> {
+    let host = &cx.facts.name;
+    let Some(pin) = cx.lock.aurora.get(host) else {
+        bail!("fspec.lock pins no Aurora publication for host {host}; run `fspec update`");
+    };
+    aurora::check_tag(&pin.snapshot)?;
+    if pin.sha256.is_empty() {
+        bail!("fspec.lock has no sha256 for {} under [aurora.{host}]; run `fspec update`", pin.snapshot);
     }
+    Ok(pin)
 }
 
 /// Whether `pacman.conf` reads Aurora's packages from the pin.
@@ -47,38 +57,43 @@ pub(crate) fn at_pin(cx: &Cx) -> Result<bool> {
 }
 
 impl Publication {
-    /// The pinned publication, its signature checked once in this process and the same bytes used
-    /// from then on. The cache spares the download and is trusted no more than one.
+    /// The pinned publication, its hash and signature checked once in this process and the same bytes
+    /// used from then on. The cache spares the download and is trusted no more than one.
     pub fn load(cx: &Cx) -> Result<Arc<Publication>> {
-        let tag = pin(cx)?;
-        let cached = cx.paths.system("/var/cache/fspec/aurora").join(tag);
+        let pin = locked(cx)?;
+        let cached = cx.paths.system("/var/cache/fspec/aurora").join(&pin.snapshot);
+        let checked = cached.join(&pin.sha256);
         let mut verified = VERIFIED.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(publication) = verified.get(&cached) {
+        if let Some(publication) = verified.get(&checked) {
             return Ok(publication.clone());
         }
-        let url = database_url(tag);
+        let url = database_url(&pin.snapshot);
         let [db_file, sig_file] = [cached.join("aurora.db"), cached.join("aurora.db.sig")];
         let publication = match (fs::read(&db_file), fs::read(&sig_file)) {
-            (Ok(db), Ok(sig)) => Publication::new(cx, tag, db, sig).ok(),
+            (Ok(db), Ok(sig)) => Publication::new(cx, pin, db, sig).ok(),
             _ => None,
         };
         let publication = match publication {
             Some(publication) => publication,
             None => {
                 let (db, sig) = (cx.fetch.get(&url)?, cx.fetch.get(&format!("{url}.sig"))?);
-                let new = Publication::new(cx, tag, db, sig).with_context(|| format!("verifying {url}"))?;
+                let new = Publication::new(cx, pin, db, sig).with_context(|| format!("verifying {url}"))?;
                 // A plan by someone who cannot write the cache downloads it again.
                 let _ = write_synced(&sig_file, &new.sig).and_then(|()| write_synced(&db_file, &new.db));
                 new
             }
         };
-        Ok(verified.entry(cached).or_insert(Arc::new(publication)).clone())
+        Ok(verified.entry(checked).or_insert(Arc::new(publication)).clone())
     }
 
-    fn new(cx: &Cx, tag: &str, db: Vec<u8>, sig: Vec<u8>) -> Result<Publication> {
+    fn new(cx: &Cx, pin: &LockedAurora, db: Vec<u8>, sig: Vec<u8>) -> Result<Publication> {
+        // Every publication is signed with the same key.
+        if digest(&db) != pin.sha256 {
+            bail!("it is not the database fspec.lock pins, which has sha256 {}", pin.sha256);
+        }
         verify(cx, &db, &sig)?;
         let packages = packages(&db)?;
-        Ok(Publication { tag: tag.to_string(), db, sig, packages })
+        Ok(Publication { tag: pin.snapshot.clone(), db, sig, packages })
     }
 
     /// The version it has of the package `name`.

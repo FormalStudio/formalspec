@@ -452,6 +452,10 @@ image = "ghcr.io/ublue-os/bazzite-nvidia@sha256:…"
 
 [zypper.e1504g]
 snapshot = "20261020"
+
+[aurora.mbp]
+snapshot = "testing-20261221.8"
+sha256 = "9f2c…"
 ```
 
 Distro repos usually keep only the newest version of a package, so FormalSpec
@@ -870,7 +874,12 @@ farm links into.
    undone first (reloading a launchd job against the restored store) last. A
    crash mid-apply is resumed or reverted from the journal on the next run.
    Each undo command that ran leaves the journal on disk before the next step,
-   so a crash in a rollback does not run it again.
+   so a crash in a rollback does not run it again. A step that failed stays in
+   the journal with its backup, and the next run tries it again before anything
+   else. Until it works no apply of that scope runs, so the error names the
+   step, why it failed and the `rm` of the journal that gives up on it. An
+   older backup of a path that failed to restore stays as well, and so do the
+   steps that go last, since a retry has to end at the same state.
 
 Each scope's apply holds `<state dir>/apply.lock` from before that recovery to
 the end, with its pid and start time in the file. A second apply of the same
@@ -1389,12 +1398,15 @@ whole `fedora(...)` declaration leaves its packages installed. On zypper
 distros a `!name` entry, zypper's own syntax, removes that package in the same
 transaction, including when every positive package is already installed, for one that conflicts with a wanted one
 (`"tuned-ppd", "!power-profiles-daemon"`); drift reports it when it comes
-back. pacman has no removal inside an install, so on Arch and CachyOS a
-`!name` that is installed under that name (not only provided by another
-package, as tuned-ppd provides power-profiles-daemon) goes with `pacman -Rdd` right before the install
-(what replaces it, rustup for rust or dracut for mkinitcpio, is in that
-install) and the journal reinstalls it if the install fails; with nothing to
-install it is a plain `pacman -R` that keeps the dependency check. zypper removes a dropped name with `--clean-deps`, so the packages only it
+back. pacman has no removal inside an install, so on Arch and CachyOS a `!name`
+that is installed under that name (not only provided by another package, as
+tuned-ppd provides power-profiles-daemon) goes right before the install. When a
+package about to arrive provides it, or something it provides (`pacman -Si`:
+rustup for rust, dracut for mkinitcpio's initramfs), that is a `pacman -Rdd`.
+Otherwise it is a plain `pacman -R`, which keeps the dependency check. The
+reinstall is journaled ahead of the removal, and skipped once the new packages
+are in, which it would conflict with.
+zypper removes a dropped name with `--clean-deps`, so the packages only it
 pulled in go too, and an apply that drops a name skips the solver dry run, which
 cannot see a removal that commits before the adds. A failed apply keeps the packages it installed and writes no state, so
 the next apply plans the same installs and finds them done; it reverses
@@ -1597,34 +1609,43 @@ overlay such as `[aurora-edge]` is refused: the pin below cannot cover it.
 Every install upgrades the whole system, so without a pin any apply would take
 the kernel Aurora published last. Each publication is a GitHub release of
 `aurora-silicon/alarm-aurora` that is a complete pacman repo, and
-`[aurora.<host>]` in the lock names one (`snapshot = "testing-20261221.8"`).
-`fspec update --snapshots` moves it to the newest by publication time, not by
-name (`.10` is newer than `.9`), that `release_age` allows, reads its database,
-and names the kernel in the change line. A failed lookup keeps the old pin, and
-update never moves one to an older publication. Aurora ships several kernels a
-day, so a plain `fspec update` only gives a host its first pin. For a host that
-has one it prints a line when a newer publication is out. A host without a pin
-fails the plan.
+`[aurora.<host>]` in the lock names one, with the sha256 of its database: every
+publication is signed with the same key, so the signature alone does not tell
+one from another. `fspec update --snapshots` moves it to the newest by
+publication time, not by name (`.10` is newer than `.9`), that `release_age`
+allows, reads its database, and names the kernel in the change line. A failed
+lookup keeps the old pin, and update never moves one to an older publication.
+Aurora ships several kernels a day, so a plain `fspec update` only gives a host
+its first pin. For a host that has one it prints a line when a newer publication
+is out. A pin without its sha256, as one written by hand is, stays where it is
+and gets it from any `fspec update` of all packages. A host without a pin, or
+without that hash, fails the plan.
 
 Everything that depends on what Aurora ships reads the pinned publication's
 database: the versions in the plan, what is never removed, and which name to
-install. fspec keeps it in `/var/cache/fspec/aurora`, checks its signature with
-pacman's keyring in each run, the cached copy too, and downloads a copy that
-fails again. Before any backend changes anything, removals included, apply
-points `[aurora]`'s `Server` at that release, touching no other byte of the
-file, and puts the same database in `/var/lib/pacman/sync`. pacman would
-otherwise keep its own copy, since `-Sy` skips a database that is not newer.
-Both are journaled first and so undone last: the reinstall that undoes a removal
-runs against the pin too. A `pacman -Syu` by hand is held as well.
+install. fspec keeps it in `/var/cache/fspec/aurora`, checks its hash and its
+signature, with pacman's keyring, in each run, the cached copy too, and
+downloads a copy that fails again. Before any backend changes anything, removals
+included, apply points `[aurora]`'s `Server` at that release, touching no other
+byte of the file, and puts the same database in `/var/lib/pacman/sync`. pacman
+would otherwise keep its own copy, since `-Sy` skips a database that is not
+newer. Both are journaled first and so undone last: the reinstall that undoes a
+removal runs against the pin too. A `pacman -Syu` by hand is held as well.
 
 pacman changes packages in one place on an Aurora host. The runner of an apply
 hands every command to the backends first, whoever gives it, and so do rollback
 and the recovery of a crashed apply. A pacman command other than a query or dry
 run then needs the publication verified in this process, pacman on it, and a
-`previous` entry that works. An undo restores these first. A Mac the spec does
-not declare as one gets no package change at all. What pacman reads decides
-which kernel comes next, so a `file`, `secret` or package that writes
-`/etc/pacman.conf`, or a file it includes for `[aurora]`, fails the plan.
+`previous` entry that works. An undo restores these first. The journal names the
+publication the apply prepared, and a recovery runs on that one, since the lock
+can have moved to a kernel nothing was prepared for. A Mac the spec does not
+declare as one gets no package change at all. What pacman reads decides which
+kernel comes next, so a `file`, `secret` or package that writes
+`/etc/pacman.conf`, or a file it includes for `[aurora]`, fails the plan. A path
+can have more names than the plan sees through, so each commit of the system
+scope also ends with reading back that pacman is on the pin. pacman must keep
+its databases in `/var/lib/pacman`: when `pacman-conf DBPath`, which works in
+`RootDir` and every include, says otherwise, the plan fails.
 
 The plan names a pending `linux-aurora`, `aura`, `uboot-aurora` or `mesa-aurora`
 with both versions, and an installed package newer than the pin, which stays.

@@ -6,6 +6,7 @@ use std::io::Read;
 use anyhow::{Context, Result, bail};
 use fspec_core::aurora::{REPO, snapshot_url};
 use fspec_core::fetch::Fetch;
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Default)]
 pub struct Package {
@@ -41,6 +42,11 @@ pub fn packages(db: &[u8]) -> Result<BTreeMap<String, Package>> {
         bail!("it lists no linux-aurora");
     }
     Ok(found)
+}
+
+/// What `fspec.lock` pins a database by.
+pub fn digest(db: &[u8]) -> String {
+    Sha256::digest(db).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Each package of the publication `tag` with its version.

@@ -69,8 +69,11 @@ struct Mac {
     /// What pacman was allowed to do and should not have been.
     broken: Mutex<Vec<String>>,
     unmounted: &'static str,
+    db_path: &'static str,
     /// Bytes the ESP holds.
     capacity: u64,
+    /// The power goes with the first command after one that starts so.
+    cut: Option<(&'static str, std::sync::Arc<AtomicBool>)>,
     /// Commands that start so exit 1 without doing anything.
     fails: &'static str,
     /// The runs of Aurora's check that fail whatever is installed, counted from 1.
@@ -117,6 +120,12 @@ fn image(version: &str) -> Vec<u8> {
     ])
 }
 
+/// Whether the command `line` changes packages.
+fn changes(line: &str) -> bool {
+    ["pacman -S", "pacman -R", "pacman -U"].iter().any(|c| line.starts_with(c))
+        && !["pacman -Sp ", "pacman -Si "].iter().any(|c| line.starts_with(c))
+}
+
 impl Drop for Mac {
     fn drop(&mut self) {
         let broken = std::mem::take(&mut *self.broken.lock().unwrap());
@@ -131,11 +140,16 @@ impl Runner for Mac {
             return failed("stopped before it ran");
         }
         let line = cmd.to_string();
+        if let Some((at, ran)) = &self.cut
+            && (ran.load(SeqCst) || (line.starts_with(at) && ran.swap(true, SeqCst)))
+        {
+            power_cut();
+        }
         self.log.lock().unwrap().push((line.clone(), self.on()));
         if !self.fails.is_empty() && line.starts_with(self.fails) {
             return failed("it failed");
         }
-        if ["pacman -S", "pacman -R", "pacman -U"].iter().any(|c| line.starts_with(c)) && !line.contains(" -Sp ") {
+        if changes(&line) {
             self.allow(&line);
         }
         let out = self.answer(cmd, &line)?;
@@ -160,7 +174,9 @@ impl Mac {
             unchecked: Default::default(),
             broken: Mutex::default(),
             unmounted: "-",
+            db_path: "/var/lib/pacman/",
             capacity: 1 << 28,
+            cut: None,
             fails: "",
             unbootable: 0..0,
             log: Mutex::default(),
@@ -196,7 +212,9 @@ impl Mac {
     }
 
     fn pin(&mut self, tag: &str) {
-        self.w.lock.aurora.insert("h".into(), LockedAurora { snapshot: tag.into() });
+        let db = &self.w.fetch.bodies[&format!("{}/aurora.db", fspec_core::aurora::snapshot_url(tag))];
+        let sha256 = fspec_store::aurora::digest(db);
+        self.w.lock.aurora.insert("h".into(), LockedAurora { snapshot: tag.into(), sha256 });
     }
 
     /// Publishes [`NEXT`] with a newer kernel and pins it.
@@ -251,7 +269,9 @@ impl Mac {
 
     /// What has to hold whenever pacman changes something, in every test here.
     fn allow(&self, line: &str) {
-        let pin = &self.w.lock.aurora["h"].snapshot;
+        // What the apply prepared, which the lock may have left since.
+        let prepared = Journal::aurora(&state_dir(&self.w.paths, Scope::System)).unwrap();
+        let pin = &prepared.as_ref().unwrap_or(&self.w.lock.aurora["h"]).snapshot;
         let mut broken = Vec::new();
         if self.on() != format!("{pin}+{pin}") {
             broken.push(format!("on {}", self.on()));
@@ -334,6 +354,15 @@ impl Mac {
         match (cmd.program.as_str(), &args[..]) {
             ("pacman", ["-Q", "--color", "never"]) => {
                 ok(self.installed.lock().unwrap().iter().map(|(n, v)| format!("{n} {v}\n")).collect())
+            }
+            ("pacman-conf", ["DBPath"]) => ok(format!("{}\n", self.db_path)),
+            ("pacman", ["-Si" | "-Qi", names @ ..]) => {
+                let provides = |n: &&str| match *n {
+                    "jack2" | "pipewire-jack" => "jack  libjack.so=0-64",
+                    _ => "None",
+                };
+                let about = |n| format!("Name            : {n}\nProvides        : {}\n\n", provides(n));
+                ok(names.iter().map(about).collect())
             }
             ("pacman", ["-Q", names @ ..]) => {
                 let installed = self.installed.lock().unwrap();
@@ -497,9 +526,7 @@ impl Mac {
 
     /// The transactions since the last call, and what pacman ran on for each.
     fn transactions(&self) -> Vec<(String, String)> {
-        let changes = ["pacman -S", "pacman -R", "pacman -U"];
-        let run = |l: &str| changes.iter().any(|c| l.starts_with(c)) && !l.starts_with("pacman -Sp");
-        self.take().into_iter().filter(|(l, _)| run(l)).collect()
+        self.take().into_iter().filter(|(l, _)| changes(l)).collect()
     }
 
     /// The snapshot the previous entry boots, after a check that it would.
@@ -864,6 +891,19 @@ fn nothing_else_may_write_the_repo_the_pin_holds() {
     assert!(!refused("/etc/pacman.d/mirrorlist") && !refused("/etc/pacman.d/extra.conf"));
     mac.put(CONF, AURORA_CONF.replacen("[options]", "[options]\nInclude = /etc/pacman.d/*.conf", 1));
     assert!(refused("/etc/pacman.d/extra.conf") && !refused("/etc/makepkg.conf"));
+
+    // A name for it that the plan does not see through is caught when the apply commits, also
+    // when no package changes.
+    let mac = kept();
+    fs::create_dir_all(mac.w.paths.system("/run")).unwrap();
+    fs::create_dir_all(mac.w.paths.system("/var")).unwrap();
+    std::os::unix::fs::symlink(mac.w.paths.system("/run"), mac.w.paths.system("/var/run")).unwrap();
+    let rolling = AURORA_CONF.replace(&fspec_core::aurora::snapshot_url(PIN), FEED);
+    let file = json!({"kind": "file", "path": "/var/run/../etc/pacman.conf", "content": rolling});
+    let file = Desired { resource: serde_json::from_value(file).unwrap(), owner: None };
+    let err = format!("{:#}", apply_scope(&mac.cx(), &backends, &[aurora_res(&[]), file]).unwrap_err());
+    assert!(err.contains(&format!("took pacman off {PIN}")), "{err}");
+    assert_eq!((mac.text(CONF).as_str(), mac.transactions()), (AURORA_CONF, vec![]));
 
     // Anything else that moves it, with no install to notice.
     let mac = kept().next();
@@ -1339,8 +1379,7 @@ fn a_removal_ahead_of_an_install_is_checked_like_any_transaction() {
         (done, fs::read_to_string(dir.join("journal.json")).unwrap().matches("jack2").count())
     };
     let changes = |mac: &Mac| {
-        let relevant =
-            |l: &String| l.starts_with("pacman -R") || l.starts_with("pacman -S") || l.contains("limine-check");
+        let relevant = |l: &String| super::mac::changes(l) || l.contains("limine-check");
         mac.take().into_iter().map(|(l, _)| l).filter(relevant).collect::<Vec<_>>()
     };
     let check = "/usr/bin/aurora-limine-check --require".to_string();
@@ -1356,12 +1395,142 @@ fn a_removal_ahead_of_an_install_is_checked_like_any_transaction() {
     done.unwrap();
     assert_eq!((changes(&mac), journaled), (vec!["pacman -R --noconfirm jack2".to_string(), check.clone()], 1));
 
+    // Nor does an installed package beside it, or a new one that does not provide what it did.
+    for htop in [true, false] {
+        let mac = kept();
+        if htop {
+            mac.has("htop", "1");
+        }
+        run(&mac, &["htop"]).0.unwrap();
+        assert_eq!(changes(&mac)[0], "pacman -R --noconfirm jack2");
+        // What was there before the removal says nothing about whether to undo it.
+        let journal = mac.text("/var/lib/fspec/journal.json");
+        assert_eq!(journal.contains("\"unless\""), !htop, "{journal}");
+    }
+
     // Put back, and checked again, when the Mac would not start without it.
     let mut mac = kept();
-    mac.unbootable = 1..9;
-    let err = format!("{:#}", run(&mac, &["pipewire-jack"]).0.unwrap_err());
-    assert!(err.contains("putting jack2 back: do not reboot"), "{err}");
-    assert_eq!(changes(&mac), [forced, check.clone(), format!("{UPGRADE} jack2"), check]);
+    mac.has("jack2", "1");
+    mac.unbootable = 1..2;
+    let err = mac.error(&["pipewire-jack", "!jack2"]);
+    assert!(err.contains("rolled back: ") && err.contains("do not reboot"), "{err}");
+    assert_eq!(changes(&mac)[..4], [forced, check.clone(), format!("{UPGRADE} jack2"), check]);
+}
+
+#[test]
+fn a_replaced_package_comes_back_after_a_cut_until_its_replacement_is_in() {
+    let want = [aurora_res(&["pipewire-jack", "!jack2"])];
+    let cut = |at: &'static str| {
+        let mac = kept();
+        mac.has("jack2", "1");
+        let mut mac = mac;
+        mac.cut = Some((at, Default::default()));
+        assert!(catch_unwind(AssertUnwindSafe(|| mac.apply_all(&want))).is_err());
+        mac.cut = None;
+        mac.start();
+        mac.take();
+        mac
+    };
+    // The declaration is gone by the next apply, so nothing but the journal knows of jack2.
+    let mac = cut("pacman -Rdd");
+    assert_eq!(mac.version("jack2"), None);
+    mac.apply(&[]).unwrap();
+    assert!(mac.version("jack2").is_some());
+
+    let mac = cut("pacman -Syu");
+    mac.apply(&[]).unwrap();
+    assert!(mac.version("jack2").is_none() && mac.version("pipewire-jack").is_some());
+}
+
+#[test]
+fn a_recovery_runs_on_the_publication_the_apply_prepared() {
+    let mut mac = kept();
+    mac.apply_all(&[aurora_res(&[]), named("htop")]).unwrap();
+    mac.cut = Some(("pacman -R ", Default::default()));
+    assert!(catch_unwind(AssertUnwindSafe(|| mac.apply(&[]))).is_err());
+    mac.cut = None;
+    let mut mac = mac.next();
+    mac.start();
+    mac.take();
+    // A small ESP has no room to prepare for the next kernel.
+    let roomy = std::mem::replace(&mut mac.capacity, size(&mac.w.paths.system("/boot/efi")) + 4096);
+    let want = [aurora_res(&[]), named("htop")];
+    assert!(format!("{:#}", mac.apply_all(&want).unwrap_err()).contains("/boot/efi"));
+    assert_eq!(mac.transactions(), [(format!("{UPGRADE} htop"), format!("{PIN}+{PIN}"))]);
+    assert_eq!((mac.version("linux-aurora").as_deref(), mac.previous().as_str()), (Some("7.3-85"), ONE));
+    mac.capacity = roomy;
+    recovered(&mac, &want);
+    assert_eq!((mac.version("linux-aurora").as_deref(), mac.previous().as_str()), (Some("7.3-86"), TWO));
+}
+
+#[test]
+fn an_undo_that_failed_is_tried_again_until_it_works_or_is_given_up_on() {
+    let want = [aurora_res(&[]), named("btop")];
+    let offline = || {
+        let mut mac = failing();
+        mac.fails = "pacman -Syu";
+        let err = format!("{:#}", mac.apply_all(&want).unwrap_err());
+        assert!(err.contains("rollback left 2 step(s) undone, and the next run tries them again"), "{err}");
+        mac.start();
+        let journal = mac.w.paths.system("/var/lib/fspec/journal.json");
+        let err = format!("{:#}", mac.apply_all(&want).unwrap_err());
+        for part in [format!("{UPGRADE} htop"), "it failed".into(), format!("rm {}`", journal.display())] {
+            assert!(err.contains(&part), "{part} in {err}");
+        }
+        assert!(mac.version("htop").is_none());
+        (mac, journal)
+    };
+    let (mut mac, journal) = offline();
+    mac.fails = BTOP;
+    mac.apply_all(&want).unwrap_err();
+    assert!(mac.version("htop").is_some() && mac.version("jq").is_some() && !journal.exists());
+
+    let (mut mac, journal) = offline();
+    fs::remove_file(&journal).unwrap();
+    mac.fails = "";
+    recovered(&mac, &want);
+    assert!(mac.version("htop").is_none());
+}
+
+#[test]
+fn a_database_that_is_not_the_one_the_lock_names_is_never_used() {
+    // PIN's own database and signature, both good, where NEXT's are kept.
+    let mut mac = kept().next();
+    let file = |tag: &str, f: &str| format!("/var/cache/fspec/aurora/{tag}/{f}");
+    for f in ["aurora.db", "aurora.db.sig"] {
+        mac.put(&file(NEXT, f), mac.read(&file(PIN, f)).unwrap());
+    }
+    mac.exit();
+    mac.apply(&[]).unwrap();
+    assert_eq!((mac.version("linux-aurora").as_deref(), mac.on()), (Some("7.3-86"), format!("{NEXT}+{NEXT}")));
+
+    // Served under NEXT's name as well.
+    let mut mac2 = kept().next();
+    let url = |tag: &str| format!("{}/aurora.db", fspec_core::aurora::snapshot_url(tag));
+    for end in ["", ".sig"] {
+        let old = mac2.w.fetch.bodies[&format!("{}{end}", url(PIN))].clone();
+        mac2.w.fetch.bodies.insert(format!("{}{end}", url(NEXT)), old);
+    }
+    assert!(mac2.error(&[]).contains("it is not the database fspec.lock pins"));
+    assert_eq!((mac2.transactions(), mac2.text(CONF).as_str()), (vec![], AURORA_CONF));
+
+    mac.w.lock.aurora.get_mut("h").unwrap().sha256.clear();
+    let err = plan_scope(&mac.cx(), &ALL, &[aurora_res(&[])], &mac.w.state(Scope::System)).unwrap_err();
+    let want = format!("no sha256 for {NEXT} under [aurora.h]; run `fspec update`");
+    assert!(format!("{err:#}").contains(&want), "{err:#}");
+}
+
+#[test]
+fn a_database_directory_of_its_own_fails_the_plan() {
+    let mut mac = kept().next();
+    mac.db_path = "/srv/pacman/";
+    let plan = mac.plan(&[]);
+    assert!(plan.unsupported.iter().any(|u| u.contains("reads its databases from /srv/pacman/")), "{plan}");
+    let direct = mac.cx();
+    let remove = Cmd::new("pacman").args(["-R", "--noconfirm", "htop"]);
+    let err = Routed { cx: &direct, backends: &ALL, undoing: true }.run(&remove).unwrap_err();
+    assert!(format!("{err:#}").contains("remove DBPath and RootDir"), "{err:#}");
+    assert_eq!(mac.transactions(), []);
 }
 
 #[test]

@@ -587,7 +587,7 @@ pub fn apply_held(
     }
     activity::phase(activity::Phase::Committing, Some(cx.scope));
 
-    let mut journal = Journal::begin(&dir, cx.generation)?;
+    let mut journal = Journal::begin_on(&dir, cx.generation, cx.lock.aurora.get(&cx.facts.name).cloned())?;
     let result = commit_all(cx, &by_backend, &staging, &mut journal).and_then(|records| {
         let refreshed = refresh_untouched(cx, backends, &state, &p, &mut journal)?;
         confirm(direct, backends, true)?;
@@ -642,8 +642,15 @@ pub fn apply_held(
     Ok(p)
 }
 
-/// Undoes what an interrupted apply of this scope left. The caller holds [`lock_scope`].
+/// Undoes what an interrupted apply of this scope left. The caller holds [`lock_scope`]. An Aurora
+/// host is recovered on the publication that apply prepared: the lock may have moved since, to a
+/// kernel nothing was prepared for.
 pub fn recover(cx: &Cx, backends: &[&dyn Backend]) -> Result<()> {
+    let mut lock = cx.lock.clone();
+    if let Some(prepared) = Journal::aurora(&cx.state_dir())? {
+        lock.aurora.insert(cx.facts.name.clone(), prepared);
+    }
+    let cx = &Cx { lock: &lock, ..*cx };
     match Journal::recover(&cx.state_dir(), &Routed { cx, backends, undoing: true }) {
         Ok(false) => Ok(()),
         recovered => after_rollback(cx, backends, recovered.map(drop)).context("undoing an interrupted apply"),

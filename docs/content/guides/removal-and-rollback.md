@@ -306,15 +306,20 @@ A crash, power loss or `kill` during the commit leaves `journal.json` behind. Th
 machine returns to the last completed generation, and then the apply runs from there. It never
 resumes a half-finished apply.
 
-If an undo step itself fails, the others still run, and the error lists the ones left:
+If an undo step itself fails, the others still run. The failed one stays in the journal with its
+backup, and the next `fspec apply` tries it again before it does anything else:
 
 ```
-apply failed and rollback was incomplete: rollback left 1 step(s) undone:
-  ...
+apply failed and rollback was incomplete: rollback left 1 step(s) undone, and the next run tries them again:
+  `pacman -S --noconfirm --needed htop` exited 1: ...
+To give up on that and keep the system as it is now: `sudo rm /var/lib/fspec/journal.json`
 ```
 
-Fix what the message names (a package manager lock held by another process is the common case),
-then run `fspec apply` again.
+Fix what the message names (no network, or a package manager lock held by another process), then run
+`fspec apply` again. No apply of that scope runs until the step works. When it never will, such as a
+package that no longer exists, run the `rm` from the message: fspec forgets the steps still listed,
+and the next apply starts from the system as it is. A step that restores a file names its backup,
+which the next apply deletes, so copy it first if you want it.
 
 ## State
 

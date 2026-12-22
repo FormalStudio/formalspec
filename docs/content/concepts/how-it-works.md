@@ -129,7 +129,8 @@ An apply is a transaction. It runs in this order:
 5. **Record.** Write the new state and a new generation, only after every step succeeded.
 
 If a step fails, the journal is replayed backwards and the host returns to where it started. If
-the machine crashes in the middle, the next run finds the journal and reverts it.
+the machine crashes in the middle, the next run finds the journal and reverts it. An undo step that
+fails is tried again by the next run too.
 
 ## The store and generations
 

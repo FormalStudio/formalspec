@@ -2,9 +2,10 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::lock::LockedAurora;
 use crate::runner::{Cmd, Runner};
 
 /// How to reverse one live mutation. Written to disk before the mutation happens, so a crash
@@ -18,9 +19,35 @@ pub enum Undo {
     Move { from: PathBuf, to: PathBuf },
     /// Reverse a package manager, init or bootc operation.
     Run { cmd: Cmd },
+    /// A command that is not needed, and would fail, once `unless` exits 0: putting back a package
+    /// whose replacement is in.
+    RunUnless { cmd: Cmd, unless: Cmd },
     /// A command that needs every other step undone first, run after them: loading a launchd job
     /// again once the plist and the store's `current` link are back.
     Late { cmd: Cmd },
+}
+
+impl Undo {
+    fn name(&self) -> String {
+        match self {
+            Undo::RestorePath { path, backup: Some(b) } => {
+                format!("restoring {} from {}", path.display(), b.display())
+            }
+            Undo::RestorePath { path, backup: None } => format!("removing {}", path.display()),
+            Undo::Move { from, to } => format!("moving {} back to {}", from.display(), to.display()),
+            Undo::Run { cmd } | Undo::RunUnless { cmd, .. } | Undo::Late { cmd } => format!("`{cmd}`"),
+        }
+    }
+
+    /// The paths it writes itself, none for a command.
+    fn paths(&self) -> impl Iterator<Item = &Path> {
+        let (a, b) = match self {
+            Undo::RestorePath { path, .. } => (Some(path), None),
+            Undo::Move { from, to } => (Some(from), Some(to)),
+            Undo::Run { .. } | Undo::RunUnless { .. } | Undo::Late { .. } => (None, None),
+        };
+        a.into_iter().chain(b).map(PathBuf::as_path)
+    }
 }
 
 /// The undo log for one apply in one scope, at `<state dir>/journal.json`.
@@ -29,12 +56,17 @@ pub struct Journal {
     path: PathBuf,
     backups: PathBuf,
     generation: u64,
+    aurora: Option<LockedAurora>,
     steps: Vec<Undo>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct OnDisk {
     generation: u64,
+    /// The publication the apply prepared an Aurora host for. The lock can name another one by the
+    /// time a crash is recovered from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    aurora: Option<LockedAurora>,
     steps: Vec<Undo>,
 }
 
@@ -45,6 +77,11 @@ impl Journal {
 
     /// Start a journal. Fails if a previous apply left one behind; call [`Journal::recover`] first.
     pub fn begin(state_dir: &Path, generation: u64) -> Result<Journal> {
+        Journal::begin_on(state_dir, generation, None)
+    }
+
+    /// [`Journal::begin`] for an apply that prepared the publication `aurora`.
+    pub fn begin_on(state_dir: &Path, generation: u64, aurora: Option<LockedAurora>) -> Result<Journal> {
         let (path, backups) = Journal::paths(state_dir);
         if path.exists() {
             bail!("{} exists: a previous apply did not finish", path.display());
@@ -52,7 +89,7 @@ impl Journal {
         // Backups without a journal are what a crash inside `finish` leaves behind.
         remove_any(&backups)?;
         fs::create_dir_all(&backups).with_context(|| format!("creating {}", backups.display()))?;
-        let j = Journal { path, backups, generation, steps: vec![] };
+        let j = Journal { path, backups, generation, aurora, steps: vec![] };
         j.persist()?;
         Ok(j)
     }
@@ -62,14 +99,10 @@ impl Journal {
     /// missed its `finish`, so its journal is dropped instead of rolled back.
     pub fn recover(state_dir: &Path, runner: &dyn Runner) -> Result<bool> {
         let (path, backups) = Journal::paths(state_dir);
-        let text = match fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        };
-        let on_disk: OnDisk = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let Some(on_disk) = read(&path)? else { return Ok(false) };
         let committed = committed_generation(&state_dir.join("state.json"))?.is_some_and(|g| g >= on_disk.generation);
-        let journal = Journal { path, backups, generation: on_disk.generation, steps: on_disk.steps };
+        let OnDisk { generation, aurora, steps } = on_disk;
+        let journal = Journal { path, backups, generation, aurora, steps };
         if committed {
             journal.finish()?
         } else {
@@ -78,13 +111,18 @@ impl Journal {
         Ok(true)
     }
 
+    /// The publication an interrupted apply had prepared.
+    pub fn aurora(state_dir: &Path) -> Result<Option<LockedAurora>> {
+        Ok(read(&Journal::paths(state_dir).0)?.and_then(|j| j.aurora))
+    }
+
     /// Synced before it returns, since the next step only runs once its undo is on disk. On vfat
     /// (a journal on the ESP) fsync of the directory does not persist the rename, so the whole
     /// filesystem is synced.
     fn persist(&self) -> Result<()> {
         use std::io::Write;
         let tmp = self.path.with_extension("json.tmp");
-        let on_disk = OnDisk { generation: self.generation, steps: self.steps.clone() };
+        let on_disk = OnDisk { generation: self.generation, aurora: self.aurora.clone(), steps: self.steps.clone() };
         let mut f = fs::File::create(&tmp)?;
         f.write_all(&serde_json::to_vec_pretty(&on_disk)?)?;
         f.sync_all()?;
@@ -126,25 +164,47 @@ impl Journal {
     /// reports all of them. A command that has run leaves the journal on disk before the next step,
     /// so a crash never runs it again on what later steps restored: a package reinstall ahead of
     /// the `pacman.conf` it needs would otherwise be replayed against the old one.
+    ///
+    /// A step that failed stays, with the backups, for [`Journal::recover`] to try again.
     pub fn rollback(mut self, runner: &dyn Runner) -> Result<()> {
         let mut errors = Vec::new();
         self.steps.sort_by_key(|s| !matches!(s, Undo::Late { .. }));
-        while let Some(step) = self.steps.last().cloned() {
-            if let Err(e) = undo(&step, runner) {
-                errors.push(format!("{e:#}"));
+        let mut failed: Vec<PathBuf> = Vec::new();
+        for i in (0..self.steps.len()).rev() {
+            let step = &self.steps[i];
+            if let Err(e) = undo(step, runner) {
+                let (name, e) = (step.name(), format!("{e:#}"));
+                errors.push(if e.contains(&name) { e } else { format!("{name}: {e}") });
+                failed.extend(step.paths().map(Path::to_path_buf));
+                continue;
             }
-            self.steps.pop();
-            if matches!(step, Undo::Run { .. } | Undo::Late { .. })
+            // Tried again, a failed step would write over what an older backup of its path put
+            // back here, so that one goes again after it. A late step needs all of them.
+            let again = match step {
+                Undo::Late { .. } => !errors.is_empty(),
+                step => step.paths().any(|p| failed.iter().any(|f| p.starts_with(f) || f.starts_with(p))),
+            };
+            if again {
+                continue;
+            }
+            let step = self.steps.remove(i);
+            if step.paths().next().is_none()
                 && let Err(e) = self.persist()
             {
-                errors.push(format!("recording that `{step:?}` was undone: {e:#}"));
+                errors.push(format!("recording that {} was undone: {e:#}", step.name()));
             }
         }
-        self.finish()?;
-        if !errors.is_empty() {
-            bail!("rollback left {} step(s) undone:\n  {}", errors.len(), errors.join("\n  "));
+        let list = errors.join("\n  ");
+        if self.steps.is_empty() {
+            self.finish()?;
+            return if errors.is_empty() { Ok(()) } else { Err(anyhow!("rolled back, but\n  {list}")) };
         }
-        Ok(())
+        self.persist()?;
+        bail!(
+            "rollback left {} step(s) undone, and the next run tries them again:\n  {list}\n{}",
+            errors.len(),
+            give_up(&self.path)
+        )
     }
 
     /// The apply succeeded: drop the journal and its backups. The journal goes first, since a
@@ -157,6 +217,22 @@ impl Journal {
         }
         remove_any(&self.backups)
     }
+}
+
+fn read(path: &Path) -> Result<Option<OnDisk>> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    serde_json::from_str(&text).map(Some).with_context(|| format!("parsing {}\n{}", path.display(), give_up(path)))
+}
+
+/// The one way past a journal that cannot be undone, since no apply runs while it is there.
+fn give_up(journal: &Path) -> String {
+    // SAFETY: geteuid has no preconditions.
+    let sudo = if unsafe { libc::geteuid() } == 0 { "sudo " } else { "" };
+    format!("To give up on that and keep the system as it is now: `{sudo}rm {}`", journal.display())
 }
 
 /// The generation in the `state.json` at `path`, `None` when there is none.
@@ -194,7 +270,7 @@ fn undo(step: &Undo, runner: &dyn Runner) -> Result<()> {
                 }
                 None => remove_any(path),
             }
-            .with_context(|| format!("restoring {}", path.display()))
+            .with_context(|| step.name())
         }
         Undo::Move { from, to } => {
             if fs::symlink_metadata(from).is_ok() {
@@ -202,7 +278,8 @@ fn undo(step: &Undo, runner: &dyn Runner) -> Result<()> {
             }
             Ok(())
         }
-        Undo::Run { cmd } | Undo::Late { cmd } => runner.check(cmd).map(drop),
+        Undo::RunUnless { unless, .. } if runner.run(unless)?.status == 0 => Ok(()),
+        Undo::Run { cmd } | Undo::RunUnless { cmd, .. } | Undo::Late { cmd } => runner.check(cmd).map(drop),
     }
 }
 
@@ -323,6 +400,80 @@ mod tests {
         let runner = RecordingRunner::default();
         assert!(Journal::recover(&state, &runner).unwrap());
         assert_eq!(runner.lines(), ["cut"]);
+    }
+
+    fn fails(line: &str) -> RecordingRunner {
+        let runner = RecordingRunner::default();
+        runner.respond(line, crate::runner::Output { status: 1, stderr: "offline".into(), ..Default::default() });
+        runner
+    }
+
+    #[test]
+    fn a_step_that_failed_is_kept_and_the_error_says_how_to_give_up_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, conf) = (dir.path().join("state"), dir.path().join("a.conf"));
+        fs::write(&conf, "old").unwrap();
+        let mut j = Journal::begin(&state, 1).unwrap();
+        j.backup(&conf).unwrap();
+        j.record(Undo::Run { cmd: Cmd::new("reinstall") }).unwrap();
+        j.record(Undo::Run { cmd: Cmd::new("other") }).unwrap();
+        fs::write(&conf, "new").unwrap();
+        j.rollback(&fails("reinstall")).unwrap_err();
+        assert_eq!(fs::read_to_string(&conf).unwrap(), "old");
+
+        // Changed since, by hand: what was undone is not undone again.
+        fs::write(&conf, "mine").unwrap();
+        let runner = fails("reinstall");
+        let err = format!("{:#}", Journal::recover(&state, &runner).unwrap_err());
+        assert_eq!(runner.lines(), ["reinstall"]);
+        let journal = state.join("journal.json");
+        for part in ["reinstall", "offline", &format!("rm {}`", journal.display())] {
+            assert!(err.contains(part), "{part} in {err}");
+        }
+        assert!(Journal::begin(&state, 2).is_err());
+        assert!(Journal::recover(&state, &RecordingRunner::default()).unwrap());
+        assert_eq!((journal.exists(), fs::read_to_string(&conf).unwrap()), (false, "mine".into()));
+
+        fs::write(&journal, "{").unwrap();
+        let err = format!("{:#}", Journal::recover(&state, &runner).unwrap_err());
+        assert!(err.contains(&format!("rm {}`", journal.display())), "{err}");
+        fs::remove_file(&journal).unwrap();
+        Journal::begin(&state, 2).unwrap();
+    }
+
+    #[test]
+    fn a_restore_tried_again_ends_at_the_oldest_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, conf) = (dir.path().join("state"), dir.path().join("a.conf"));
+        fs::write(&conf, "oldest").unwrap();
+        let mut j = Journal::begin(&state, 1).unwrap();
+        j.record(Undo::Late { cmd: Cmd::new("reload") }).unwrap();
+        for next in ["between", "new"] {
+            j.backup(&conf).unwrap();
+            fs::write(&conf, next).unwrap();
+        }
+        let (backup, away) = (state.join("journal-backups/2"), dir.path().join("away"));
+        fs::rename(&backup, &away).unwrap();
+        let err = format!("{:#}", j.rollback(&RecordingRunner::default()).unwrap_err());
+        assert!(err.contains(&format!("restoring {} from {}", conf.display(), backup.display())), "{err}");
+        assert_eq!(fs::read_to_string(&conf).unwrap(), "oldest");
+        fs::rename(&away, &backup).unwrap();
+        let runner = RecordingRunner::default();
+        assert!(Journal::recover(&state, &runner).unwrap());
+        assert_eq!((fs::read_to_string(&conf).unwrap(), runner.lines()), ("oldest".into(), vec!["reload".into()]));
+    }
+
+    #[test]
+    fn a_command_with_a_condition_runs_until_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let undo = |runner: &RecordingRunner| {
+            let mut j = Journal::begin(dir.path(), 1).unwrap();
+            j.record(Undo::RunUnless { cmd: Cmd::new("reinstall"), unless: Cmd::new("replaced") }).unwrap();
+            j.rollback(runner).unwrap();
+            runner.lines()
+        };
+        assert_eq!(undo(&fails("replaced")), ["replaced", "reinstall"]);
+        assert_eq!(undo(&RecordingRunner::default()), ["replaced"]);
     }
 
     #[test]
