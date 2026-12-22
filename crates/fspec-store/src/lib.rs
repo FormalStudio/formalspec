@@ -61,7 +61,7 @@ pub fn pull_built(
 /// The `oras` that `lock` has a download of for `platform`, unpacked into `dest`.
 fn locked_oras(fetch: &dyn Fetch, lock: &Lock, platform: &str, dest: &Path) -> Result<Option<String>> {
     let download = |l: &LockedPkg| {
-        let artifact = l.artifacts.get(platform)?;
+        let artifact = l.artifacts.get(platform).or_else(|| l.artifacts.get("any"))?;
         Some((artifact.url.clone()?, artifact.hash.clone()?))
     };
     let Some((url, hash)) = lock.named(oci::ORAS).find_map(download) else { return Ok(None) };
@@ -1022,6 +1022,11 @@ mod tests {
         assert_eq!(locked_oras(&fetch, &lock, "x86_64-linux", &at).unwrap(), None);
         let found = locked_oras(&fetch, &lock, "aarch64-linux", &at).unwrap().unwrap();
         assert_eq!(fs::read(&found).unwrap(), body);
+        // `url(...)` locks one download for every platform.
+        let any = serde_json::json!({"name": "oras", "source": "url:https://example/oras", "any": download});
+        let mut fixed = Lock::default();
+        fixed.upsert(serde_json::from_value(any).unwrap());
+        assert_eq!(locked_oras(&fetch, &fixed, "x86_64-linux", &at).unwrap(), Some(found));
         let other = fspec_core::fetch::MapFetch::default().with("https://example/oras", b"other".to_vec());
         assert!(locked_oras(&other, &lock, "aarch64-linux", &at).is_err());
     }

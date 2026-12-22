@@ -2179,10 +2179,6 @@ fn apply_local(
         let held = lock_scope(&dir, wait)?;
         let state = State::load(&dir.join("state.json"))?;
         let mut desired = env.desired(host, &me);
-        let refused = env.fex_refused(scope, &desired);
-        if !refused.is_empty() {
-            bail!("cannot apply:\n  {}", refused.join("\n  "));
-        }
         if skip_secrets {
             let left_out;
             (desired, left_out) =
@@ -2191,6 +2187,11 @@ fn apply_local(
                 eprintln!("warning: skipped secret {path}: {why}");
             }
             skipped.extend(left_out.into_iter().map(|(path, _)| path));
+        }
+        let refused = env.fex_refused(scope, &desired);
+        if !refused.is_empty() {
+            let plan = plan_scope(&env.cx(scope, &state), &backends::all(), &desired, &state)?;
+            bail!("cannot apply:\n  {}", [plan.unsupported, refused].concat().join("\n  "));
         }
         let mut plan = apply_held(&env.cx(scope, &state), &backends::all(), &desired, pinned.commit.as_deref(), &held)?;
         fspec_core::activity::changed(plan.changes.len() as u64);

@@ -107,4 +107,13 @@ fn a_mac_on_aurora_names_what_runs_under_fex_and_adds_what_that_needs() {
     lock("aarch64-linux");
     let (ok, out, err) = plan(nixfmt, &["plan"]);
     assert!(ok && !out.contains("fex"), "{out}{err}");
+
+    // Apply stops on everything the plan lists.
+    let both = "pkg(\"nixfmt\", source = github(\"NixOS/nixfmt\", asset = \"nixfmt\"), fex = True), \
+                pkg(\"fd\", source = github(\"sharkdp/fd\"))";
+    let (_, out, _) = plan(both, &["plan"]);
+    let (ok, _, err) = plan(both, &["apply"]);
+    for why in ["pkg:nixfmt has fex = True, which fspec.lock does not follow", "pkg fd is not in fspec.lock"] {
+        assert!(out.contains(why) && !ok && err.contains(why), "{out}{err}");
+    }
 }
