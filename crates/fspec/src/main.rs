@@ -594,6 +594,11 @@ impl From<ScopeArg> for Scope {
 const SCOPES: [Scope; 2] = [Scope::System, Scope::User];
 
 fn main() -> Result<()> {
+    // What an apply writes is shared: under a caller's umask of 077 a generation and its store
+    // path came out root-only, and no other account could run a store package. Private files
+    // set their own mode.
+    // SAFETY: umask has no preconditions and cannot fail.
+    unsafe { libc::umask(0o022) };
     let cli = Cli::parse();
     if let Some(relay) = &cli.activity_relay {
         fspec_core::activity::relay(relay);

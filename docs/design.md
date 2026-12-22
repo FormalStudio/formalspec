@@ -573,7 +573,8 @@ A generation is `generations/<n>/bin/`, symlinks into the store (relative, so a
 rooted tree stays movable). Each apply starts from the links of the generation
 `current` points at, applies only the changed packages, and renames a temp
 symlink over `current` last; the journal restores the old link if anything
-fails. Which executables get linked: the lock artifact's `bins` when set; else,
+fails. fspec sets its own umask to 022, so a generation and a store path are
+readable by every account whatever umask the caller had. Which executables get linked: the lock artifact's `bins` when set; else,
 for a tree laid out as an install prefix (`bin/` at its root or in its single
 top-level directory, as FormalShell's `formalshell/bin/` and terminal-browser's
 `terminal-browser/bin/`, or `usr/bin/` for a distro package such as asusctl's
