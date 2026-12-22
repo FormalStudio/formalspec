@@ -386,7 +386,9 @@ a `pacman -R` that counts what the new packages provide as installed. It fails, 
 reason, when an installed package needs something they do not provide: `jack2-dbus` needs `jack2`
 itself, so replacing that with `pipewire-jack` takes a `"!jack2-dbus"` too. With nothing to install,
 a failed apply undoes the removal. A name that another installed package only provides (tuned-ppd
-provides power-profiles-daemon) is not installed.
+provides power-profiles-daemon) is not installed. A name you delete from the list goes the same way,
+so `fspec rollback` can swap a replacement back. One that nothing replaces is reinstalled whenever
+the apply fails.
 
 `pkg(..., source = pacman())` on a CachyOS host locks the file from the first of those repos that
 carries the package, also when `fspec update` runs on a machine that is not CachyOS: it reads the

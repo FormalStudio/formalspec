@@ -25,9 +25,10 @@ pub enum Undo {
     Move { from: PathBuf, to: PathBuf },
     /// Reverse a package manager, init or bootc operation.
     Run { cmd: Cmd },
-    /// A command that is not needed, and would fail, once `unless` prints `prints`: putting back a
-    /// package whose replacement is in.
-    RunUnless { cmd: Cmd, unless: Cmd, prints: String },
+    /// `cmd` with those of `names` that are not among the lines `present` prints: putting back the
+    /// packages a removal took. It would fail, and is not needed, once all of `unless` are there,
+    /// which replace them.
+    RunMissing { cmd: Cmd, names: Vec<String>, present: Cmd, unless: Vec<String> },
     /// A command that needs every other step undone first, run after them: loading a launchd job
     /// again once the plist and the store's `current` link are back.
     Late { cmd: Cmd },
@@ -41,7 +42,8 @@ impl Undo {
             }
             Undo::RestorePath { path, backup: None, .. } => format!("removing {}", path.display()),
             Undo::Move { from, to } => format!("moving {} back to {}", from.display(), to.display()),
-            Undo::Run { cmd } | Undo::RunUnless { cmd, .. } | Undo::Late { cmd } => format!("`{cmd}`"),
+            Undo::RunMissing { cmd, names, .. } => format!("`{}`", cmd.clone().args(names)),
+            Undo::Run { cmd } | Undo::Late { cmd } => format!("`{cmd}`"),
         }
     }
 
@@ -50,7 +52,7 @@ impl Undo {
         let (a, b) = match self {
             Undo::RestorePath { path, .. } => (Some(path), None),
             Undo::Move { from, to } => (Some(from), Some(to)),
-            Undo::Run { .. } | Undo::RunUnless { .. } | Undo::Late { .. } => (None, None),
+            Undo::Run { .. } | Undo::RunMissing { .. } | Undo::Late { .. } => (None, None),
         };
         a.into_iter().chain(b).map(PathBuf::as_path)
     }
@@ -296,8 +298,16 @@ fn undo(step: &Undo, runner: &dyn Runner) -> Result<()> {
             }
             Ok(())
         }
-        Undo::RunUnless { unless, prints, .. } if runner.run(unless)?.stdout.trim_end() == prints => Ok(()),
-        Undo::Run { cmd } | Undo::RunUnless { cmd, .. } | Undo::Late { cmd } => runner.check(cmd).map(drop),
+        Undo::RunMissing { cmd, names, present, unless } => {
+            let present = runner.check(present)?.stdout;
+            let there = |name: &String| present.lines().any(|l| l == name);
+            let missing: Vec<&String> = names.iter().filter(|n| !there(n)).collect();
+            if missing.is_empty() || (!unless.is_empty() && unless.iter().all(there)) {
+                return Ok(());
+            }
+            runner.check(&cmd.clone().args(missing)).map(drop)
+        }
+        Undo::Run { cmd } | Undo::Late { cmd } => runner.check(cmd).map(drop),
     }
 }
 
@@ -482,19 +492,28 @@ mod tests {
     }
 
     #[test]
-    fn a_command_with_a_condition_runs_until_it_holds() {
+    fn a_removal_is_undone_for_what_is_gone_until_its_replacement_is_in() {
         let dir = tempfile::tempdir().unwrap();
-        let undo = |installed: &str| {
+        let undo = |installed: &str, unless: &[&str]| {
             let runner = RecordingRunner::default();
             runner.respond("query", crate::runner::Output { stdout: installed.into(), ..Default::default() });
             let mut j = Journal::begin(dir.path(), 1).unwrap();
-            let unless = Cmd::new("query").arg("rust");
-            j.record(Undo::RunUnless { cmd: Cmd::new("reinstall"), unless, prints: "rust".into() }).unwrap();
+            j.record(Undo::RunMissing {
+                cmd: Cmd::new("reinstall"),
+                names: vec!["rust".into(), "lts".into()],
+                present: Cmd::new("query"),
+                unless: unless.iter().map(|n| n.to_string()).collect(),
+            })
+            .unwrap();
             j.rollback(&runner).unwrap();
-            runner.lines()
+            runner.lines()[1..].to_vec()
         };
-        assert_eq!(undo("rustup\n"), ["query rust", "reinstall"]);
-        assert_eq!(undo("rust\n"), ["query rust"]);
+        assert_eq!(undo("rust-src\n", &["rustup"]), ["reinstall rust lts"]);
+        assert_eq!(undo("lts\n", &["rustup"]), ["reinstall rust"]);
+        assert_eq!(undo("lts\nrustup\n", &["rustup", "gcc"]), ["reinstall rust"]);
+        assert!(undo("rustup\n", &["rustup"]).is_empty());
+        assert!(undo("lts\nrust\n", &[]).is_empty());
+        assert_eq!(undo("", &[]), ["reinstall rust lts"]);
     }
 
     #[test]

@@ -1402,14 +1402,16 @@ transaction, including when every positive package is already installed, for one
 (`"tuned-ppd", "!power-profiles-daemon"`); drift reports it when it comes
 back. pacman has no removal inside an install, so on Arch and CachyOS a `!name`
 that is installed under that name (not only provided by another package, as
-tuned-ppd provides power-profiles-daemon) goes right before the install, with
-`pacman -R` and its dependency check. What the packages about to arrive provide
-in its place (rustup for rust, dracut for mkinitcpio's initramfs) counts as
-there: `pacman -Sp` lists them, and each capability goes in as
+tuned-ppd provides power-profiles-daemon) goes right before the install, and so
+does a dropped name, with `pacman -R` and its dependency check. What the
+packages about to arrive provide in its place (rustup for rust, dracut for
+mkinitcpio's initramfs) counts as there: `pacman -Sp` lists them (with `-u` on
+CachyOS and Aurora, whose installs upgrade), and each capability goes in as
 `--assume-installed <name>=<version>`. When pacman still refuses, something
 needs what the replacement does not provide, and the apply fails with pacman's
-reason. The reinstall is journaled ahead of the removal, and skipped once the
-new packages are in, which it would conflict with.
+reason. The reinstall is journaled ahead of the removal and takes only what is
+gone by then. A `!name`, or a dropped name the new packages replace, stays
+removed once they are in, since the two would conflict.
 zypper removes a dropped name with `--clean-deps`, so the packages only it
 pulled in go too, and an apply that drops a name skips the solver dry run, which
 cannot see a removal that commits before the adds. A failed apply keeps the packages it installed and writes no state, so

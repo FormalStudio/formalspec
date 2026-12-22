@@ -356,7 +356,7 @@ impl Mac {
                 ok(self.installed.lock().unwrap().iter().map(|(n, v)| format!("{n} {v}\n")).collect())
             }
             ("pacman-conf", ["DBPath"]) => ok(format!("{}\n", self.db_path)),
-            ("pacman", ["-Sp", "--noconfirm", "--needed", _, _, names @ ..] | ["-Rp", _, _, _, names @ ..]) => {
+            ("pacman", ["-Sp", "-u", "-d", _, _, _, _, names @ ..] | ["-Rp", _, _, _, names @ ..]) => {
                 let provides = |n: &str| match n {
                     "jack2" | "pipewire-jack" => "jack libjack.so=0-64",
                     _ => "",
@@ -1400,7 +1400,7 @@ fn a_removal_ahead_of_an_install_is_checked_like_any_transaction() {
         let runner = Routed { cx: &direct, backends: &ALL, undoing: false };
         let adds: Vec<String> = adds.iter().map(ToString::to_string).collect();
         let cx = Cx { runner: &runner, ..mac.cx() };
-        let done = crate::pacman::remove_negated(&cx, &mut journal, &["jack2".to_string()], &adds);
+        let done = crate::pacman::replace(&cx, &mut journal, &[], &["jack2".to_string()], &adds);
         (done, fs::read_to_string(dir.join("journal.json")).unwrap().matches("jack2").count())
     };
     let changes = |mac: &Mac| {
@@ -1432,8 +1432,8 @@ fn a_removal_ahead_of_an_install_is_checked_like_any_transaction() {
         run(&mac, &["htop"]).0.unwrap();
         assert!(changes(&mac).contains(&"pacman -R --noconfirm jack2".to_string()));
         // What was there before the removal says nothing about whether to undo it.
-        let journal = mac.text("/var/lib/fspec/journal.json");
-        assert_eq!(journal.contains("\"unless\""), !htop, "{journal}");
+        let journal: String = mac.text("/var/lib/fspec/journal.json").split_whitespace().collect();
+        assert_eq!(journal.contains("\"unless\":[\"htop\"]"), !htop, "{journal}");
     }
 
     // Put back, and checked again, when the Mac would not start without it.
@@ -1496,15 +1496,31 @@ fn what_needs_a_replaced_package_has_to_find_it_in_the_replacement() {
     assert_eq!(mac.take().iter().filter(|(l, _)| l.starts_with("pacman -R ")).count(), 1);
     assert!(mac.version("jack2").is_none() && mac.version("pipewire-jack").is_some());
 
+    // `fspec rollback` declares it again, and pipewire-jack is only dropped.
+    mac.apply(&["jack2"]).unwrap();
+    assert!(mac.version("jack2").is_some() && mac.version("pipewire-jack").is_none());
+
     // jack2-dbus needs jack2 itself, and htop provides no jack.
     for (by, what, want) in [("jack2-dbus", "jack2", want), ("ffmpeg", "jack", ["htop", "!jack2"])] {
         let mac = kept();
         mac.has("jack2", "1");
         mac.has(by, "1");
+        mac.take();
         let err = mac.error(&want);
         assert!(err.contains(&format!("breaks dependency '{what}' required by {by}")), "{err}");
         assert!(mac.version("jack2").is_some() && mac.version(want[0]).is_none());
+        // Nothing went, so the rollback has nothing to put back or upgrade.
+        assert!(!mac.take().iter().any(|(l, _)| l.starts_with(UPGRADE)));
     }
+
+    // A dropped package that nothing replaces comes back when the install next to it fails.
+    let mut mac = kept();
+    mac.apply(&["jack2", "htop"]).unwrap();
+    mac.take();
+    mac.unbootable = 3..4;
+    let err = mac.error(&["pipewire-jack"]);
+    assert!(err.contains("do not reboot") && mac.version("pipewire-jack").is_some(), "{err}");
+    assert!(mac.version("htop").is_some() && mac.version("jack2").is_none());
 }
 
 #[test]

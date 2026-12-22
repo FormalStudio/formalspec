@@ -1784,6 +1784,18 @@ fn a_bang_name_on_pacman_goes_before_the_package_that_replaces_it() {
     w.apply(Scope::System, &[distro_res("arch", &["htop", "!rust"])]).unwrap();
     assert_eq!(changes(&w), ["pacman -R --noconfirm rust", "pacman -S --noconfirm --needed --overwrite /etc/* htop"]);
 
+    // CachyOS upgrades with the install, so the preview does too. The upgrade of a package that goes
+    // supplies nothing.
+    let w = World::on("cachyos", &[]);
+    w.answer("pacman -Q jack2", 0, "jack2 1.9.21-1");
+    w.answer("pacman -Sp -u -d --noconfirm --needed", 0, "jack2|1.9.22-2|jack\nbtop|1.4-1|\n");
+    w.answer("pacman -Rp", 0, "jack2|1.9.21-1|jack\n");
+    let mut journal = Journal::begin(&state_dir(&w.paths, Scope::System), 9).unwrap();
+    let one = |n: &str| [n.to_string()];
+    crate::pacman::replace(&w.cx(Scope::System), &mut journal, &[], &one("jack2"), &one("btop")).unwrap();
+    let ran = w.take();
+    assert!(ran.contains(&"pacman -R --noconfirm jack2".to_string()), "{ran:?}");
+
     // With nothing to add, the removal keeps pacman's dependency check.
     let w = World::on("arch", &["rustup"]);
     w.apply(Scope::System, &[distro_res("arch", &["rustup"])]).unwrap();
@@ -2427,7 +2439,7 @@ fn aurora_never_removes_a_package_of_its_repo() {
     let names = |n: &[&str]| n.iter().map(ToString::to_string).collect::<Vec<_>>();
     for adds in [&["mesa-git"][..], &[]] {
         let gone = names(&["mesa-aurora", "htop"]);
-        crate::pacman::remove_negated(&w.cx(Scope::System), &mut journal, &gone, &names(adds)).unwrap();
+        crate::pacman::replace(&w.cx(Scope::System), &mut journal, &[], &gone, &names(adds)).unwrap();
         let removed = pacman_changes(&w).remove(0);
         assert!(removed.starts_with("pacman -R") && removed.ends_with("--noconfirm htop"), "{removed}");
     }

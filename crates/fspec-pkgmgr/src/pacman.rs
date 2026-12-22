@@ -62,57 +62,80 @@ pub(crate) fn configure(cx: &Cx, journal: &mut Journal, march: Option<&str>) -> 
     Ok(changed)
 }
 
-/// Remove the installed `gone` packages ahead of `adds`, as zypper does in one transaction. pacman
-/// checks what depends on them, and counts what the packages about to be installed provide as there.
-/// The undo is journaled first, and holds only until the install is in: from then on they stay
-/// removed even when a later part of the apply fails, since a failed apply keeps the distro packages
-/// it installed and the removed ones would conflict with them.
-pub(crate) fn remove_negated(cx: &Cx, journal: &mut Journal, gone: &[String], adds: &[String]) -> Result<()> {
-    let live = live_versions(cx, Family::Pacman, gone)?;
-    let installed = aurora::removable(cx, gone.iter().filter(|n| live.contains_key(*n)).cloned().collect())?;
+/// Remove the installed packages of `dropped` and `negated` ahead of `adds`, as zypper does in one
+/// transaction. pacman checks what depends on them, and counts what the packages about to be
+/// installed provide as there. The undo is journaled first. For a negated package, and for one whose
+/// replacement is in `adds`, it holds only until the install is in: a failed apply keeps the distro
+/// packages it installed, and the removed ones would conflict with them.
+pub(crate) fn replace(
+    cx: &Cx,
+    journal: &mut Journal,
+    dropped: &[String],
+    negated: &[String],
+    adds: &[String],
+) -> Result<()> {
+    let gone: Vec<String> = dropped.iter().chain(negated).cloned().collect();
+    let live = live_versions(cx, Family::Pacman, &gone)?;
+    let installed = aurora::removable(cx, gone.into_iter().filter(|n| live.contains_key(n)).collect())?;
     if !installed.is_empty() {
-        let incoming = incoming(cx, adds)?;
+        let mut incoming = incoming(cx, adds)?;
+        // An upgrade of one that goes is in the preview too.
+        incoming.retain(|p| !installed.contains(&p.name));
+        let going = if incoming.is_empty() { vec![] } else { transaction(cx, &["-Rp", "-dd"], &installed)? };
+        let had: BTreeSet<&str> = going.iter().flat_map(Listed::names).collect();
+        let supplied: BTreeSet<&str> = incoming.iter().flat_map(Listed::names).collect();
+        let replaced = |n: &String| going.iter().any(|p| p.name == *n && p.names().any(|c| supplied.contains(c)));
+
         // By their own names: `pacman -Q rust` also succeeds for an installed rustup.
-        let present = cx.runner.check(&Cmd::new("pacman").arg("-Qq"))?.stdout;
-        let new: Vec<&str> =
-            incoming.iter().map(|p| p.name.as_str()).filter(|n| !present.lines().any(|l| l == *n)).collect();
-        for cmd in reinstall_cmds(cx, Family::Pacman, &installed) {
-            let unless = Cmd::new("pacman").arg("-Qq").args(new.iter().copied());
-            journal.record(match new.is_empty() {
-                true => Undo::Run { cmd },
-                false => Undo::RunUnless { cmd, unless, prints: new.join("\n") },
-            })?;
+        let query = Cmd::new("pacman").arg("-Qq");
+        let present = cx.runner.check(&query)?.stdout;
+        let new = incoming.iter().map(|p| p.name.clone()).filter(|n| !present.lines().any(|l| l == n)).collect();
+        let (alone, replaced): (Vec<String>, Vec<String>) =
+            installed.iter().cloned().partition(|n| dropped.contains(n) && !replaced(n));
+        for (names, unless) in [(alone, vec![]), (replaced, new)] {
+            if names.is_empty() {
+                continue;
+            }
+            for cmd in reinstall_cmds(cx, Family::Pacman, &[]) {
+                let (names, unless) = (names.clone(), unless.clone());
+                journal.record(Undo::RunMissing { cmd, names, present: query.clone(), unless })?;
+            }
         }
         let mut remove = Cmd::new("pacman").args(["-R", "--noconfirm"]);
-        if !incoming.is_empty() {
-            let had = transaction(cx, &["-Rp", "-dd"], &installed)?;
-            let had: BTreeSet<&str> = had.iter().flat_map(|p| &p.capabilities).map(|c| bare(c)).collect();
-            for capability in incoming.iter().flat_map(|p| &p.capabilities).filter(|c| had.contains(bare(c))) {
-                remove = remove.args(["--assume-installed", capability]);
-            }
+        for capability in incoming.iter().flat_map(|p| &p.capabilities).filter(|c| had.contains(bare(c))) {
+            remove = remove.args(["--assume-installed", capability]);
         }
         cx.runner.check(&remove.args(installed))?;
     }
     if adds.is_empty() { Ok(()) } else { install(cx, Family::Pacman, adds, None) }
 }
 
-/// The packages installing `adds` would put in, dependencies included, from the databases the
-/// install then uses.
+/// The packages installing `adds` would put in, dependencies and upgrades included, from the
+/// databases the install then uses.
 fn incoming(cx: &Cx, adds: &[String]) -> Result<Vec<Listed>> {
     let targets = if aurora::here(cx) { aurora::targets(cx, adds)? } else { adds.to_vec() };
     if targets.is_empty() {
         return Ok(vec![]);
     }
-    if syncs(cx, Family::Pacman) {
-        cx.runner.check(&Cmd::new("pacman").arg("-Sy"))?;
+    if !syncs(cx, Family::Pacman) {
+        return transaction(cx, &["-Sp", "--noconfirm", "--needed"], &targets);
     }
-    transaction(cx, &["-Sp", "--noconfirm", "--needed"], &targets)
+    cx.runner.check(&Cmd::new("pacman").arg("-Sy"))?;
+    // `-d` leaves versions out of the check: a package that is about to go is still there, and may
+    // hold the upgrade back with the version it needs.
+    transaction(cx, &["-Sp", "-u", "-d", "--noconfirm", "--needed"], &targets)
 }
 
 struct Listed {
     name: String,
     /// `name=version` of its own and what it provides.
     capabilities: Vec<String>,
+}
+
+impl Listed {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.capabilities.iter().map(|c| bare(c))
+    }
 }
 
 /// A capability without its version.

@@ -419,7 +419,7 @@ impl Backend for DistroBackend {
             {
                 zypper::move_to(cx, journal, s, want)?;
             }
-            // One that is now `!name` goes with what replaces it, below.
+            // One that is now `!name` goes as that.
             let negated = |n: &String| fam == Family::Pacman && want.contains(&format!("!{n}"));
             let mut dropped: Vec<String> =
                 had.iter().filter(|n| !want.contains(n) && !n.starts_with('!') && !negated(n)).cloned().collect();
@@ -429,7 +429,8 @@ impl Backend for DistroBackend {
                     dropped.retain(|n| *n != name);
                 }
             }
-            if !dropped.is_empty() {
+            // pacman's go with what may replace them, below.
+            if fam != Family::Pacman && !dropped.is_empty() {
                 remove(cx, journal, fam, &dropped, &rec)?;
             }
             // Every declared name not installed, not only the new ones: a removal on another
@@ -447,12 +448,12 @@ impl Backend for DistroBackend {
             let negative: Vec<String> = want.iter().filter(|n| n.starts_with('!')).cloned().collect();
             if fam == Family::Pacman {
                 added.retain(|n| !n.starts_with('!'));
+                let negated: Vec<String> = negative.iter().map(|n| n[1..].to_string()).collect();
+                pacman::replace(cx, journal, &dropped, &negated, &added)?;
                 // A name Aurora's packages already provide starts no transaction to upgrade with.
                 if refresh && aurora::here(cx) && aurora::targets(cx, &added)?.is_empty() {
                     cx.runner.check(&Family::sync_install(&[]))?;
                 }
-                let gone: Vec<String> = negative.iter().map(|n| n[1..].to_string()).collect();
-                pacman::remove_negated(cx, journal, &gone, &added)?;
             } else if added.is_empty() && !negative.is_empty() {
                 let live = live_versions(cx, fam, &negative.iter().map(|n| n[1..].to_string()).collect::<Vec<_>>())?;
                 added.extend(negative.into_iter().filter(|n| live.contains_key(&n[1..])));
