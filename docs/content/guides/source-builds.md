@@ -178,7 +178,8 @@ pkg("uxplay",
 
 - The checkout and patches happen on the build machine. The recipe then runs as one
   `podman run --rm` of the image (`docker run` where podman is missing), with the work directory
-  mounted at its own path.
+  mounted at its own path. Under rootful docker the build hands the cache back to the user when
+  it ends; podman and rootless docker run the container's root as the user already.
 - `deps` install first with whichever of zypper, dnf, apt-get, pacman, xbps-install or apk the
   image has, so you name them the way that distro does. `pkgconfig(gtk4)` works on zypper and dnf.
   The package files download into the build cache and stay there, so the next build of the

@@ -301,6 +301,34 @@ fn an_explicit_build_in_docker_gets_the_cache_mounted_and_handed_back() {
 }
 
 #[test]
+fn a_build_in_rootless_docker_leaves_the_cache_owner_alone() {
+    let spec = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let mut p = pkg(serde_json::json!({"build": ["sh", "-c", "make"]}));
+    p.source = serde_json::from_value(serde_json::json!({
+        "kind": "git", "url": "https://example/tool", "rev": "main", "image": "debian:bookworm",
+    }))
+    .unwrap();
+    struct Rootless(Fake);
+    impl Runner for Rootless {
+        fn run(&self, cmd: &Cmd) -> Result<Output> {
+            if cmd.args.iter().any(|a| a == "command -v podman") {
+                return Ok(Output { status: 1, ..Output::default() });
+            }
+            if cmd.program == "docker" && cmd.args.first().is_some_and(|a| a == "info") {
+                return Ok(Output { stdout: "[name=seccomp,profile=builtin name=rootless]\n".into(), ..Output::default() });
+            }
+            self.0.run(cmd)
+        }
+    }
+    let fake = Rootless(Fake { checkout: BTreeMap::from([("Makefile", "")]), ..Default::default() });
+    let _ = build(&fake, &job(&p, spec.path(), out.path()));
+    let calls = fake.0.calls.lock().unwrap();
+    let run = calls.iter().find(|c| c.starts_with("docker run")).unwrap();
+    assert!(!run.contains("chown"), "{run}");
+}
+
+#[test]
 fn a_build_as_the_sudo_user_keeps_its_environment_past_sudo() {
     let cmd = Cmd::new("sh").args(["-c", "brew install x"]).env("FSPEC_SRC", "/c/src").env("PATH", "/opt/homebrew/bin");
     let wrapped = super::as_user(&cmd, "kyan");

@@ -287,10 +287,15 @@ fn in_container(
     }
     run = run.arg("-w").arg(src.display().to_string());
     let mut script = vec!["set -e".to_string()];
-    if !podman {
+    // Rootless docker maps the container's root to the user, like podman. A chown to the user's
+    // own id there lands on a subordinate uid, and the next build cannot write its cache.
+    let rootless = podman
+        || runner
+            .run(&Cmd::new("docker").args(["info", "--format", "{{.SecurityOptions}}"]))
+            .is_ok_and(|o| o.status == 0 && o.stdout.contains("rootless"));
+    if !rootless {
         // Docker's root is the host's root, so whatever the build writes into the cache would
-        // be root's, and the next build's git checkout there could not touch it. Rootless
-        // podman's root is the user already.
+        // be root's, and the next build's git checkout there could not touch it.
         // SAFETY: getuid and getgid have no preconditions.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
         let dirs: Vec<String> = mounts.iter().map(|m| m.display().to_string()).collect();
