@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::runner::{Cmd, Output, Runner};
 use sha2::Digest;
@@ -67,10 +67,32 @@ pub fn is_not_found(err: &anyhow::Error) -> bool {
     err.chain().any(|e| e.downcast_ref::<HttpError>().is_some_and(|h| h.status == 404))
 }
 
-/// `GITHUB_TOKEN`, else what `gh auth token` prints, looked up once on first use. Sent to
-/// api.github.com, to git for a `git(...)` source on github.com, and past sudo to the system scope.
+static TOKEN: OnceLock<Option<String>> = OnceLock::new();
+
+/// Takes the token, one line, that the parent put in the pipe at `path` for the sudo end of a
+/// run. The parent holds the pipe open, so one that is empty has lost it and is not waited on.
+pub fn take_github_token(path: &Path) -> Result<()> {
+    use std::io::BufRead;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut token = String::new();
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .and_then(|pipe| std::io::BufReader::new(pipe).read_line(&mut token))
+        .with_context(|| format!("reading the GitHub token from {}", path.display()))?;
+    let token = token.trim_end();
+    if token.is_empty() {
+        bail!("the fspec that started this run is gone, and its GitHub token with it");
+    }
+    let _ = TOKEN.set(Some(token.to_string()));
+    Ok(())
+}
+
+/// What [`take_github_token`] took, else `GITHUB_TOKEN`, else what `gh auth token` prints, looked
+/// up once on first use. Sent to api.github.com, to git for a `git(...)` source on github.com, and
+/// past sudo to the system scope.
 pub fn github_token() -> Option<&'static str> {
-    static TOKEN: OnceLock<Option<String>> = OnceLock::new();
     TOKEN
         .get_or_init(|| {
             std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty()).or_else(|| {

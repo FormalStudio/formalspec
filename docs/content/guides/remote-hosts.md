@@ -230,8 +230,9 @@ Only the spec travels. Packages, secrets and files are fetched, decrypted and wr
 by the host's own fspec, from the lock. Anything it fetches from a private GitHub repository (a
 `git(...)` source, a `github(...)` release asset, a `gh:` load) is read with your GitHub token
 (`GITHUB_TOKEN`, else `gh auth token` on the machine you apply from). fspec copies it over ssh
-beside the shipped spec, the host's fspec reads it and deletes the file, and hands it past sudo
-to the system scope, so the host needs no `gh` login of its own.
+beside the shipped spec, and the host's fspec reads it, deletes the file and hands it to the
+system scope through a private pipe. The token is in no process list or sudo log, and the host
+needs no `gh` login of its own.
 
 ### 4. Run the apply
 

@@ -185,8 +185,11 @@ sends the same token as `GIT_CONFIG_*` variables for that one command and never
 prompts; refused for lack of one, it says so. A release asset of a private
 repository answers 404 at its download URL, so a github.com download that 404s
 with a token is asked again at the release's API asset URL, as
-`application/octet-stream`; the lock keeps the download URL. The system scope's
-sudo keeps `GITHUB_TOKEN` (root has no `gh` login), and a remote apply or plan
+`application/octet-stream`; the lock keeps the download URL. The system scope,
+whose root has no `gh` login, gets the token through a named pipe in a
+directory only the user can enter (`--github-token-pipe`), never in a variable
+sudo keeps, since sudo logs those with their values. A macOS build that runs git
+as the user who ran sudo passes it over stdin for the same reason. A remote apply or plan
 ships the user's token beside the spec over stdin (`.github-token`, mode 0600),
 which the remote's fspec reads into `GITHUB_TOKEN` and deletes, so a private
 repository resolves, downloads and builds wherever its user is logged in.

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use fspec_core::runner::Output;
+use fspec_core::runner::{LiveRunner, Output};
 
 use super::*;
 
@@ -310,4 +310,18 @@ fn a_build_as_the_sudo_user_keeps_its_environment_past_sudo() {
         ["-u", "kyan", "-H", "env", "FSPEC_SRC=/c/src", "PATH=/opt/homebrew/bin", "sh", "-c", "brew install x"]
     );
     assert!(wrapped.env.is_empty());
+}
+
+#[test]
+fn a_build_as_the_sudo_user_keeps_the_github_token_out_of_sudos_arguments() {
+    let cmd = Cmd::new("sh")
+        .args(["-c", "echo \"$GIT_CONFIG_VALUE_0 $GIT_CONFIG_COUNT\"; cat"])
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_VALUE_0", "Authorization: Basic c2VjcmV0")
+        .stdin("rest");
+    let wrapped = super::as_user(&cmd, "kyan");
+    assert!(!wrapped.args.iter().any(|a| a.contains("c2VjcmV0")), "{:?}", wrapped.args);
+    // The same words without `sudo -u kyan -H`.
+    let run = Cmd { program: "env".into(), args: wrapped.args[4..].to_vec(), ..wrapped };
+    assert_eq!(LiveRunner.check(&run).unwrap().stdout, "Authorization: Basic c2VjcmV0 1\nrest");
 }

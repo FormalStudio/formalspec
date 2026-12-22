@@ -235,7 +235,12 @@ impl Drop for Clear {
     }
 }
 
+/// The variable that carries git the GitHub token (`fspec_core::fetch::git`).
+const SECRET: &str = "GIT_CONFIG_VALUE_0";
+
 /// `cmd` through `sudo -u user -H env`, which carries its environment and PATH past sudo's reset.
+/// sudo logs its arguments and any user can list them, so [`SECRET`] goes as the first line of
+/// stdin instead.
 fn as_user(cmd: &Cmd, user: &str) -> Cmd {
     let mut out = Cmd::new("sudo").args(["-u", user, "-H", "env"]);
     if !cmd.env.iter().any(|(k, _)| k == "PATH")
@@ -243,9 +248,17 @@ fn as_user(cmd: &Cmd, user: &str) -> Cmd {
     {
         out = out.arg(format!("PATH={path}"));
     }
-    out = out.args(cmd.env.iter().map(|(k, v)| format!("{k}={v}"))).arg(&cmd.program).args(cmd.args.iter().cloned());
+    let secret = cmd.env.iter().find(|(k, _)| k == SECRET).map(|(_, v)| v);
+    out = out.args(cmd.env.iter().filter(|(k, _)| k != SECRET).map(|(k, v)| format!("{k}={v}")));
+    if secret.is_some() {
+        out = out.args(["sh", "-c", &format!("IFS= read -r {SECRET} && export {SECRET} && exec \"$@\""), "sh"]);
+    }
+    out = out.arg(&cmd.program).args(cmd.args.iter().cloned());
     Cmd {
-        stdin: cmd.stdin.clone(),
+        stdin: match secret {
+            Some(v) => Some(format!("{v}\n{}", cmd.stdin.as_deref().unwrap_or_default())),
+            None => cmd.stdin.clone(),
+        },
         stdin_file: cmd.stdin_file.clone(),
         interactive: cmd.interactive,
         own_group: cmd.own_group,

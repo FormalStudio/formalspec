@@ -56,6 +56,9 @@ struct Cli {
     /// there instead of published.
     #[arg(long, global = true, hide = true)]
     activity_relay: Option<PathBuf>,
+    /// The pipe holding the parent's GitHub token, on the sudo end of a run.
+    #[arg(long, global = true, hide = true)]
+    github_token_pipe: Option<PathBuf>,
     /// Name the sources a package search could not read.
     #[arg(short, long, global = true)]
     verbose: bool,
@@ -594,6 +597,9 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Some(relay) = &cli.activity_relay {
         fspec_core::activity::relay(relay);
+    }
+    if let Some(pipe) = &cli.github_token_pipe {
+        fspec_core::fetch::take_github_token(pipe)?;
     }
     progress::install();
     let paths = paths(&cli)?;
@@ -2534,6 +2540,36 @@ fn sudo_system(spec: &Path, host: &str, paths: &Paths, command: &[&str], pinned:
     sudo_fspec(spec, host, paths, command, &["--scope", "system"], pinned)
 }
 
+/// A pipe holding `token`, in a directory only this user and root can enter. Its content is never
+/// on disk and goes with this process, so an interrupted run leaves no token behind.
+struct TokenPipe {
+    dir: tempfile::TempDir,
+    _held: std::fs::File,
+}
+
+impl TokenPipe {
+    fn new(token: &str) -> Result<TokenPipe> {
+        use std::io::Write;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir()?;
+        let path = dir.path().join("github-token");
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: `name` is a NUL-terminated path.
+        if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("making the GitHub token's pipe");
+        }
+        // Open for reading too: opening only to write waits for the reader.
+        let mut held = std::fs::OpenOptions::new().read(true).write(true).open(&path)?;
+        writeln!(held, "{token}")?;
+        Ok(TokenPipe { dir, _held: held })
+    }
+
+    fn path(&self) -> PathBuf {
+        self.dir.path().join("github-token")
+    }
+}
+
 /// `command` run by this fspec as root, for the part of it `part` selects.
 fn sudo_fspec(
     spec: &Path,
@@ -2554,22 +2590,17 @@ fn sudo_fspec(
     };
     // A builder is reached with the user's ssh agent (fspec-build's `ssh`), which a remote apply
     // forwards and sudo would drop. pkexec drops the whole environment.
-    // The GitHub token goes the same way: root has no `gh` login, and a `git(...)` source in a
-    // private repository is fetched with it.
-    if how == app::Escalate::Sudo {
-        let mut keep = vec![];
-        if std::env::var_os("SSH_AUTH_SOCK").is_some() {
-            keep.push("SSH_AUTH_SOCK");
-        }
-        if let Some(token) = fspec_core::fetch::github_token() {
-            sudo.env("GITHUB_TOKEN", token);
-            keep.push("GITHUB_TOKEN");
-        }
-        if !keep.is_empty() {
-            sudo.arg(format!("--preserve-env={}", keep.join(",")));
-        }
+    if how == app::Escalate::Sudo && std::env::var_os("SSH_AUTH_SOCK").is_some() {
+        sudo.arg("--preserve-env=SSH_AUTH_SOCK");
     }
     sudo.arg(exe).arg("--spec").arg(spec).arg("--home").arg(&paths.home);
+    // Root has no `gh` login, and a `git(...)` source in a private repository is fetched with the
+    // token. sudo writes each variable it is told to keep to the system log, value included, so
+    // the token goes through a pipe only this user and root can open.
+    let token = fspec_core::fetch::github_token().map(TokenPipe::new).transpose()?;
+    if let Some(pipe) = &token {
+        sudo.arg("--github-token-pipe").arg(pipe.path());
+    }
     if let Some(relay) = fspec_core::activity::relay_path() {
         sudo.arg("--activity-relay").arg(relay);
     }
@@ -2637,5 +2668,21 @@ mod tests {
         check_marker(&pinned, "abc1234", "user ana", true).unwrap();
         let err = format!("{:#}", check_marker(&pinned, "aaaaaaaaaaaé", "user ana", true).unwrap_err());
         assert!(err.contains("not a commit id"), "{err}");
+    }
+
+    #[test]
+    fn the_token_reaches_the_sudo_end_through_a_private_pipe_and_never_outlives_the_parent() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let TokenPipe { dir, _held: held } = TokenPipe::new("gho_lost").unwrap();
+        let path = dir.path().join("github-token");
+        assert_eq!(dir.path().metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(path.metadata().unwrap().file_type().is_fifo());
+        drop(held);
+        let err = format!("{:#}", fspec_core::fetch::take_github_token(&path).unwrap_err());
+        assert!(err.contains("is gone"), "{err}");
+
+        let pipe = TokenPipe::new("gho_test").unwrap();
+        fspec_core::fetch::take_github_token(&pipe.path()).unwrap();
+        assert_eq!(fspec_core::fetch::github_token(), Some("gho_test"));
     }
 }
