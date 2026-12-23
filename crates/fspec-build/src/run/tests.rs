@@ -316,7 +316,10 @@ fn a_build_in_rootless_docker_leaves_the_cache_owner_alone() {
                 return Ok(Output { status: 1, ..Output::default() });
             }
             if cmd.program == "docker" && cmd.args.first().is_some_and(|a| a == "info") {
-                return Ok(Output { stdout: "[name=seccomp,profile=builtin name=rootless]\n".into(), ..Output::default() });
+                return Ok(Output {
+                    stdout: "[name=seccomp,profile=builtin name=rootless]\n".into(),
+                    ..Output::default()
+                });
             }
             self.0.run(cmd)
         }
