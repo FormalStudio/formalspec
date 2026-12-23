@@ -230,7 +230,8 @@ fn a_relative_spec_dir_applies_patches_by_absolute_path() {
 
     let calls = fake.calls.lock().unwrap();
     let cwd = std::env::current_dir().unwrap().join("patches/one.patch");
-    assert!(calls[6].ends_with(&format!("apply {}", cwd.display())), "{calls:?}");
+    let apply = Cmd::new("apply").arg(cwd.display().to_string()).to_string();
+    assert!(calls[6].ends_with(&apply), "{calls:?}");
 }
 
 #[test]
