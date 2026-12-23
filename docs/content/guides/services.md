@@ -297,7 +297,21 @@ before it counts. A Ctrl-C during a reload takes effect once the job is loaded a
 Agents are checked in your GUI session (`gui/<uid>`) only: an ssh login alone has none, so an
 agent there waits for your next desktop login.
 
-Apply never restarts a job it depends on. When the apply runs inside the job or its process group
+On systemd an apply can run inside a service it has to restart: an agent on a CanaryCode server the
+service runs, or a job that agent detached. The restart would end the apply, so fspec leaves it to
+systemd, which does it once fspec has exited. The same goes for a service whose unit changed, for the
+stop of one that was removed, and for a service that systemd stops along with the one that changed:
+
+```console
+fspec-t3code.service: systemd does the restart once fspec exits, since it ends the service fspec runs in
+```
+
+An apply that fails and rolls back takes the restart back, and after one that was killed the service
+keeps running until the next apply. fspec is gone by the time of the restart,
+so it cannot report one that fails: look at `systemctl --user status fspec-t3code`. A removed service
+is stopped after its unit file is gone, so an `ExecStop` in it does not run.
+
+On launchd apply never restarts a job it depends on. When the apply runs inside the job or its process group
 (an agent on a CanaryCode server the job runs) or its ssh connection comes through it (a userspace
 tailscaled; a port forward to the job does not count), the job keeps running and stays pending:
 

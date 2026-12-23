@@ -5,7 +5,6 @@ use fspec_core::apply::{Backend, apply_scope, plan_scope};
 use fspec_core::facts::Init;
 use fspec_core::plan::Action;
 use fspec_core::runner::Output;
-use fspec_core::state::State;
 use serde_json::json;
 
 use super::*;
@@ -618,4 +617,206 @@ fn a_pending_distro_service_is_restarted_by_the_next_apply() {
     journal.finish().unwrap();
     assert!(w.runner.lines().iter().any(|l| l.starts_with("systemctl restart asusd")), "{:#?}", w.runner.lines());
     assert!(!fspec_core::apply::is_pending(&records[&asusd.key()]));
+}
+
+/// Puts this process under `/proc` below `chain`, innermost first, as `(pid, name)`.
+fn descend(w: &World, chain: &[(u32, &str)]) {
+    let me = [(std::process::id(), "fspec")];
+    let line: Vec<_> = me.iter().chain(chain).collect();
+    for (i, (pid, name)) in line.iter().enumerate() {
+        let parent = line.get(i + 1).map_or(1, |p| p.0);
+        let dir = w.paths.root.join(format!("proc/{pid}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("status"), format!("Name:\t{name}\nPPid:\t{parent}\n")).unwrap();
+    }
+}
+
+/// Puts this process in `cgroup`, along with `peer`.
+fn join(w: &World, cgroup: &str, peer: u32) {
+    let me = std::process::id();
+    fs::write(w.paths.root.join(format!("proc/{me}/cgroup")), format!("0::{cgroup}\n")).unwrap();
+    let dir = w.paths.root.join(format!("sys/fs/cgroup{cgroup}"));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("cgroup.procs"), format!("{me}\n{peer}\n")).unwrap();
+}
+
+fn shows(w: &World, unit: &str, props: &str) {
+    let show =
+        "systemctl --user show -p MainPID,ControlGroup,RequiredBy,RequisiteOf,BoundBy,ConsistsOf,PropagatesStopTo";
+    w.runner.respond(&format!("{show} {unit}"), Output { stdout: props.into(), ..Default::default() });
+}
+
+fn service(name: &str, exec: &str) -> fspec_core::Desired {
+    desired(resource(json!({"kind": "service", "name": name, "exec": exec, "user": true})))
+}
+
+/// A world where `fspec-server.service` is applied and this process then runs somewhere in it.
+fn in_server(props: &str) -> World {
+    let w = World::linux(Init::Systemd);
+    apply(&w, &[service("server", "/bin/server 1")]).unwrap();
+    descend(&w, &[(50, "claude"), (42, "server")]);
+    shows(&w, "fspec-server.service", props);
+    w
+}
+
+/// Applies `want` and returns the commands that start, stop, restart or queue something.
+fn apply(w: &World, want: &[fspec_core::Desired]) -> anyhow::Result<Vec<String>> {
+    w.runner.calls.lock().unwrap().clear();
+    apply_scope(&w.cx(Scope::User), &[&SystemdBackend], want)?;
+    Ok(acts(w))
+}
+
+fn acts(w: &World) -> Vec<String> {
+    let act = |l: &String| [" start ", " stop ", " restart ", "systemd-run"].iter().any(|v| l.contains(v));
+    w.runner.lines().into_iter().filter(act).collect()
+}
+
+fn cancelled(waiter: &str) -> String {
+    format!("/bin/sh -c 'systemctl --user stop '{waiter}' 2>/dev/null || :'")
+}
+
+fn queued(waiter: &str, fspec: u32, script: &str) -> String {
+    format!(
+        "systemd-run --user --quiet --collect --unit={waiter} /bin/sh -c \
+         'while grep -qs . /proc/{fspec}/cmdline; do sleep 1; done; {script}'"
+    )
+}
+
+/// The command that leaves `then` to systemd until the process `fspec` is gone, unless that was
+/// killed before it saved generation 2.
+fn after(w: &World, fspec: u32, unit: &str, then: &str) -> String {
+    let dir = w.cx(Scope::User).state_dir();
+    let has = |file: &str| format!("grep -qs '^  \"generation\": 2[^0-9]' '{}'", dir.join(file).display());
+    let saved = format!("{} && ! {} && exit 0; ", has("journal.json"), has("state.json"));
+    queued(&format!("fspec-after-{fspec}-{unit}"), fspec, &format!("{saved}{then}"))
+}
+
+/// The commands with which a recovery leaves `then` to systemd.
+fn undo(unit: &str, then: &str) -> [String; 3] {
+    let me = std::process::id();
+    let own = format!("fspec-undo-{me}-{unit}");
+    [cancelled(&format!("fspec-after-{me}-{unit}")), cancelled(&own), queued(&own, me, then)]
+}
+
+const RESTART: &str = "systemctl --user restart 'fspec-server.service'";
+const STOP: &str = "systemctl --user stop 'fspec-server.service'; systemctl --user reset-failed 'fspec-server.service'";
+
+#[test]
+fn a_changed_service_around_the_apply_restarts_once_fspec_exits() {
+    let w = in_server("MainPID=42\n");
+    let restart = after(&w, std::process::id(), "fspec-server.service", RESTART);
+    assert_eq!(apply(&w, &[service("server", "/bin/server 2")]).unwrap(), [restart]);
+    assert!(apply(&w, &[service("server", "/bin/server 2")]).unwrap().is_empty());
+}
+
+#[test]
+fn a_restart_waits_for_the_fspec_above_a_sudo_child() {
+    let w = in_server("MainPID=42\n");
+    descend(&w, &[(70, "sudo"), (69, "sudo"), (60, "fspec"), (50, "claude"), (42, "server")]);
+    let restart = after(&w, 60, "fspec-server.service", RESTART);
+    assert_eq!(apply(&w, &[service("server", "/bin/server 2")]).unwrap(), [restart]);
+}
+
+#[test]
+fn a_restart_systemd_does_not_take_leaves_the_service_pending() {
+    let w = in_server("MainPID=42\n");
+    w.runner.respond("systemd-run", Output { status: 1, stderr: "no bus".into(), ..Default::default() });
+    let want = [service("server", "/bin/server 2")];
+    apply(&w, &want).unwrap();
+    let state = State::load(&w.cx(Scope::User).state_dir().join("state.json")).unwrap();
+    assert!(fspec_core::apply::is_pending(&state.entries.values().next().unwrap().record));
+}
+
+#[test]
+fn a_renamed_service_around_the_apply_starts_after_the_old_one_stopped() {
+    let w = in_server("MainPID=42\n");
+    let me = std::process::id();
+    let stop = after(&w, me, "fspec-server.service", STOP);
+    let then = "systemctl --user stop 'fspec-server.service'; systemctl --user start 'fspec-web.service'";
+    let start = after(&w, me, "fspec-web.service", then);
+    assert_eq!(apply(&w, &[service("web", "/bin/server 1")]).unwrap(), [stop, start]);
+}
+
+#[test]
+fn a_failed_apply_takes_back_the_restart_of_the_service_around_it() {
+    let w = in_server("MainPID=42\n");
+    let refused = Output { status: 1, stderr: "no such target".into(), ..Default::default() };
+    w.runner.respond("systemctl --user enable fspec-web.service", refused);
+    apply(&w, &[service("server", "/bin/server 2"), service("web", "/bin/web")]).unwrap_err();
+    let acts = acts(&w);
+    assert_eq!(
+        acts.last().unwrap(),
+        &cancelled(&format!("fspec-after-{}-fspec-server.service", std::process::id())),
+        "{acts:#?}"
+    );
+    assert!(!acts.iter().any(|l| l.starts_with("systemctl --user restart")), "{acts:#?}");
+    let unit = w.paths.root.join("home/u/.config/systemd/user/fspec-server.service");
+    assert!(fs::read_to_string(unit).unwrap().contains("/bin/server 1"));
+}
+
+/// The journal of an apply that was cut off with `step` to undo.
+fn cut_off(w: &World, step: &[&str]) {
+    let mut journal = Journal::begin(&w.cx(Scope::User).state_dir(), 99).unwrap();
+    journal.record(Undo::Run { cmd: ctl(true, step) }).unwrap();
+}
+
+#[test]
+fn a_recovery_inside_the_service_does_not_restart_it_either() {
+    let w = in_server("MainPID=42\n");
+    cut_off(&w, &["restart", "fspec-server.service"]);
+    let acts = apply(&w, &[service("server", "/bin/server 1")]).unwrap();
+    assert_eq!(acts, undo("fspec-server.service", RESTART));
+    assert!(!w.cx(Scope::User).state_dir().join("journal.json").exists());
+}
+
+#[test]
+fn a_service_added_again_around_the_apply_takes_back_its_stop() {
+    let w = World::linux(Init::Systemd);
+    descend(&w, &[(50, "claude"), (42, "server")]);
+    shows(&w, "fspec-server.service", "MainPID=42\n");
+    cut_off(&w, &["stop", "fspec-server.service"]);
+    let me = std::process::id();
+    let mut want = undo("fspec-server.service", STOP).to_vec();
+    want.push(cancelled(&format!("fspec-undo-{me}-fspec-server.service")));
+    want.push(after(&w, me, "fspec-server.service", RESTART).replace(": 2[", ": 1["));
+    assert_eq!(apply(&w, &[service("server", "/bin/server 1")]).unwrap(), want);
+}
+
+#[test]
+fn a_stale_service_around_the_apply_restarts_once_fspec_exits() {
+    let w = World::linux(Init::Systemd);
+    stale_shell(&w);
+    let shell = [desired(resource(json!({"kind": "service", "name": "shell.service", "user": true})))];
+    apply(&w, &shell).unwrap();
+    // A detached job: its parent is gone, the agent (pid 50) in its cgroup is not.
+    descend(&w, &[(50, "claude"), (42, "shell")]);
+    descend(&w, &[]);
+    join(&w, "/user.slice/agent.scope", 50);
+    shows(&w, "shell.service", "MainPID=42\n");
+    let restart = after(&w, std::process::id(), "shell.service", "systemctl --user restart 'shell.service'");
+    assert_eq!(apply(&w, &shell).unwrap(), [restart]);
+}
+
+#[test]
+fn a_service_is_around_the_apply_by_its_cgroup_or_by_what_stops_with_it() {
+    let restarts = |w: &World| {
+        let acts = apply(w, &[service("server", "/bin/server 2")]).unwrap();
+        acts.contains(&"systemctl --user restart fspec-server.service".to_string())
+    };
+    // No main process, as a `RemainAfterExit` one that left a tmux.
+    let w = in_server("MainPID=0\nControlGroup=/app.slice/server\n");
+    join(&w, "/app.slice/server/tmux", 50);
+    assert!(!restarts(&w));
+    let w = in_server("MainPID=0\nControlGroup=/app.slice/server\n");
+    join(&w, "/app.slice/server2", 50);
+    assert!(restarts(&w));
+
+    let w = in_server("MainPID=7\nRequiredBy=\nBoundBy=other.service agents.service\n");
+    shows(&w, "agents.service", "MainPID=42\nRequiredBy=fspec-server.service\n");
+    assert!(!restarts(&w));
+
+    // An ssh session outlives the sshd it came through.
+    let w = in_server("MainPID=42\n");
+    descend(&w, &[(50, "bash"), (42, "sshd")]);
+    assert!(restarts(&w));
 }

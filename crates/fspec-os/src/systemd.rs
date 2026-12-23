@@ -10,12 +10,15 @@ use fspec_core::facts::Init;
 use fspec_core::journal::{Journal, Undo, remove_any};
 use fspec_core::resource::{Restart, Service, Timer};
 use fspec_core::runner::{Cmd, Output};
-use fspec_core::state::Entry;
+use fspec_core::state::{Entry, State};
 use fspec_core::{Resource, Scope};
 use serde_json::{Map, Value, json};
 
+use self::after::Around;
 use crate::cron::Schedule;
 use crate::{check_line, check_name, read_or_empty, write_file};
+
+mod after;
 
 pub struct SystemdBackend;
 
@@ -71,10 +74,15 @@ impl Backend for SystemdBackend {
         Ok(())
     }
 
+    fn run(&self, cx: &Cx, cmd: &Cmd, undoing: bool) -> Option<Result<Output>> {
+        after::run(cx, cmd, undoing).transpose()
+    }
+
     fn commit(&self, cx: &Cx, ops: &[Op], staging: &Path, journal: &mut Journal) -> Result<Records> {
         let mut records = Records::new();
         let mut written = Vec::new();
         let mut distros = Vec::new();
+        let around = Around::read(cx)?;
         for op in ops {
             if let Some(s) = distro(op.resource()) {
                 // A distro `.path` or `.timer` can activate an fspec unit of this same apply,
@@ -95,25 +103,32 @@ impl Backend for SystemdBackend {
             // A unit that refuses manual start or stop only starts with what wants it, so apply
             // enables and disables it and leaves it running or not.
             let manual = !refuses_manual(op.resource());
+            let inside = manual && op.current.is_some() && around.inside(cx, user, &main)?;
 
             // Undo steps replay backwards: files are restored first, then the reload, then the
             // unit is brought back to its old state, so that step is recorded first.
             // systemctl refuses `--now` in a chroot but ignores start and stop there, so a root
             // built by `switch --distro` still applies.
+            // A service this apply runs inside is stopped or restarted once fspec exits, so a
+            // rollback finds it running and only takes that back.
             if op.is_removal() {
                 if manual {
-                    journal.record(Undo::Run { cmd: ctl(&["start", &main]) })?;
+                    let undo = if inside { around.cancel(user, &main) } else { ctl(&["start", &main]) };
+                    journal.record(Undo::Run { cmd: undo })?;
                 }
                 journal.record(Undo::Run { cmd: ctl(&["enable", &main]) })?;
             } else if op.current.is_some() && manual {
-                journal.record(Undo::Run { cmd: ctl(&["restart", &main]) })?;
+                let undo = if inside { around.cancel(user, &main) } else { ctl(&["restart", &main]) };
+                journal.record(Undo::Run { cmd: undo })?;
             }
             journal.record(Undo::Run { cmd: ctl(&["daemon-reload"]) })?;
             if op.is_removal() {
                 for u in &us {
                     journal.backup(&cx.resolve(&u.path)?)?;
                 }
-                if manual {
+                if inside {
+                    cx.runner.check(&ctl(&["stop", &main]))?;
+                } else if manual {
                     cx.runner.run(&ctl(&["stop", &main]))?;
                 }
                 cx.runner.run(&ctl(&["disable", &main]))?;
@@ -142,7 +157,7 @@ impl Backend for SystemdBackend {
         // Every unit is on disk before any starts, so one that `Requires=` another from the same
         // apply finds it whatever order the two commit in.
         for user in [false, true] {
-            if written.iter().any(|(_, u, _, _)| *u == user) {
+            if written.iter().any(|(_, u, ..)| *u == user) {
                 cx.runner.check(&ctl(user, &["daemon-reload"]))?;
             }
         }
@@ -155,9 +170,9 @@ impl Backend for SystemdBackend {
                 && !crate::distro_unit::starts(s)
                 && !refuses_manual(op.resource());
             let failed = if retry {
-                restart(cx, journal, op.resource(), "it was pending")?
+                restart(cx, journal, &around, op.resource(), "it was pending")?
             } else if op.current.is_some() {
-                restart_stale(cx, journal, op.resource())?
+                restart_stale(cx, journal, &around, op.resource())?
             } else {
                 None
             };
@@ -182,7 +197,15 @@ impl Backend for SystemdBackend {
             // missing config, a port in use), so it is left pending rather than rolling back
             // every other change.
             let Some(start) = start else { continue };
-            let out = cx.runner.run(&start)?;
+            // A renamed service would start on the port its old unit holds until fspec exits.
+            let old = if op.current.is_none() { leaving(cx, &around, user)? } else { None };
+            let out = match old {
+                Some(old) => {
+                    journal.record(Undo::Run { cmd: around.cancel(user, &main) })?;
+                    around.queue(cx, user, &main, &[("stop", &old), ("start", &main)])?
+                }
+                None => cx.runner.run(&start)?,
+            };
             if out.status != 0 {
                 let why = failed(cx, user, &main, &start, &out)?;
                 fspec_core::apply::pending(records.entry(op.key.clone()).or_default(), why);
@@ -194,9 +217,10 @@ impl Backend for SystemdBackend {
     fn refresh(&self, cx: &Cx, entries: &[Entry], journal: &mut Journal) -> Result<Records> {
         let rs: Vec<&Resource> = entries.iter().map(|e| &e.resource).collect();
         let mut records = Records::new();
+        let around = Around::read(cx)?;
         for (e, why) in entries.iter().zip(stale_all(cx, &rs)?) {
             if let Some(why) = why
-                && let Some(failed) = restart(cx, journal, &e.resource, &why)?
+                && let Some(failed) = restart(cx, journal, &around, &e.resource, &why)?
             {
                 let mut rec = e.record.clone();
                 fspec_core::apply::pending(&mut rec, failed);
@@ -205,6 +229,23 @@ impl Backend for SystemdBackend {
         }
         Ok(records)
     }
+}
+
+/// The unit around this apply that the apply removed. The removals are a commit of their own, so it
+/// is found as a service that `state.json` still has and the disk no longer does.
+fn leaving(cx: &Cx, around: &Around, user: bool) -> Result<Option<String>> {
+    for e in State::load(&cx.state_dir().join("state.json"))?.entries.values() {
+        let r = &e.resource;
+        if !matches!(r, Resource::Service(_)) || distro(r).is_some() || is_user(r) != user {
+            continue;
+        }
+        let main = main_unit(r);
+        let gone = units(r)?.iter().all(|u| cx.resolve(&u.path).is_ok_and(|p| !p.exists()));
+        if gone && around.inside(cx, user, &main)? {
+            return Ok(Some(main));
+        }
+    }
+    Ok(None)
 }
 
 /// How the unit files or a distro unit's enablement diverged from the spec.
@@ -297,24 +338,27 @@ pub(crate) fn failed(cx: &Cx, user: bool, unit: &str, cmd: &Cmd, out: &Output) -
     Ok(format!("`{cmd}` failed: {}; see `{journalctl} {unit}`", why.trim()))
 }
 
-fn restart_stale(cx: &Cx, journal: &mut Journal, r: &Resource) -> Result<Option<String>> {
+fn restart_stale(cx: &Cx, journal: &mut Journal, around: &Around, r: &Resource) -> Result<Option<String>> {
     match stale(cx, r)? {
-        Some(why) => restart(cx, journal, r, &why),
+        Some(why) => restart(cx, journal, around, r, &why),
         None => Ok(None),
     }
 }
 
 /// Restart a stale service. Returns why the restart failed, which leaves the service pending
 /// like a failed start in commit instead of rolling back the apply.
-fn restart(cx: &Cx, journal: &mut Journal, r: &Resource, why: &str) -> Result<Option<String>> {
+fn restart(cx: &Cx, journal: &mut Journal, around: &Around, r: &Resource, why: &str) -> Result<Option<String>> {
     let (user, unit) = (is_user(r), unit_name(r));
+    let inside = around.inside(cx, user, &unit)?;
     let restart = ctl(user, &["restart", &unit]);
-    journal.record(Undo::Run { cmd: restart.clone() })?;
+    journal.record(Undo::Run { cmd: if inside { around.cancel(user, &unit) } else { restart.clone() } })?;
     let out = cx.runner.run(&restart)?;
     if out.status != 0 {
         return failed(cx, user, &unit, &restart, &out).map(Some);
     }
-    println!("{}: restarted, {why}", r.key());
+    if !inside {
+        println!("{}: restarted, {why}", r.key());
+    }
     Ok(None)
 }
 

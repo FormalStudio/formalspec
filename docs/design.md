@@ -1147,6 +1147,25 @@ apply back. A unit with `RefuseManualStart` or `RefuseManualStop`
 is left for its next start. One `systemctl show -p MainPID -p ExecStart` per
 manager reads every service at once, whatever their number.
 
+A restart of the service the apply runs inside would kill the apply before it
+saved its state, and the next apply would replay the journal, restart included.
+So the systemd backend routes every `stop` and `restart` of an apply, a rollback
+or a recovery through a check (`systemd/after.rs`). A unit is around the apply
+when its main process is an ancestor of the apply or of a process in the apply's
+cgroup (a detached job has lost its ancestors but not its cgroup), up to an
+`sshd`, or when the apply's cgroup is the unit's or below it. The units systemd
+stops along with it (`RequiredBy`, `RequisiteOf`, `BoundBy`, `ConsistsOf`, `PropagatesStopTo`)
+count too. For such a unit `systemd-run` starts `fspec-after-<pid>-<unit>`, which
+waits for the outermost fspec process to exit (the one that started a `sudo`
+child, applies the other scope or pushes for `fspec app`) and then runs the
+`systemctl` command, unless this apply's journal is still there: fspec was then
+killed before it saved the apply, and the next apply undoes it. The undo step
+stops that waiter instead of restarting the service. A stop or restart that a
+recovery replays waits in `fspec-undo-<pid>-<unit>` and runs regardless, since
+the apply after the recovery can fail; only starting that unit again takes it
+back. A service added in the apply that removes the one around it, as in a
+rename, starts the same way, after the old one stopped.
+
 launchd does the same for fspec's own services: `launchctl print` gives the
 job's `program` and `pid`, and the process's executable is the first text file
 `lsof` lists for it (`ps` prints the `current` link it was started by, which
