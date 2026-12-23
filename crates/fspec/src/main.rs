@@ -2679,12 +2679,17 @@ mod tests {
 
     #[test]
     fn the_token_reaches_the_sudo_end_through_a_private_pipe_and_never_outlives_the_parent() {
-        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
         let TokenPipe { dir, _held: held } = TokenPipe::new("gho_lost").unwrap();
         let path = dir.path().join("github-token");
         assert_eq!(dir.path().metadata().unwrap().permissions().mode() & 0o777, 0o700);
         assert!(path.metadata().unwrap().file_type().is_fifo());
         drop(held);
+        // A child another test is starting holds a copy of the pipe until its exec.
+        let mut writer = std::fs::OpenOptions::new();
+        while writer.write(true).custom_flags(libc::O_NONBLOCK).open(&path).is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let err = format!("{:#}", fspec_core::fetch::take_github_token(&path).unwrap_err());
         assert!(err.contains("is gone"), "{err}");
 
