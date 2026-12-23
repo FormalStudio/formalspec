@@ -958,9 +958,14 @@ pub struct Defaults {
 }
 
 impl Defaults {
-    /// The domain as the `defaults` command takes it.
+    /// The domain as the `defaults` command takes it. It knows `NSGlobalDomain` by name only in a
+    /// user's preferences; the machine-wide one goes by its file name.
     pub fn target(&self) -> String {
-        if self.system { format!("/Library/Preferences/{}", self.domain) } else { self.domain.clone() }
+        match (self.system, self.domain.as_str()) {
+            (true, "NSGlobalDomain") => "/Library/Preferences/.GlobalPreferences".into(),
+            (true, domain) => format!("/Library/Preferences/{domain}"),
+            (false, domain) => domain.into(),
+        }
     }
 }
 

@@ -164,6 +164,13 @@ fn a_system_key_is_written_to_library_preferences_as_root() {
 }
 
 #[test]
+fn the_machine_wide_global_domain_goes_by_its_file_name() {
+    let r = resource(json!({"kind": "defaults", "domain": "NSGlobalDomain",
+        "key": "PCForceDemoMaxHBI", "value": 240, "system": true}));
+    assert_eq!(r.key().id, "/Library/Preferences/.GlobalPreferences PCForceDemoMaxHBI");
+}
+
+#[test]
 fn a_current_host_key_goes_through_the_per_host_domain() {
     let w = World::darwin();
     let backends: &[&dyn Backend] = &[&DefaultsBackend];

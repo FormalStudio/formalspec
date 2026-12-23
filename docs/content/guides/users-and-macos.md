@@ -328,7 +328,8 @@ every element typed, so `[1, 2]` stays a list of integers. `None` is refused; re
 delete the key.
 
 A user `defaults` key is in the user scope and written as you. `system = True` writes the
-machine-wide domain in `/Library/Preferences` instead, as root, in the system scope:
+machine-wide domain in `/Library/Preferences` instead, as root, in the system scope. There
+`NSGlobalDomain` is `/Library/Preferences/.GlobalPreferences`, which applies to every account:
 
 ```starlark
 defaults("com.apple.SoftwareUpdate", "AutomaticallyInstallMacOSUpdates", False, system = True),
