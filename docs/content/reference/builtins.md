@@ -199,7 +199,7 @@ Each returns a value for `pkg(source = ...)`.
 | Builtin | Positional | Keywords | Installs from |
 | --- | --- | --- | --- |
 | `aqua(name)` | `name` | | The aqua registry, which maps tool names to their GitHub releases |
-| `github(repo)` | `owner/name` | `asset`: a glob over release asset names | GitHub releases, the asset matching the platform |
+| `github(repo)` | `owner/name` | `asset`: a glob over release asset names; `prerelease = True`: take prereleases too | GitHub releases, the asset matching the platform |
 | `npm(name)` | `name` | | The npm registry |
 | `cargo(name)` | `name` | | A crate's prebuilt GitHub release assets. Never compiles |
 | `flatpak(id)` | `id` | `remote = "flathub"`, `repo = "<.flatpakrepo URL>"` | Flathub or another remote; `repo` adds the remote first. Linux |
@@ -207,7 +207,7 @@ Each returns a value for `pkg(source = ...)`.
 | `url(url)` | `url` | | One file or archive at a fixed URL |
 | `git(url, rev = "main")` | `url`, `rev` | `deps = []`, `image = None`, `paths = []` | A source build at a commit. See [Building from source](../guides/source-builds.md) |
 | `mac(from)` | a `github(...)` or `url(...)` source | `appcast`: a Sparkle feed URL instead of `from`; `ed_key`: the app's `SUPublicEDKey` | A Mac app's DMG or archive, installed on Linux through atoll as the user. See [Mac apps](../guides/packages.md#mac-apps) |
-| `dnf(names)`, `pacman(names)`, `apt(names)`, `xbps(names)`, `moss(names)`, `zypper(names)` | a name or a list | `repo` (zypper only) | The distro's repositories, on hosts of that distro |
+| `dnf(names)`, `pacman(names)`, `apt(names)`, `xbps(names)`, `moss(names)`, `zypper(names)` | a name or a list | `repo` (zypper only); `file` (pacman only): a `github(...)` or `url(...)` source that publishes the package file | The distro's repositories, on hosts of that distro. See [Distro packages](../guides/packages.md#distro-packages) for `file` |
 
 `names` defaults to the package's own name. `zypper("nordvpn", repo = "nordvpn")` ties the
 package to a `repo(...)`, so it waits with that repository when the repository is unreachable,

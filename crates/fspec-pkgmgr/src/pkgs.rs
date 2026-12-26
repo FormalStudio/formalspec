@@ -12,7 +12,7 @@ use fspec_core::apply::{Cx, Op, Records};
 use fspec_core::facts::Os;
 use fspec_core::journal::{Journal, Undo, remove_any};
 use fspec_core::par;
-use fspec_core::resource::{Pkg, PkgMode, Resource, Source};
+use fspec_core::resource::{DistroPkgs, Pkg, PkgMode, Resource, Source};
 use fspec_core::runner::Cmd;
 use fspec_core::state::Entry;
 use serde_json::{Map, Value};
@@ -26,6 +26,8 @@ pub(crate) struct Cached {
     pub url: String,
     pub hash: String,
     pub file: String,
+    /// It comes from `pacman(file = ...)`, not from a repo of the distro.
+    pub published: bool,
 }
 
 struct Want {
@@ -35,6 +37,14 @@ struct Want {
     cached: Option<Cached>,
     /// The `repo(...)` alias the names install from.
     repo: Option<String>,
+}
+
+/// In the record of a package that is installed from a published file.
+const PUBLISHED: &str = "published";
+
+/// Whether the package file comes from `pacman(file = ...)`, not from a repo of the distro.
+fn is_published(p: &Pkg) -> bool {
+    matches!(&p.source, Source::Pacman(DistroPkgs { file: Some(_), .. }))
 }
 
 fn names(fam: Family, p: &Pkg) -> Result<Vec<String>> {
@@ -48,23 +58,47 @@ fn names(fam: Family, p: &Pkg) -> Result<Vec<String>> {
 
 fn want(fam: Family, cx: &Cx, p: &Pkg) -> Result<Want> {
     let names = names(fam, p)?;
-    let artifact = locked(cx, p)?.and_then(|l| l.artifacts.get(&cx.facts.platform()));
+    let artifact = locked(cx, p)?.and_then(|l| {
+        l.artifacts.get(&cx.facts.platform()).or_else(|| l.artifacts.get("any").filter(|_| is_published(p)))
+    });
+    if is_published(p) && p.mode != PkgMode::Pinned {
+        bail!("pkg:{}: pacman(file = ...) is always pinned; leave out mode", p.name);
+    }
     let cached = match (p.mode, artifact, names.len()) {
         // One file at its locked version beside a newer system is a partial upgrade.
-        _ if aurora::here(cx) => None,
+        _ if aurora::here(cx) && !is_published(p) => None,
         (PkgMode::Pinned, Some(a), 1) => match (&a.url, &a.hash) {
             (Some(url), Some(hash)) => {
                 let file = url.split(['?', '#']).next().and_then(|u| u.rsplit('/').next()).unwrap_or_default();
                 if file.is_empty() || file.starts_with('.') {
                     bail!("pkg:{}: cannot derive a package file name from {url}", p.name);
                 }
-                Some(Cached { url: url.clone(), hash: hash.clone(), file: file.to_string() })
+                let published = is_published(p);
+                let file = match published {
+                    // A project can publish every version under one name.
+                    true => format!("{}-{file}", hash_id(hash)),
+                    false => file.to_string(),
+                };
+                Some(Cached { url: url.clone(), hash: hash.clone(), file, published })
             }
             _ => None,
         },
         _ => None,
     };
+    if is_published(p) && cached.is_none() {
+        bail!(
+            "pkg:{}: fspec.lock has no file of `{}` for {}; run `fspec update`",
+            p.name,
+            p.source,
+            cx.facts.platform()
+        );
+    }
     Ok(Want { names, cached, repo: from_repo(p).map(str::to_string) })
+}
+
+/// The start of a hash, as part of a file name.
+fn hash_id(hash: &str) -> String {
+    hash.trim_start_matches("sha256-").chars().filter(char::is_ascii_alphanumeric).take(16).collect()
 }
 
 pub(crate) fn cache_dir(cx: &Cx) -> PathBuf {
@@ -265,6 +299,11 @@ pub(crate) fn install_cmds(
     repo: Option<&str>,
 ) -> Result<Vec<Cmd>> {
     Ok(match cached {
+        Some(c) if c.published => {
+            // What the file depends on comes from the repos, by databases that have to be fresh.
+            let sync = syncs(cx, fam).then(|| Family::sync_install(&[]));
+            sync.into_iter().chain([Family::replace_file(&cache_dir(cx).join(&c.file))]).collect()
+        }
         Some(c) => fam.install_file(&cache_dir(cx).join(&c.file), names),
         None if aurora::here(cx) && fam == Family::Pacman => match aurora::targets(cx, names)? {
             none if none.is_empty() => vec![],
@@ -299,6 +338,7 @@ fn install_want(cx: &Cx, fam: Family, w: &Want) -> Result<()> {
 /// Installing over an existing package can only be reversed when the previous file is cached.
 fn upgrade(cx: &Cx, journal: &mut Journal, fam: Family, w: &Want, rec: &Map<String, Value>) -> Result<()> {
     journal_undo(cx, journal, fam, || match cached_file(cx, rec) {
+        Some(prev) if w.cached.as_ref().is_some_and(|c| c.published) => vec![Family::replace_file(&prev)],
         Some(prev) => fam.install_file(&prev, &w.names),
         None => Vec::new(),
     })?;
@@ -306,7 +346,8 @@ fn upgrade(cx: &Cx, journal: &mut Journal, fam: Family, w: &Want, rec: &Map<Stri
 }
 
 /// Remove `names`, journaling the install that puts them back: the cached file when the record
-/// names one that is still around, the names otherwise. A name no longer installed (uninstalled
+/// names one that is still around, the names otherwise, and nothing for a published file that left
+/// the cache, whose name no repo has. A name no longer installed (uninstalled
 /// by hand, or taken as a dependency by an earlier removal in this apply) is skipped: the
 /// package manager would fail the apply on it, and the journaled install would bring it back on
 /// rollback.
@@ -334,6 +375,7 @@ pub(crate) fn remove(
     }
     journal_undo(cx, journal, fam, || match cached_file(cx, rec) {
         Some(path) => fam.install_file(&path, &installed),
+        None if rec.contains_key(PUBLISHED) => Vec::new(),
         None => reinstall_cmds(cx, fam, &installed),
     })?;
     run_all(cx, &[fam.remove(&installed)])
@@ -361,6 +403,11 @@ impl PkgEngine {
         let p = pkg(r)?;
         if from_repo(p).is_some() && self.0 != Family::Zypper {
             bail!("pkg:{}: repo = ... names a zypper repo(...), and this is not a zypper distro", p.name);
+        }
+        if let Source::Dnf(d) | Source::Apt(d) | Source::Xbps(d) | Source::Moss(d) | Source::Zypper(d) = &p.source
+            && d.file.is_some()
+        {
+            bail!("pkg:{}: file = ... is for pacman(...)", p.name);
         }
         let w = want(self.0, cx, p)?;
         if aurora::here(cx) {
@@ -437,11 +484,17 @@ impl PkgEngine {
         if !aurora::here(cx) {
             return Ok(());
         }
-        let mut fresh = Vec::new();
-        for d in ops.iter().filter(|o| o.current.is_none()).filter_map(|o| o.desired.as_ref()) {
-            fresh.extend(names(self.0, pkg(&d.resource)?)?);
+        let (mut fresh, mut files) = (Vec::new(), Vec::new());
+        for op in ops {
+            let Some(d) = &op.desired else { continue };
+            let w = want(self.0, cx, pkg(&d.resource)?)?;
+            match w.cached {
+                Some(c) => files.push(cache_dir(cx).join(c.file)),
+                None if op.current.is_none() => fresh.extend(w.names),
+                None => {}
+            }
         }
-        aurora::open(cx, journal, &fresh)
+        aurora::open(cx, journal, &fresh, &files)
     }
 
     /// New packages installed by name go in one transaction, which on zypper or dnf saves a
@@ -510,6 +563,9 @@ impl PkgEngine {
             let mut rec = names_record(&w.names, &live);
             if let Some(c) = &w.cached {
                 rec.insert("file".into(), c.file.clone().into());
+                if c.published {
+                    rec.insert(PUBLISHED.into(), true.into());
+                }
             }
             records.insert(op.key.clone(), rec);
         }

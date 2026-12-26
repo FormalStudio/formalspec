@@ -385,7 +385,7 @@ impl Backend for DistroBackend {
             return Ok(());
         }
         let adds: Vec<String> = distro_adds(ops)?.into_iter().filter(|n| !n.starts_with('!')).collect();
-        aurora::open(cx, journal, &adds)
+        aurora::open(cx, journal, &adds, &[])
     }
 
     /// Repos first, then the snapshot, then the base packages, which may come from either.

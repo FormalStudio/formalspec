@@ -2312,7 +2312,7 @@ fn aurora() -> World {
 }
 
 fn pacman_changes(w: &World) -> Vec<String> {
-    let changes = ["pacman -S --", "pacman -Syu", "pacman -R ", "pacman -U"];
+    let changes = ["pacman -S --", "pacman -Syu", "pacman -R ", "pacman -U "];
     w.take().into_iter().filter(|l| changes.iter().any(|c| l.starts_with(c))).collect()
 }
 
@@ -2343,6 +2343,91 @@ fn aurora_never_installs_a_locked_file_beside_a_newer_system() {
     w.lock.upsert(locked("htop", "pacman:", Some("1"), &[("aarch64-linux", file)]));
     w.apply(Scope::System, &[aurora_res(&[]), pkg("htop", json!({"kind": "pacman"}), "pinned")]).unwrap();
     assert_eq!(pacman_changes(&w), ["pacman -Syu --noconfirm --needed --overwrite /etc/* htop"]);
+}
+
+/// Aurora with `desk` declared from its project's releases, every one under the same file name.
+fn published() -> (World, [Desired; 2]) {
+    let source = json!({"kind": "pacman", "file": {"kind": "github", "repo": "o/desk", "prerelease": true}});
+    (aurora(), [aurora_res(&[]), pkg("desk", source, "pinned")])
+}
+
+/// Locks `body` as the newest release, and returns where it is cached.
+fn publish(w: &mut World, body: &str) -> String {
+    let url = format!("https://m/{body}/desk.pkg.tar.zst");
+    let hash = sri(body.as_bytes());
+    let id: String = hash["sha256-".len()..].chars().filter(char::is_ascii_alphanumeric).take(16).collect();
+    let artifact = Artifact { url: Some(url.clone()), hash: Some(hash), ..Default::default() };
+    w.lock.upsert(locked("desk", "pacman:github:o/desk:prerelease", Some(body), &[("aarch64-linux", artifact)]));
+    w.fetch = std::mem::take(&mut w.fetch).with(&url, body.as_bytes());
+    w.paths.system(format!("/var/cache/fspec/pkgs/{id}-desk.pkg.tar.zst")).display().to_string()
+}
+
+const SYNC: &str = "pacman -Syu --noconfirm --needed --overwrite /etc/*";
+
+fn put(file: &str) -> String {
+    format!("pacman -U --noconfirm --overwrite /etc/* {file}")
+}
+
+#[test]
+fn a_published_pacman_file_is_installed_upgraded_and_removed() {
+    let (mut w, want) = published();
+    let first = publish(&mut w, "one");
+    w.apply(Scope::System, &want).unwrap();
+    assert_eq!(pacman_changes(&w), [SYNC.to_string(), put(&first)]);
+
+    w.answer("pacman -Q desk", 0, "desk 1-1\n");
+    let plan = w.plan(Scope::System, &want).unwrap();
+    assert!(plan.changes.is_empty(), "{plan}");
+
+    // The same version under the same name, built again. A later failure puts the first one back.
+    let second = publish(&mut w, "two");
+    let plan = w.plan(Scope::System, &want).unwrap();
+    assert!(is_drift(&plan), "{plan}");
+    w.answer(&put(&second), 1, "");
+    assert!(w.apply(Scope::System, &want).is_err());
+    assert_eq!(pacman_changes(&w), [SYNC.to_string(), put(&second), put(&first)]);
+    w.answer(&put(&second), 0, "");
+    w.apply(Scope::System, &want).unwrap();
+    assert_eq!(pacman_changes(&w), [SYNC.to_string(), put(&second)]);
+
+    w.apply(Scope::System, &want[..1]).unwrap();
+    assert_eq!(pacman_changes(&w), ["pacman -R --noconfirm desk"]);
+}
+
+#[test]
+fn a_published_package_that_left_the_cache_is_not_looked_for_in_a_repo() {
+    let (mut w, want) = published();
+    let file = publish(&mut w, "one");
+    w.apply(Scope::System, &want).unwrap();
+    w.answer("pacman -Q desk", 0, "desk 1-1\n");
+    fs::remove_file(file).unwrap();
+    w.take();
+    w.answer("pacman -R --noconfirm desk", 1, "");
+    assert!(w.apply(Scope::System, &want[..1]).is_err());
+    assert_eq!(pacman_changes(&w), ["pacman -R --noconfirm desk"]);
+}
+
+#[test]
+fn a_published_package_without_its_file_in_the_lock_fails_the_plan() {
+    let (mut w, mut want) = published();
+    let err = w.apply(Scope::System, &want).unwrap_err();
+    assert!(format!("{err:#}").contains("run `fspec update`"), "{err:#}");
+    publish(&mut w, "one");
+    let Resource::Pkg(p) = &mut want[1].resource else { unreachable!() };
+    p.mode = fspec_core::resource::PkgMode::SelfManaged;
+    let err = w.apply(Scope::System, &want).unwrap_err();
+    assert!(format!("{err:#}").contains("always pinned"), "{err:#}");
+    assert!(pacman_changes(&w).is_empty());
+}
+
+#[test]
+fn a_published_package_brings_no_foreign_kernel() {
+    let (mut w, want) = published();
+    let file = publish(&mut w, "one");
+    w.answer(&format!("pacman -Up --print-format %n {file}"), 0, "linux-asahi\ndesk\n");
+    let err = w.apply(Scope::System, &want).unwrap_err();
+    assert!(format!("{err:#}").contains("would pull in linux-asahi"), "{err:#}");
+    assert!(pacman_changes(&w).is_empty());
 }
 
 #[test]

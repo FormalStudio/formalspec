@@ -261,7 +261,7 @@ pub fn resolve(
             (r.tag_name.clone(), Some(r))
         }
         (None, ..) => {
-            let r = pick_release(&repo, cutoff, prefix, None, cx)?;
+            let r = pick_release(&repo, false, cutoff, prefix, None, cx)?;
             (r.tag_name.clone(), Some(r))
         }
     };

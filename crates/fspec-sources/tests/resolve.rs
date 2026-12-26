@@ -193,6 +193,55 @@ fn release_age_picks_the_newest_old_enough_and_bleeding_skips_it() {
 }
 
 #[test]
+fn a_pacman_file_is_the_newest_release_of_another_source() {
+    let of = |tag: &str, published: &str, prerelease: bool| {
+        let names = ["x86_64", "aarch64"].map(|a| format!("t-{tag}-1-{a}.pkg.tar.zst"));
+        let mut r = release(tag, published, &[&names[0], &names[1], &format!("{}.sha256", names[1])]);
+        r["prerelease"] = prerelease.into();
+        r
+    };
+    // GitHub lists them by the date of their commit.
+    let all = json!([
+        of("0.3", "2025-10-01T00:00:00Z", true),
+        of("0.4", "2025-10-08T00:00:00Z", true),
+        of("0.1", "2025-09-01T00:00:00Z", false),
+    ]);
+    let fetch = MapFetch::default()
+        .with("https://api.github.com/repos/o/t/releases/latest", of("0.1", "2025-09-01T00:00:00Z", false).to_string())
+        .with("https://api.github.com/repos/o/t/releases?per_page=100", all.to_string());
+    let runner = RecordingRunner::default();
+    let get = |prerelease: bool, age: Option<&str>| {
+        let file = json!({"kind": "github", "repo": "o/t", "asset": "t-*.pkg.tar.zst", "prerelease": prerelease});
+        let p = json!({"name": "t", "source": {"kind": "pacman", "file": file}});
+        let mut h = host("mac", "aarch64-linux", age, vec![p]);
+        h.system = Some(
+            serde_json::from_value(
+                json!({"kind": "distro", "distro": "arch", "init": "systemd", "hardware": "aurora-silicon"}),
+            )
+            .unwrap(),
+        );
+        let old = Lock {
+            aurora: [(
+                "mac".to_string(),
+                fspec_core::lock::LockedAurora { snapshot: "testing-1".into(), sha256: String::new() },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        update(&[h], &old, &["t".into()], &cx(&fetch, &runner)).unwrap()
+    };
+    let new = get(true, None);
+    assert!(new.errors.is_empty(), "{:?}", new.errors);
+    let locked = new.lock.pkg("t", "pacman:github:o/t:prerelease").unwrap();
+    assert_eq!(locked.version.as_deref(), Some("0.4"));
+    let file = &locked.artifacts["aarch64-linux"];
+    assert_eq!(file.url.as_deref(), Some("https://dl/t-0.4-1-aarch64.pkg.tar.zst"));
+    assert_eq!(file.hash.as_deref(), Some(HELLO_SRI));
+    assert_eq!(get(true, Some("3d")).lock.pkg[0].version.as_deref(), Some("0.3"));
+    assert_eq!(get(false, None).lock.pkg[0].version.as_deref(), Some("0.1"));
+}
+
+#[test]
 fn runner_backed_sources() {
     let (fetch, runner) = (MapFetch::default(), RecordingRunner::default());
     runner.respond(

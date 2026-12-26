@@ -28,7 +28,7 @@ use anyhow::{Result, anyhow};
 use fspec_core::facts::Facts;
 use fspec_core::fetch::Fetch;
 use fspec_core::lock::{Artifact, LockedPkg};
-use fspec_core::resource::{Channel, Pkg, Source};
+use fspec_core::resource::{Channel, DistroPkgs, Pkg, Source};
 use fspec_core::runner::Runner;
 
 pub use age::parse_age;
@@ -112,7 +112,7 @@ pub fn resolve_from(
     };
     let ctx = || format!("resolving {} ({})", pkg.name, pkg.source);
     let pinnable = matches!(
-        pkg.source,
+        published(&pkg.source),
         Source::Aqua { .. }
             | Source::Github { .. }
             | Source::Npm { .. }
@@ -146,6 +146,15 @@ pub fn resolve_from(
     Ok(locked)
 }
 
+/// Where a package is looked up: `pacman(file = ...)` installs with pacman what another source
+/// publishes.
+fn published(source: &Source) -> &Source {
+    match source {
+        Source::Pacman(DistroPkgs { file: Some(file), .. }) => file,
+        other => other,
+    }
+}
+
 fn by_source(
     pkg: &Pkg,
     platforms: &[String],
@@ -155,9 +164,11 @@ fn by_source(
     out: &mut LockedPkg,
 ) -> Result<()> {
     let version = pkg.version.as_deref();
-    match &pkg.source {
+    match published(&pkg.source) {
         Source::Aqua { name } => aqua::resolve(name, &pkg.name, version, platforms, cutoff, cx, out),
-        Source::Github { repo, asset } => github::resolve(repo, asset.as_deref(), version, platforms, cutoff, cx, out),
+        Source::Github { repo, asset, prerelease } => {
+            github::resolve(repo, asset.as_deref(), *prerelease, version, platforms, cutoff, cx, out)
+        }
         Source::Npm { name } => npm::resolve(name, version, cutoff, cx, out),
         Source::Cargo { name } => cargo::resolve(name, version, platforms, cutoff, cx, out),
         Source::Flatpak { id, remote, repo } => {
@@ -179,8 +190,8 @@ fn by_source(
         Source::Pypi { .. } => Err(anyhow!("pypi(...) packages belong in a dev.star, which fspec dev locks")),
         Source::Mac { from, appcast, ed_key } => match (from.as_deref(), appcast) {
             (None, Some(feed)) => mac::appcast(feed, ed_key.as_deref(), cutoff, cx, out),
-            (Some(Source::Github { repo, asset }), None) => {
-                mac::github(repo, asset.as_deref(), platforms, cutoff, cx, out)
+            (Some(Source::Github { repo, asset, prerelease }), None) => {
+                mac::github(repo, asset.as_deref(), *prerelease, platforms, cutoff, cx, out)
             }
             (Some(Source::Url { url }), None) => python::url(url, cx, out),
             _ => Err(anyhow!("mac() takes a github(...) or url(...) source, or an appcast")),

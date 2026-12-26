@@ -539,6 +539,23 @@ fn mac_<'v>(args: UnpackTuple<Value<'v>>, kwargs: Value<'v>) -> anyhow::Result<R
     Ok(r)
 }
 
+/// `pacman(names)` from the distro's repos, or one package from the file another source publishes.
+fn pacman_<'v>(args: UnpackTuple<Value<'v>>, kwargs: Value<'v>) -> anyhow::Result<Resource_> {
+    let r = make::<Source>("pacman", &["names"], args, kwargs)?;
+    let Ok(Source::Pacman(d)) = serde_json::from_value(r.data.clone()) else {
+        bail!("pacman(): not a pacman source");
+    };
+    match d.file.as_deref() {
+        None => {}
+        Some(Source::Github { .. } | Source::Url { .. }) if d.names.len() > 1 => {
+            bail!("pacman(): file = ... is of one package, got {} names", d.names.len())
+        }
+        Some(Source::Github { .. } | Source::Url { .. }) => {}
+        Some(other) => bail!("pacman(): file takes a github(...) or url(...) source, got {}(...)", other.kind()),
+    }
+    Ok(r)
+}
+
 fn distro_(distro: &str, default_init: &str, kwargs: Value) -> anyhow::Result<Resource_> {
     let mut map = fields(distro, &[], &[], kwargs)?;
     match map.get("march") {
@@ -1137,7 +1154,7 @@ fn builtins(builder: &mut GlobalsBuilder) {
         #[starlark(args)] args: UnpackTuple<Value<'v>>,
         #[starlark(kwargs)] kwargs: Value<'v>,
     ) -> anyhow::Result<Resource_> {
-        make::<Source>("pacman", &["names"], args, kwargs)
+        pacman_(args, kwargs)
     }
 
     fn apt<'v>(

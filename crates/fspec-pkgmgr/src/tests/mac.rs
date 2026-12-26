@@ -1340,6 +1340,20 @@ fn a_group_leaves_out_its_members_newer_than_the_pin() {
 }
 
 #[test]
+fn what_was_installed_by_hand_stays() {
+    let mac = kept();
+    mac.apply(&["htop"]).unwrap();
+    // `pacman -U desk.pkg.tar.zst`, between two applies.
+    mac.installed.lock().unwrap().insert("desk".into(), "1-1".into());
+    let mac = mac.next();
+    let plan = mac.apply(&["btop"]).unwrap();
+    assert!(!plan.to_string().contains("desk"), "{plan}");
+    assert_eq!((mac.version("htop"), mac.version("btop")), (None, Some("1".into())));
+    assert_eq!(mac.version("desk").as_deref(), Some("1-1"));
+    assert!(!mac.take().iter().any(|(line, _)| changes(line) && line.contains("desk")));
+}
+
+#[test]
 fn undoing_a_removal_installs_from_the_pin_and_is_checked() {
     let mut mac = kept();
     mac.apply(&["htop"]).unwrap();

@@ -85,6 +85,9 @@ pkg("kopuz", source = github("Kopuz-org/kopuz", asset = "Kopuz_*_aarch64.dmg"), 
 
 The matcher skips `.dmg` assets unless `asset` names one.
 
+`prerelease = True` takes the newest published release, prerelease or not, for a project that has no
+stable one yet.
+
 ### Distro packages
 
 The distro sources install from the host's own repositories through its package manager. With
@@ -96,6 +99,20 @@ pkg("toolbox", source = dnf()),
 pkg("fonts", source = dnf(["google-noto-sans-fonts", "google-noto-serif-fonts"])),
 pkg("nordvpn", source = zypper(repo = "nordvpn")),
 ```
+
+A package no repository has, but whose project publishes a pacman package, takes that file from
+`file`, a `github(...)` release or a `url(...)`:
+
+```starlark
+pkg("desk", source = pacman(file = github("you/desk", asset = "desk-*.pkg.tar.zst"))),
+```
+
+`fspec update` finds the newest release and locks the file's URL and hash. Apply checks the file
+against that hash and installs it with `pacman -U`, after a `pacman -Syu` on the distros that install
+that way, so pacman resolves what the package depends on. pacman owns the package, and removing the
+line removes it. Such a package is always pinned: it takes no `mode = "self_managed"`, and a plan fails
+until `fspec update` has locked its file. The hash is all that is checked: pacman asks for no signature on a local file unless
+its `LocalFileSigLevel` requires one.
 
 A distro source applies only on a host of that distro. A `dnf()` package on an Arch host shows
 in the plan as `? no backend applies pkg:<name> on <host> (arch, systemd)`, and `apply` refuses
@@ -303,7 +320,7 @@ overrides it:
 pkg("claude-code", source = npm("@anthropic-ai/claude-code"), channel = "bleeding"),
 ```
 
-`release_age` does not apply to distro packages. On openSUSE Tumbleweed it picks the snapshot
+`release_age` does not apply to packages from the distro's repositories. On openSUSE Tumbleweed it picks the snapshot
 instead (see [Distro packages and caching](#distro-packages-and-caching)).
 
 ## Modes

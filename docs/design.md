@@ -163,12 +163,12 @@ package name or service name fail the plan.
 | Source | Example |
 | --- | --- |
 | aqua registry (default for CLI tools) | `pkg("ripgrep")` |
-| `github(repo)` | release assets matched per platform, or picked by an `asset = "tool-*-x86_64.pkg.tar.zst"` glob, which may name a distro package. With a glob the release is the newest stable one that has such an asset, so a repository whose latest release is another product's (an iOS build beside the Mac app) still resolves |
+| `github(repo)` | release assets matched per platform, or picked by an `asset = "tool-*-x86_64.pkg.tar.zst"` glob, which may name a distro package. With a glob the release is the newest stable one that has such an asset, so a repository whose latest release is another product's (an iOS build beside the Mac app) still resolves. `prerelease = True` takes the newest published one, prereleases included |
 | `npm(name)` | `npm("@anthropic-ai/claude-code")` |
 | `cargo(name)` | crates.io, prebuilt via cargo-binstall where available |
 | `flatpak(id)` | Flathub, `id/arch/branch` for a runtime such as a Vulkan layer, `remote` plus `repo` (a `.flatpakrepo` URL) for a vendor's own remote |
 | `brew(name)` | Homebrew bottles and casks on macOS, `tap = "owner/repo"` for a third-party tap |
-| `dnf`, `pacman`, `apt`, `xbps`, `moss`, `zypper` | the distro's own repos, plus `repo(...)` ones on zypper |
+| `dnf`, `pacman`, `apt`, `xbps`, `moss`, `zypper` | the distro's own repos, plus `repo(...)` ones on zypper. `pacman(file = github(...))` or `pacman(file = url(...))` is one package from a file its project publishes: resolved and locked like that source, installed with `pacman -U` |
 | `git(url, rev)` | build from source with a recipe |
 | `mac(...)` | a Mac app on Linux, installed by atoll: `mac(appcast = url, ed_key = key)`, `mac(github(...))` or `mac(url(...))` |
 
@@ -491,7 +491,8 @@ and Void reads
 repo metadata simple enough to parse here, so on any other machine those
 platforms stay name-only: the host installs the newest version by name and
 nothing is cached. Run `fspec update` on a Fedora or Debian machine of the
-right arch to get exact pins; `release_age` does not apply to distro sources.
+right arch to get exact pins; `release_age` does not apply to a
+distro's repos.
 `moss` packages (AerynOS) always lock by name only. moss installs from a
 repository stream rather than from package files, so there is no file to
 cache, and AerynOS's own reproducibility unit is the whole-system state moss
@@ -1655,6 +1656,14 @@ its first pin. For a host that has one it prints a line when a newer publication
 is out. A pin without its sha256, as one written by hand is, stays where it is
 and gets it from any `fspec update` of all packages. A host without a pin, or
 without that hash, fails the plan.
+
+`pacman(file = ...)` is the one package an Aurora host locks by file. The file
+comes from outside the repos, so it cannot be a partial upgrade of them, but what
+it depends on can: a `pacman -Syu` against the pin runs before its `pacman -U`.
+Its dry run is one of the file (`pacman -Up`), which fails the apply as well when
+the file would pull in another platform's kernel. The cache names the file after
+its hash too, since a project can publish each version under one name, and once
+the file has left the cache a removal has no undo.
 
 Everything that depends on what Aurora ships reads the pinned publication's
 database: the versions in the plan, what is never removed, and which name to

@@ -423,6 +423,8 @@ installer first; `fspec switch`, `fspec forget`, `fspec disk` and the fspec inst
   `mesa-aurora` is, and a missing `upower` installs `upower-aurora`.
 - **`pacman()` packages** come from `[aurora]`, `[asahi-alarm]`, `[core]`, `[extra]`, `[alarm]` and
   `[aur]`, the order in Aurora's `pacman.conf`. They lock by name, not by file.
+  One with [`file`](packages.md#distro-packages) locks that file, and its install runs `pacman -Syu`
+  before `pacman -U`.
 - **`pacman.conf`** stays Aurora's, apart from the `Server` line of `[aurora]`. Plan and apply stop
   when `[aurora]` is not the first repository, no longer requires signatures, or reads from a server
   that is not Aurora's. Remove an `[aurora-edge]` overlay first: fspec cannot pin it.

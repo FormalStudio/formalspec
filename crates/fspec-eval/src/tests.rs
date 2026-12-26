@@ -188,7 +188,7 @@ dev(
 "#;
     let linux = dev_str(text, "x86_64-linux").unwrap();
     assert_eq!(linux.packages[0].version.as_deref(), Some("1.40.0"));
-    assert_eq!(linux.packages[1].source, Source::Github { repo: "oven-sh/bun".into(), asset: None });
+    assert_eq!(linux.packages[1].source, Source::Github { repo: "oven-sh/bun".into(), asset: None, prerelease: false });
     assert_eq!(linux.libs.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["openssl", "opus", "dbus-1"]);
     assert_eq!(linux.libs[1].overrides.get("apt").map(String::as_str), Some("libopus-dev"));
     assert_eq!(linux.bins[0].name, "pkg-config");
@@ -580,6 +580,28 @@ hosts = [host(name = "h", platform = "x86_64-linux", system = tumbleweed(), modu
             "hosts = [host(name = \"h\", platform = \"x86_64-linux\", system = tumbleweed(), modules = [pkg(\"a\", source = {bad})])]"
         ), &[])
             .unwrap_err();
+        assert!(format!("{err:#}").contains(why), "{bad}: {err:#}");
+    }
+}
+
+#[test]
+fn a_pacman_file_is_one_package_from_a_release_or_a_url() {
+    let eval = |source: &str| {
+        eval_str(
+            &format!(
+                "hosts = [host(name = \"h\", platform = \"x86_64-linux\", system = arch(), modules = [pkg(\"a\", source = {source})])]"
+            ),
+            &[],
+        )
+    };
+    let spec = eval(r#"pacman(file = github("o/a", asset = "a-*.pkg.tar.zst", prerelease = True))"#).unwrap();
+    let Resource::Pkg(p) = &spec.host("h").unwrap().resources[0] else { panic!("no package") };
+    assert_eq!(p.source.to_string(), "pacman:github:o/a:prerelease");
+    for (bad, why) in [
+        (r#"pacman(file = npm("a"))"#, "got npm(...)"),
+        (r#"pacman(["a", "b"], file = url("https://x/a.pkg.tar.zst"))"#, "got 2 names"),
+    ] {
+        let err = eval(bad).unwrap_err();
         assert!(format!("{err:#}").contains(why), "{bad}: {err:#}");
     }
 }

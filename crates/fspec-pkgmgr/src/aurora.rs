@@ -30,7 +30,7 @@ const UNCONFIRMED: &str = "boot-unconfirmed";
 
 /// Whether `cmd` can change packages: everything pacman does but a query and a dry run.
 fn mutates(cmd: &Cmd) -> bool {
-    let query = |op: &str| op.starts_with("-Q") || op.starts_with("-T") || op == "-Sp" || op == "-Rp";
+    let query = |op: &str| op.starts_with("-Q") || op.starts_with("-T") || ["-Sp", "-Rp", "-Up"].contains(&op);
     cmd.program.rsplit('/').next() == Some("pacman") && !cmd.args.first().is_some_and(|op| query(op))
 }
 
@@ -130,16 +130,20 @@ pub(crate) fn guards(cx: &Cx) -> Vec<PathBuf> {
     std::iter::once(aurora::PACMAN_CONF.to_string()).chain(included).map(|p| cx.paths.system(p)).collect()
 }
 
-/// Puts the pinned publication in place, before any package changes, and tries `adds` on it. The
-/// previous entry has to be there first: from here on a hand-run pacman takes the new kernel too.
-pub(crate) fn open(cx: &Cx, journal: &mut Journal, adds: &[String]) -> Result<()> {
+/// Puts the pinned publication in place, before any package changes, and tries `adds` and the
+/// package `files` on it. The previous entry has to be there first: from here on a hand-run pacman
+/// takes the new kernel too.
+pub(crate) fn open(cx: &Cx, journal: &mut Journal, adds: &[String], files: &[PathBuf]) -> Result<()> {
     previous::verify(cx)?;
     let publication = Publication::load(cx)?;
     if !publication.in_place(cx)? {
         touch(cx)?;
         publication.place(cx, Some(journal))?;
     }
-    check_adds(cx, adds)
+    let adds = targets(cx, adds)?;
+    let files: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
+    check_adds(cx, &["-Sp", "--needed"], &adds)?;
+    check_adds(cx, &["-Up"], &files)
 }
 
 /// An installed package the pinned publication has at another version.
@@ -368,20 +372,19 @@ pub(crate) fn targets(cx: &Cx, names: &[String]) -> Result<Vec<String>> {
     Ok(targets)
 }
 
-/// Fails before any package changes when installing `names` would pull in another platform's kernel
+/// Fails before any package changes when installing `what`, names or files, would pull in another platform's kernel
 /// or boot chain as a dependency. A dry run pacman itself cannot finish says nothing here: the
 /// install reports that.
-fn check_adds(cx: &Cx, names: &[String]) -> Result<()> {
-    let names = targets(cx, names)?;
-    if names.is_empty() {
+fn check_adds(cx: &Cx, op: &[&str], what: &[String]) -> Result<()> {
+    if what.is_empty() {
         return Ok(());
     }
-    let out = cx.runner.run(&Cmd::new("pacman").args(["-Sp", "--needed", "--print-format", "%n"]).args(&names))?;
+    let out = cx.runner.run(&Cmd::new("pacman").args(op.iter().copied()).args(["--print-format", "%n"]).args(what))?;
     if out.status != 0 {
         return Ok(());
     }
     if let Some(name) = out.stdout.split_whitespace().find(|n| aurora::foreign(n)) {
-        bail!("installing {} would pull in {name}, another platform's kernel or boot chain", names.join(" "));
+        bail!("installing {} would pull in {name}, another platform's kernel or boot chain", what.join(" "));
     }
     Ok(())
 }

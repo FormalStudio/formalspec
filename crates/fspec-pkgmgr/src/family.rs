@@ -78,6 +78,11 @@ impl Family {
         }
     }
 
+    /// Installs a package file with pacman also over another build of the same version.
+    pub fn replace_file(file: &Path) -> Cmd {
+        Cmd::new("pacman").args(["-U", "--noconfirm", "--overwrite", "/etc/*"]).arg(file.display().to_string())
+    }
+
     /// Install a cached package file. A local xbps repository needs its index built first, and
     /// installs by name from it. moss packages lock by name only, so they never have a file.
     pub fn install_file(self, file: &Path, names: &[String]) -> Vec<Cmd> {

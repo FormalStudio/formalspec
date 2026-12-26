@@ -584,6 +584,9 @@ pub enum Source {
         /// Glob over release asset names when the per-platform match is ambiguous.
         #[serde(default)]
         asset: Option<String>,
+        /// Takes prereleases too, for a project that has no stable release yet.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        prerelease: bool,
     },
     Npm {
         name: String,
@@ -710,12 +713,15 @@ impl fmt::Display for Source {
             }
             Source::Url { url } => write!(f, "{kind}:{url}"),
             Source::Python => write!(f, "{kind}"),
-            Source::Github { repo, .. } => write!(f, "{kind}:{repo}"),
+            Source::Github { repo, prerelease, .. } => {
+                write!(f, "{kind}:{repo}{}", if *prerelease { ":prerelease" } else { "" })
+            }
             Source::Flatpak { id, .. } => write!(f, "{kind}{}", opt(id)),
             Source::Brew { name, cask, tap, .. } => {
                 let tap = tap.as_ref().map(|t| format!(":{t}")).unwrap_or_default();
                 write!(f, "{kind}{}{tap}{}", if *cask { ":cask" } else { "" }, opt(name))
             }
+            Source::Pacman(DistroPkgs { file: Some(file), .. }) => write!(f, "{kind}:{file}"),
             Source::Dnf(d)
             | Source::Pacman(d)
             | Source::Apt(d)
@@ -741,6 +747,10 @@ pub struct DistroPkgs {
     /// are they, instead of failing the apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// Where the package file is published when no repo of the distro has it: a `github(...)`
+    /// release or a `url(...)` (pacman only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<Box<Source>>,
 }
 
 fn one_or_many<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {

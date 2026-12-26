@@ -130,12 +130,13 @@ pub fn appcast(feed: &str, ed_key: Option<&str>, cutoff: Option<i64>, cx: &Cx, o
 pub fn github(
     repo: &str,
     glob: Option<&str>,
+    prerelease: bool,
     platforms: &[String],
     cutoff: Option<i64>,
     cx: &Cx,
     out: &mut LockedPkg,
 ) -> Result<()> {
-    let release = pick_release(repo, cutoff, None, glob, cx)?;
+    let release = pick_release(repo, prerelease, cutoff, None, glob, cx)?;
     out.version = Some(trim_v(&release.tag_name).to_string());
     for p in platforms {
         let darwin = format!("{}-darwin", p.split('-').next().unwrap_or_default());
@@ -320,7 +321,7 @@ mod tests {
             artifacts: Default::default(),
         };
         let platforms = ["x86_64-linux".to_string(), "aarch64-linux".to_string()];
-        github("coteditor/CotEditor", Some("*.dmg"), &platforms, None, &cx, &mut out).unwrap();
+        github("coteditor/CotEditor", Some("*.dmg"), false, &platforms, None, &cx, &mut out).unwrap();
         assert_eq!(out.version.as_deref(), Some("5.1.0"));
         for p in &platforms {
             let a = &out.artifacts[p];
@@ -355,10 +356,10 @@ mod tests {
             artifacts: Default::default(),
         };
         let platforms = ["x86_64-linux".to_string()];
-        github("o/nnw", Some("NetNewsWire*.zip"), &platforms, None, &cx, &mut out).unwrap();
+        github("o/nnw", Some("NetNewsWire*.zip"), false, &platforms, None, &cx, &mut out).unwrap();
         assert_eq!(out.version.as_deref(), Some("mac-7.3.1"));
 
-        let err = github("o/nnw", Some("*.dmg"), &platforms, None, &cx, &mut out).unwrap_err();
+        let err = github("o/nnw", Some("*.dmg"), false, &platforms, None, &cx, &mut out).unwrap_err();
         assert!(format!("{err:#}").contains("o/nnw iOS-7.3.1-7244"), "{err:#}");
     }
 }

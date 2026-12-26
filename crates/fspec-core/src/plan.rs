@@ -241,7 +241,7 @@ mod tests {
     fn add_update_remove() {
         let rg = pkg("ripgrep", Source::Aqua { name: "ripgrep".into() });
         let fd_old = pkg("fd", Source::Aqua { name: "fd".into() });
-        let fd_new = pkg("fd", Source::Github { repo: "sharkdp/fd".into(), asset: None });
+        let fd_new = pkg("fd", Source::Github { repo: "sharkdp/fd".into(), asset: None, prerelease: false });
         let user_file = file("~/.config/x", FileMode::Managed);
         let system = state(&[fd_old, pkg("jq", Source::Aqua { name: "jq".into() })]);
         let user = state(std::slice::from_ref(&user_file));
