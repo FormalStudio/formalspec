@@ -83,21 +83,39 @@ package's when somebody types its name:
   be another package's by then.
 - Nobody else has one of that name in the directories of perl, `/usr/local/bin` or `/usr/local/sbin`.
 - The shell has no command of its own of that name, which it takes before any program: a builtin, a reserved word or, in
-  fish, a function. The lists are [bash-own.txt](../crates/fspec-gate/src/bash-own.txt),
-  [fish-own.txt](../crates/fspec-gate/src/fish-own.txt) and [zsh-own.txt](../crates/fspec-gate/src/zsh-own.txt), from
-  `compgen -b` and `-k` in bash 5.3, `builtin -n` and `functions -an` in fish 4.10, and `$builtins` and `$reswords` with
-  all modules of zsh 5.9.3.
+  fish, a function. Those that it has only once a module is loaded count too. [Below](#the-lists-of-the-shells) is where
+  the lists are from.
 - It does not start with `-` or `_`. Those are contexts, such as `-default-` in zsh, or `_EmptycmD_`, which bash-completion
   loads when there is no command yet.
 
 For bash and fish the name of the file decides. bash loads `foo.bash` for `foo` and for a command `foo.bash`, so the first
 has to be the package's and the second nobody else's. zsh goes by the first line instead: `compinit` reads `#compdef` and
-the commands behind it, or an option or a context that stands for much more. So each word there has to be such a command as
-well, or `#autoload` has to stand alone. `_foo` among them passes for `foo` when nobody else has a program `_foo`. A link,
-or a first line that is not text or longer than 4 KiB, is asked about. zsh looks in `site-functions` before its own
-directories, so names of its completion system (`_main_complete`, `_complete`, `_normal`, `_files`) are asked about in
-every package. They are in the list of zsh as well, from `Completion/Base`, `Completion/Zsh` and the `Type` and `Utility`
-directories of zsh 5.9, and every function there that starts with a bare `#autoload`.
+the commands behind it, or an option or a context that stands for much more. So the first line has to be `#compdef` with at
+least one command, and each word there has to be such a command as well. `_foo` among them passes for `foo` when nobody else
+has a program `_foo`. A link, or a first line that is not text or longer than 4 KiB, is asked about.
+
+A file with `#autoload` completes nothing. It is a function for other completions to call by name, as `_systemctl` calls
+`_sd_unit_files`, so whoever brings one of a name that another package calls is run by that. It is asked about also when the
+package has a program of its name, and so is a file with any other first line, which `compinit` leaves alone and `autoload`
+in a completion still finds. bash and fish have nothing like it in these directories: they load a file for a command of its
+name only. bash-completion's `_comp_xfunc` also goes by the name of a command, such as `ssh` or `dpkg`, and a function for
+fish is in `vendor_functions.d`, which is always asked about.
+
+### The lists of the shells
+
+All names were taken on Arch Linux, in a container with nothing in it but `base-devel`, the shell and what its modules need
+(gdbm and pcre2 for zsh, bash-completion for bash):
+
+| List | Command | Version |
+| --- | --- | --- |
+| [bash-own.txt](../crates/fspec-gate/src/bash-own.txt) | `compgen -b; compgen -k` after `enable -f <file> <name>` for everything in `/usr/lib/bash`. The names in a file are its symbols that end in `_struct`: `nm -D --defined-only <file>` | bash 5.3.20 |
+| [fish-own.txt](../crates/fspec-gate/src/fish-own.txt) | `fish -c 'builtin -n; functions -an'`, without names that start with `_`, which the rule above asks about, and without what kmod has in `vendor_functions.d` | fish 4.10.0 |
+| [zsh-own.txt](../crates/fspec-gate/src/zsh-own.txt), commands | `print -l ${(k)builtins} ${(k)dis_builtins} ${(k)reswords} ${(k)dis_reswords}` in `zsh -f`, after `for m in $module_path[1]/**/*.so; do zmodload ${${m#$module_path[1]/}%.so}; done` | zsh 5.9.3 |
+
+zsh looks in `site-functions` before its own directories, so its list has names of its completion system too, without the
+`_` in front: all of `Completion/Base` and `Completion/Zsh`, the `Type` and `Utility` directories of its source, every
+function that starts with a bare `#autoload`, those of systemd included, and those that another completion calls and that
+have another name than their commands: `_imagemagick`, `_mysql_utils`, `_systemd` and `_webbrowser`.
 
 ### /opt
 
@@ -179,6 +197,7 @@ that needs more than 32 MiB of this is refused.
   that a service you have looks for and is not in the table above, is found once it is there. The same goes for a module
   some program imports when it exists.
 - **Completions of the package's own commands**, which run in the shell of whoever presses Tab behind them, root included.
+  Completions of other commands can call one too, as that of `quilt` does with `_grep`, since they go by the command.
 - **What comes later or from elsewhere under the same name**: a package installed after this one, or in the same run, with a
   program of that name in another directory of `PATH`, and a directory that something else adds to `PATH`, such as
   `/usr/lib/jvm/default/bin`.

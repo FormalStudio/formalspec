@@ -708,7 +708,7 @@ fn to_change(archive: Archive, change: &str) -> (World, Machine, Vec<Desired>) {
             Archive::NeverCompared => fs::remove_file(mark).unwrap(),
             Archive::PassedLess => {
                 let hash = fs::read_to_string(&mark).unwrap().lines().next().unwrap().to_string();
-                let looked_at = "written by fspec: asked about all but what waits under a name of its own, also when its bytes were \
+                let looked_at = "written by fspec: asked about all but what waits at a path of its own, also when its bytes were \
                                  shown";
                 fs::write(mark, if at == 0 { hash } else { format!("{hash}\n{looked_at}\n") }).unwrap();
             }

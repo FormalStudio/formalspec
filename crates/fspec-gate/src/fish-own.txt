@@ -68,6 +68,7 @@ fish_opt
 fish_print_git_action
 fish_print_hg_root
 fish_prompt
+fish_sigtrap_handler
 fish_status_to_signal
 fish_svn_prompt
 fish_title

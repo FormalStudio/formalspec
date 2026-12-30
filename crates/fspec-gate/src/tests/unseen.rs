@@ -625,8 +625,7 @@ fn a_completion_waits_only_for_a_program_of_the_same_package() {
         (fish, "", ".fish", "x"),
         (zsh, "_", "", "#compdef foo\nx"),
         (zsh, "_", "", "#compdef foo foo-cli=foo _foo\nx"),
-        (zsh, "_", "", "#autoload\n"),
-        (zsh, "_", "", "x"),
+        (zsh, "_", "", "#compdef\tfoo\nx"),
     ] {
         let path = |name: &str| format!("{dir}/{before}{name}{behind}");
         assert!(!asked(&path("foo"), says, &["foo", "foo-cli"]), "{path:?}", path = path("foo"));
@@ -648,12 +647,19 @@ fn a_completion_waits_only_for_a_program_of_the_same_package() {
         "#compdef -default-",
         "#compdef -P *",
         "#autoload +X",
+        // The completion of another package can call these by name.
+        "#autoload",
+        "#autoload\nx",
+        "#compdef",
+        "# foo\n#compdef foo",
+        "x",
+        "",
     ] {
         assert!(asked(&format!("{zsh}/_foo"), says, &["foo"]), "{says}");
     }
     assert!(asked(&format!("{zsh}/_foo"), &format!("#compdef foo{}", " ".repeat(5000)), &["foo"]));
     // A program of the same name does not make zsh's own function the package's.
-    for name in ["main_complete", "normal", "files", "gnu_generic"] {
+    for name in ["main_complete", "normal", "files", "gnu_generic", "sd_machines", "systemd", "webbrowser"] {
         assert!(asked(&format!("{zsh}/_{name}"), &format!("#compdef {name}"), &[name]), "{name}");
         assert!(!asked(&format!("{fish}/{name}.fish"), "x", &[name]), "{name}");
     }
@@ -664,7 +670,13 @@ fn a_completion_waits_only_for_a_program_of_the_same_package() {
         (format!("{bash}/until"), "x", "until"),
         (format!("{fish}/string.fish"), "x", "string"),
         (format!("{fish}/man.fish"), "x", "man"),
+        (format!("{fish}/fish_sigtrap_handler.fish"), "x", "fish_sigtrap_handler"),
         (format!("{zsh}/_echo"), "#compdef echo", "echo"),
+        // These are there once a module is loaded.
+        (format!("{bash}/stat"), "x", "stat"),
+        (format!("{bash}/lcut.bash"), "x", "lcut"),
+        (format!("{zsh}/_chmod"), "#compdef chmod", "chmod"),
+        (format!("{zsh}/_zf_rm"), "#compdef zf_rm", "zf_rm"),
         (format!("{zsh}/_foo"), "#compdef foo cd", "cd"),
         // A context of zsh, and what bash loads before there is a command.
         (format!("{zsh}/_foo"), "#compdef foo -default-", "-default-"),
@@ -679,7 +691,7 @@ fn a_completion_waits_only_for_a_program_of_the_same_package() {
         Holds::link(&format!("{zsh}/_foo"), "/etc/a"),
         Holds::hard(&format!("{zsh}/_foo"), &completion.path),
         // zsh splits words at a NUL as well.
-        Holds::file(&format!("{zsh}/_foo"), b"#compdef\0a\n"),
+        Holds::file(&format!("{zsh}/_foo"), b"#compdef foo=\0sudo\n"),
     ] {
         let found = all(&[foo.clone(), program("usr/bin/a", 0o755), completion.clone(), other]).unwrap();
         assert_eq!(found.iter().map(|i| &i.path[1..]).collect::<Vec<_>>(), [format!("{zsh}/_foo")]);

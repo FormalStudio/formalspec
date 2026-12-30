@@ -199,12 +199,13 @@ const PATH: [&str; 4] = ["bin", "bin/core_perl", "bin/site_perl", "bin/vendor_pe
 /// The same for what no package brings. They come before all of [`PATH`].
 const LOCAL: [&str; 2] = ["local/sbin", "local/bin"];
 
-/// Where each shell looks for what completes a command, and the commands it has itself, which it takes before any program.
+/// Where each shell looks for what completes a command, and the commands it has itself, which it takes before any program:
+/// also those it has only once a module is loaded.
 const COMPLETIONS: [(&str, &str); 3] =
     [(BASH, include_str!("bash-own.txt")), (ZSH, include_str!("zsh-own.txt")), (FISH, include_str!("fish-own.txt"))];
 const BASH: &str = "share/bash-completion/completions/";
-/// Its list also has, without the `_` in front, the functions of its completion that are for no command. A file of one of
-/// these names takes the place of zsh's.
+/// Its list also has, without the `_` in front, the functions of its completion that are for no command, and those of
+/// another name than their commands that a completion calls. A file of one of these names takes the place of zsh's.
 const ZSH: &str = "share/zsh/site-functions/";
 const FISH: &str = "share/fish/vendor_completions.d/";
 
@@ -414,28 +415,27 @@ impl<'a> Own<'a> {
     }
 
     /// zsh goes by the first line of the file and not by its name: what commands it completes, or that it is for everything.
+    /// One that names no command is a function that waits for whoever calls it, such as the completion of another package.
     fn completes_in_zsh(&mut self, path: &str, own: &str) -> Result<bool> {
         let Some(first) = self.firsts.get(path).cloned() else { return Ok(false) };
         let mut words = first.split([' ', '\t']).filter(|word| !word.is_empty());
-        match words.next() {
-            Some("#compdef") => {
-                // Each once: a line has room for the same one two thousand times.
-                for word in words.collect::<BTreeSet<_>>() {
-                    let command = word.split('=').next().unwrap_or_default();
-                    // Many name the function too, which is no command.
-                    let runs = match command.strip_prefix('_') {
-                        Some(function) => self.runs(function, own)? && self.unused(command)?,
-                        None => self.runs(command, own)?,
-                    };
-                    if !runs {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            Some("#autoload") => Ok(words.next().is_none()),
-            _ => Ok(true),
+        if words.next() != Some("#compdef") {
+            return Ok(false);
         }
+        // Each once: a line has room for the same one two thousand times.
+        let words: BTreeSet<_> = words.collect();
+        for word in &words {
+            let command = word.split('=').next().unwrap_or_default();
+            // Many name the function too, which is no command.
+            let runs = match command.strip_prefix('_') {
+                Some(function) => self.runs(function, own)? && self.unused(command)?,
+                None => self.runs(command, own)?,
+            };
+            if !runs {
+                return Ok(false);
+            }
+        }
+        Ok(!words.is_empty())
     }
 
     /// [`asked`] for a file that does not wait, with what only the machine can tell.
