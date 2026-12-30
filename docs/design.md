@@ -230,7 +230,8 @@ nothing acts on until somebody starts or reads the file. That its bytes were amo
 the files shown is said and is no pass, since the place decides what a file does.
 Those places are a short list, each with its source, in
 [aur-places.md](aur-places.md): programs in `/usr/bin` under the package's own name
-or one that was shown, their completions, documentation, icons and the like, and
+or at a path that was shown, unless another package has one of that name elsewhere in `PATH`,
+their completions, documentation, icons and the like, and
 the package's own `/usr/lib/<name>`, `/usr/share/<name>` and, when nothing else in
 it acts, `/opt/<name>`. A list of the places
 root does go by missed some in every version of it, and with this one a gap costs a

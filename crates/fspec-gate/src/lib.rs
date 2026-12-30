@@ -88,12 +88,11 @@ pub enum Answer {
 const PACKED: &str = "packed-";
 
 /// Writes `built` anew in `dir` and says whether pacman may have it. `yes` is the [`Unseen::id`] that somebody agreed to:
-/// it holds for the archive that is in `dir` still, or for one that turns out the same, and any other is asked about again.
-/// `dir` has to be of the account that calls this, and nobody else may write there.
+/// it holds for the archive that is in `dir` still when that is the one they were asked about, or for one that turns out the
+/// same, and any other is asked about again. `dir` has to be of the account that calls this, and nobody else may write there.
 pub fn check(built: &Built, shown: &Shown, dir: &Path, machine: &Machine, yes: Option<&str>) -> Result<Answer> {
     let about = fs::symlink_metadata(dir).with_context(|| format!("reading {}", dir.display()))?;
-    // SAFETY: geteuid only returns a number.
-    if !about.is_dir() || about.uid() != unsafe { libc::geteuid() } || about.mode() & 0o022 != 0 {
+    if !about.is_dir() || !closed(&about) {
         bail!("{} is no directory that only this account can write to", dir.display());
     }
     let file = built.file.file_name().and_then(|name| name.to_str()).unwrap_or_default();
@@ -107,21 +106,28 @@ pub fn check(built: &Built, shown: &Shown, dir: &Path, machine: &Machine, yes: O
     }
     let package = (name, version.as_str());
     let to = dir.join(format!("{PACKED}{stem}.pkg.tar.zst"));
-    let judge = || -> Result<Answer> {
-        Ok(match unseen(&to, package, built.build, shown, machine)? {
-            Some(unseen) if yes != Some(unseen.id()?.as_str()) => Answer::Ask(unseen),
-            _ => Answer::Install(to.clone()),
-        })
-    };
-    // Built again it can be another file, and the yes was to this one.
+    let judge = || unseen(&to, package, built.build, shown, machine);
+    let agreed = |unseen: &Unseen| -> Result<bool> { Ok(yes == Some(unseen.id()?.as_str())) };
+    // Built again it can be another file, and the yes was to this one. Only the id says so: an archive of another build has
+    // the same name, and one that asks nothing or can not be judged was never agreed to.
     if yes.is_some()
-        && to.exists()
-        && let Answer::Install(file) = judge()?
+        && fs::symlink_metadata(&to).is_ok_and(|about| about.is_file() && closed(&about))
+        && let Ok(Some(unseen)) = judge()
+        && agreed(&unseen)?
     {
-        return Ok(Answer::Install(file));
+        return Ok(Answer::Install(to));
     }
     pack(built.file, built.owner, package, &to)?;
-    judge()
+    match judge()? {
+        Some(unseen) if !agreed(&unseen)? => Ok(Answer::Ask(unseen)),
+        _ => Ok(Answer::Install(to)),
+    }
+}
+
+/// Whether only the account of this process can write to what `about` is of.
+fn closed(about: &fs::Metadata) -> bool {
+    // SAFETY: geteuid only returns a number.
+    about.uid() == unsafe { libc::geteuid() } && about.mode() & 0o022 == 0
 }
 
 /// Writes the package file `built`, of the package `name` at `version`, anew as `to`.

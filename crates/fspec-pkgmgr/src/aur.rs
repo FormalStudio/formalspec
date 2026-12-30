@@ -169,7 +169,7 @@ fn asked(file: &Path) -> PathBuf {
 /// first, or another second one, and passes again only through the check of today.
 fn passes_as(hash: &str) -> String {
     format!(
-        "{hash}\nwritten by fspec: asked about all but what waits under a name of its own, also when its bytes were shown\n"
+        "{hash}\nwritten by fspec: asked about all but what waits at a path of its own, also when its bytes were shown\n"
     )
 }
 

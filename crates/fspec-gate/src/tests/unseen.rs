@@ -21,7 +21,7 @@ fn all(holds: &[Holds]) -> Result<Vec<Item>, String> {
 
 /// The same for the packages `names` of one build, on a machine where others have `theirs`.
 fn all_of(names: &[&str], theirs: &[&str], holds: &[Holds]) -> Result<Vec<Item>, String> {
-    let shown = [("PKGBUILD", "shown"), ("logo", "\x7fELF\0"), ("empty", ""), ("foo.sh", "/usr/bin/a /bin/b\n")];
+    let shown = [("PKGBUILD", "shown"), ("logo", "\x7fELF\0"), ("empty", ""), ("foo.sh", "/usr/bin/a /usr/bin/b\n")];
     all_shown(&shown, names, theirs, holds)
 }
 
@@ -640,6 +640,7 @@ fn a_completion_waits_only_for_a_program_of_the_same_package() {
     // zsh goes by what the first line says.
     for says in [
         "#compdef foo sudo",
+        "#compdef foo _sudo",
         "#compdef sudo",
         "#compdef sudo=foo",
         "#compdef\tfoo\tsudo",
@@ -652,9 +653,25 @@ fn a_completion_waits_only_for_a_program_of_the_same_package() {
     }
     assert!(asked(&format!("{zsh}/_foo"), &format!("#compdef foo{}", " ".repeat(5000)), &["foo"]));
     // A program of the same name does not make zsh's own function the package's.
-    for name in ["main_complete", "complete", "normal", "files", "gnu_generic", "cd"] {
+    for name in ["main_complete", "normal", "files", "gnu_generic"] {
         assert!(asked(&format!("{zsh}/_{name}"), &format!("#compdef {name}"), &[name]), "{name}");
         assert!(!asked(&format!("{fish}/{name}.fish"), "x", &[name]), "{name}");
+    }
+    // Nor does it make a command of the shell's own that.
+    for (path, says, name) in [
+        (format!("{bash}/history"), "x", "history"),
+        (format!("{bash}/source.bash"), "x", "source"),
+        (format!("{bash}/until"), "x", "until"),
+        (format!("{fish}/string.fish"), "x", "string"),
+        (format!("{fish}/man.fish"), "x", "man"),
+        (format!("{zsh}/_echo"), "#compdef echo", "echo"),
+        (format!("{zsh}/_foo"), "#compdef foo cd", "cd"),
+        // A context of zsh, and what bash loads before there is a command.
+        (format!("{zsh}/_foo"), "#compdef foo -default-", "-default-"),
+        (format!("{bash}/_EmptycmD_"), "x", "_EmptycmD_"),
+    ] {
+        assert!(asked(&path, says, &["foo", name]), "{path}, {says}");
+        assert!(asked(&path, says, &["foo"]) || path.ends_with("_foo"), "{path}");
     }
     let foo = program("usr/bin/foo", 0o755);
     let completion = text(&format!("{zsh}/_a"), "#compdef a");
@@ -667,6 +684,118 @@ fn a_completion_waits_only_for_a_program_of_the_same_package() {
         let found = all(&[foo.clone(), program("usr/bin/a", 0o755), completion.clone(), other]).unwrap();
         assert_eq!(found.iter().map(|i| &i.path[1..]).collect::<Vec<_>>(), [format!("{zsh}/_foo")]);
     }
+}
+
+/// `/usr/bin/sudo` in a PKGBUILD says nothing of a file in a directory of perl, and a shell that completes `sudo` starts
+/// the other one.
+#[test]
+fn a_program_is_known_by_its_path_and_not_by_its_name() {
+    let names = |shown: &str, theirs: &[&str], holds: &[Holds]| -> Vec<String> {
+        let found = all_shown(&[("PKGBUILD", shown)], &["foo"], theirs, holds).unwrap();
+        sorted(found.into_iter().map(|i| i.path[1..].to_string()))
+    };
+    let completions = |name: &str| {
+        [
+            text(&format!("usr/share/bash-completion/completions/{name}"), "x"),
+            text(&format!("usr/share/zsh/site-functions/_{name}"), &format!("#compdef {name}\n")),
+            text(&format!("usr/share/fish/vendor_completions.d/{name}.fish"), "x"),
+        ]
+    };
+    let paths = |holds: &[Holds]| sorted(holds.iter().map(|h| h.path.clone()));
+    for dir in ["core_perl", "site_perl", "vendor_perl"] {
+        let inside = format!("usr/bin/{dir}/sudo");
+        let holds = [&[program(&inside, 0o755)], &completions("sudo")[..]].concat();
+        for theirs in [&["usr/bin/sudo"][..], &[]] {
+            assert_eq!(names("/usr/bin/sudo -v", theirs, &holds), paths(&holds), "{dir}, {theirs:?}");
+        }
+        // Named itself it waits, unless there is another. It is still not the first one of its name in PATH.
+        assert_eq!(names(&format!("$pkgdir/{inside}"), &[], &holds), paths(&holds[1..]));
+        assert_eq!(names(&format!("$pkgdir/{inside}"), &["usr/bin/sudo"], &holds), paths(&holds));
+        // The same the other way around, for the package's own name as well.
+        for name in ["shasum", "foo"] {
+            let holds = [&[program(&format!("usr/bin/{name}"), 0o755)], &completions(name)[..]].concat();
+            assert!(names("/usr/bin/shasum", &[], &holds).is_empty());
+            assert_eq!(names("/usr/bin/shasum", &[&format!("usr/bin/{dir}/{name}")], &holds), paths(&holds));
+            for local in ["usr/local/bin", "usr/local/sbin"] {
+                let found = names("/usr/bin/shasum", &[&format!("{local}/{name}")], &holds);
+                assert_eq!(found, paths(&holds[1..]), "a shell starts the one in {local}");
+            }
+        }
+        // What is behind a link there is in PATH from then on.
+        let link = Holds::link(&format!("usr/bin/{dir}"), "/usr/lib/foo");
+        assert_eq!(names(&format!("/usr/bin/{dir}"), &[], &[link]), [format!("usr/bin/{dir}")]);
+    }
+    // Another package at the same path, such as the variant that this one takes the place of, pacman sees for itself.
+    let holds = [&[program("usr/bin/foo", 0o755)], &completions("foo")[..]].concat();
+    assert!(names("", &["usr/bin/foo"], &holds).is_empty());
+    let found = all_of(&["foo"], &["usr/bin/core_perl/a"], &[program("usr/bin/a", 0o755)]).unwrap();
+    assert!(found[0].why.contains("another directory of PATH"), "{}", found[0].why);
+    let found = found_in_path("usr/bin/vendor_perl");
+    assert!(found.contains("look for programs in a directory"), "{found}");
+
+    let named = |shown: &str| names(shown, &[], &[program("usr/bin/a", 0o755)]).is_empty();
+    for shown in [
+        "/usr/bin/a",
+        "usr/bin/a",
+        "#!/usr/bin/a\n",
+        "x > \"$pkgdir/usr/bin/a\"",
+        "\"$pkgdir\"/usr/bin/a;",
+        "${pkgdir}//usr/bin/a",
+        "Exec=/usr/bin/a %U",
+        "/usr/bin/b:/usr/bin/a",
+    ] {
+        assert!(named(shown), "{shown}");
+    }
+    for shown in [
+        "a",
+        "/usr/bin/",
+        "/usr/sbin/a",
+        "/bin/a",
+        "/sbin/a",
+        "/opt/x/bin/a",
+        "/opt/usr/bin/a",
+        "$srcdir/x/usr/bin/a",
+        "$x-1/usr/bin/a",
+        "x$/opt/usr/bin/a",
+        "../usr/bin/a",
+        "/usr/local/bin/a",
+        "/usr/bin/vendor_perl/a",
+        "/usr/bin/a/b",
+        "/usr/bin/ab",
+        "/usr/bin/a$x",
+        "/usr/bin/a{b,c}",
+        "/usr/bin/a*",
+        "/usr/bin/a\u{e9}",
+    ] {
+        assert!(!named(shown), "{shown}");
+    }
+}
+
+fn sorted(paths: impl Iterator<Item = String>) -> Vec<String> {
+    paths.collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+}
+
+fn found_in_path(path: &str) -> String {
+    found(Holds::link(path, "/usr/lib/foo")).unwrap().unwrap().why
+}
+
+/// A file or a word can stand for a second command, which is another program.
+#[test]
+fn a_completion_of_two_names_is_asked_about_when_one_is_of_somebody_else() {
+    let foo = program("usr/bin/foo", 0o755);
+    for (path, says, other) in [
+        ("usr/share/bash-completion/completions/foo.bash", "x", "foo.bash"),
+        ("usr/share/zsh/site-functions/_foo", "#compdef foo _foo", "_foo"),
+    ] {
+        let holds = [foo.clone(), text(path, says)];
+        assert_eq!(all(&holds), Ok(vec![]), "{path}");
+        for dir in ["usr/bin", "usr/bin/vendor_perl", "usr/local/bin"] {
+            let found = all_of(&["foo"], &[&format!("{dir}/{other}")], &holds).unwrap();
+            assert_eq!(found.iter().map(|i| &i.path[1..]).collect::<Vec<_>>(), [path], "{dir}");
+        }
+    }
+    let sudo = [program("usr/bin/foo.bash", 0o755), text("usr/share/bash-completion/completions/foo.bash", "x")];
+    assert_eq!(all(&sudo).unwrap().len(), 1, "bash loads it for foo, which the package does not have");
 }
 
 /// The first lines are kept until the package was read once.

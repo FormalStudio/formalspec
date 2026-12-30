@@ -183,7 +183,7 @@ apply to them.
   older fspec built has no record of it: fspec says so and leaves it out, and the next `fspec apply`
   compares it and installs it again.
 - **What else the build made is asked about too**, unless nothing acts on it until you start or read it.
-  Programs in `/usr/bin` that carry the package's name or that its files name, their completions,
+  Programs in `/usr/bin` that carry the package's name or whose path its files name, their completions,
   libraries and data in the package's own `/usr/lib/<name>` and `/usr/share/<name>`, documentation,
   icons, fonts and menu entries install without a question. So does `/opt/<name>`, when the package has
   no install script and nothing else that acts. A service, a hook, a file in `/etc`, a library in

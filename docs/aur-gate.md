@@ -46,15 +46,42 @@ the text was in one of the `Shown` files. It goes through serde, so it can be se
 
 `Unseen::id()` is a sha256 over all of it. A caller sends the items to the side that has the user, and gets the id back.
 That side computes the id from the items it showed and does not pass on one it was told. With `yes`, `check` first judges
-the archive that is still in `dir`, and otherwise writes it anew from `Built::file`. Either way it goes on only when the
-id is that of what it finds now. Another build, another file, or a machine on which another package has come to own a
+the archive that is still in `dir`, and takes it only when its id is the yes. Otherwise it writes the archive anew from
+`Built::file` and judges that. Another build, another file, or a machine on which another package has come to own a
 directory gives `Ask` again. So the question and the install can be in one process or in two.
+
+## What lies in `dir`
+
+pacman gets an archive that was made from the `Built::file` of this call, or the one whose question the yes of this call
+answers. Nothing else that lies in `dir` is taken, whatever its name is. "Left" is a file there under the name of this
+package's archive, from any build before:
+
+| Left in `dir` | `yes` | What is judged | What `check` answers |
+| --- | --- | --- | --- |
+| Nothing | None | The build of now | `Install` of it when it asks nothing, or `Ask` |
+| Nothing | Its id | The build of now | `Install` of it |
+| Nothing | Another id | The build of now | `Install` of it when it asks nothing, or `Ask` |
+| Anything | None | The build of now, which takes the place of what was left | As with nothing left |
+| An archive that asks, with the id of the yes | Its id | What was left. `Built::file` is not opened and can be gone or another build | `Install` of what was left |
+| An archive that asks, with another id | Any | What was left, then the build of now in its place | As with nothing left |
+| An archive that asks nothing | Any | What was left, then the build of now in its place | As with nothing left |
+| What can not be judged: half an archive, one with an install script that was not shown | Any | The same | As with nothing left |
+| A link, or a file that others can write to | Any | The build of now, which takes its place | As with nothing left |
+
+When the build of now can not be read or is refused, that is an error, also when something was left. The test for the first
+eight is `what_lies_in_the_directory_is_only_taken_for_the_yes_to_it` in
+[helper.rs](../crates/fspec-gate/tests/helper.rs): six kinds of what is left, four of a yes and three of a build, each with
+each. The last row is at its end.
+
+The name says nothing about the build, and it need not: the id has the sha256 of the archive in it. With a hash of the
+build in the name, the archive that somebody said yes to could not be found any more once the build had changed. As every
+call writes to the same name, only the last answer for a package counts, and an `Install` from before an `Ask` does not.
 
 [helper.rs](../crates/fspec-gate/tests/helper.rs) calls it this way.
 
 ## Rules for a caller
 
-- Give pacman the path in `Answer::Install` and no other file, and nothing that `Ask` was the answer to.
+- Give pacman the path in the last `Answer::Install` and no other file, and nothing that `Ask` was the answer to since.
 - Check every package of a transaction before the first is installed. pacman takes them in one `-U`.
 - Show an item's `path`, `link` and `text` with control characters spelled out. A package chooses them.
 - Dependencies from the AUR are built packages as well. Each goes through `check` with the files of its own commit.

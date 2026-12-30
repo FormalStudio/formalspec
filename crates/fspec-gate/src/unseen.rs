@@ -513,7 +513,7 @@ impl Reader<'_> {
                 n => hash.update(&rest[..n]),
             }
         }
-        let (asked, tree) = places::asked(&path);
+        let (asked, tree) = if waits { places::asked(&path) } else { self.own.asked(&path)? };
         let why = place.map(|(_, why)| why).or((!waits).then_some(asked));
         let whys: Vec<&str> = why.into_iter().chain(right).chain(open.then_some(LOOSE)).collect();
         let tree = tree.filter(|_| place.is_none() && right.is_none());

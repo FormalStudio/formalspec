@@ -194,19 +194,19 @@ const HELPERS: [&str; 34] = [
     "vdo",
     "weak-modules",
 ];
-/// Directories under `usr` that are in `PATH`.
+/// Directories under `usr` that are in `PATH`. A login shell has those of perl behind the first one.
 const PATH: [&str; 4] = ["bin", "bin/core_perl", "bin/site_perl", "bin/vendor_perl"];
+/// The same for what no package brings. They come before all of [`PATH`].
+const LOCAL: [&str; 2] = ["local/sbin", "local/bin"];
 
-/// Where each shell looks for what completes a command, and what stands around the name of the command there.
-const COMPLETIONS: [(&str, &[&str], &[&str]); 3] = [
-    ("share/bash-completion/completions/", &[""], &["", ".bash"]),
-    (ZSH, &["_"], &[""]),
-    ("share/fish/vendor_completions.d/", &[""], &[".fish"]),
-];
+/// Where each shell looks for what completes a command, and the commands it has itself, which it takes before any program.
+const COMPLETIONS: [(&str, &str); 3] =
+    [(BASH, include_str!("bash-own.txt")), (ZSH, include_str!("zsh-own.txt")), (FISH, include_str!("fish-own.txt"))];
+const BASH: &str = "share/bash-completion/completions/";
+/// Its list also has, without the `_` in front, the functions of its completion that are for no command. A file of one of
+/// these names takes the place of zsh's.
 const ZSH: &str = "share/zsh/site-functions/";
-/// What zsh has of its own beside the completions of commands, its builtins included, without the `_` in front. A file of
-/// one of these names takes the place of zsh's.
-const ZSH_OWN: &str = include_str!("zsh-own.txt");
+const FISH: &str = "share/fish/vendor_completions.d/";
 
 /// What the AUR's guidelines put behind the name of the software for a package of upstream's binaries or of its repository.
 const VARIANTS: [&str; 8] = ["-bin", "-git", "-svn", "-hg", "-bzr", "-cvs", "-darcs", "-fossil"];
@@ -227,13 +227,13 @@ pub(crate) struct Own<'a> {
     names: Vec<String>,
     /// The one there is, or `None` where another package of the build can have what acts on something in this one.
     only: Option<&'a str>,
-    /// The programs that were named, by their path, in what was shown.
+    /// The paths of programs in what was shown.
     named: BTreeSet<String>,
     /// Whether a path is on this machine and of other packages than these. With a slash behind it: whether anything in that
     /// directory is.
     theirs: &'a dyn Fn(&str) -> Result<bool>,
     asked: BTreeMap<String, bool>,
-    /// The programs in the package that is looked at.
+    /// The programs that the package that is looked at has in `usr/bin` itself.
     programs: BTreeSet<String>,
     /// The first lines of its completions of zsh.
     firsts: BTreeMap<String, String>,
@@ -250,20 +250,39 @@ fn software(name: &str) -> &str {
     name
 }
 
-/// The names behind each `bin/` in `text`.
-fn named(text: &str) -> impl Iterator<Item = String> {
-    let part = |c: char| c.is_ascii_alphanumeric() || "@._+-".contains(c);
-    let names = text.match_indices("bin/").map(move |(at, bin)| {
-        let rest = &text[at + bin.len()..];
-        rest[..rest.find(|c| !part(c)).unwrap_or(rest.len())].to_string()
-    });
-    names.filter(|name| !name.is_empty())
+/// The paths in `text` of what is in `usr/bin` or below it. A variable may stand in front, as in `$pkgdir/usr/bin/a`, and
+/// no other directory: `/opt/usr/bin/a` and `/usr/sbin/a` are other files.
+fn named(text: &str) -> Vec<String> {
+    let part = |c: char| c.is_ascii_alphanumeric() || "@._+-/".contains(c);
+    let (mut paths, mut before) = (Vec::new(), None);
+    for piece in text.split_inclusive(|c| !part(c)) {
+        let word = piece.trim_end_matches(|c| !part(c));
+        let behind = piece[word.len()..].chars().next();
+        let variable = |name: &str| before == Some('$') && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        let path = match word.split_once('/') {
+            Some((name, path)) if variable(name) => path,
+            _ => word,
+        };
+        let path = path.trim_start_matches('/');
+        // With `$`, `{` or `*` behind it the name goes on.
+        let ends = behind.is_none_or(|c| c.is_ascii_whitespace() || "\"'`;,:)]}|&<>=\\".contains(c));
+        if ends && path.starts_with("usr/bin/") {
+            paths.push(path.to_string());
+        }
+        before = behind;
+    }
+    paths
 }
 
 /// The file in `PATH` that `rest`, a path under `usr`, is.
 pub(crate) fn program(rest: &str) -> Option<&str> {
     let (dir, name) = rest.rsplit_once('/')?;
     PATH.contains(&dir).then_some(name)
+}
+
+/// Whether `name` is that of a directory of [`PATH`] in `usr/bin`. A link in its place adds all that is behind it.
+fn searched(name: &str) -> bool {
+    PATH.iter().any(|dir| dir.strip_prefix("bin/") == Some(name))
 }
 
 /// Whether [`Member::first`] is what a shell goes by for `path`.
@@ -300,7 +319,8 @@ impl<'a> Own<'a> {
     /// Takes in all that is in the package, before anything is asked about one of its files.
     pub fn look(&mut self, members: Vec<Member>) -> Result<()> {
         let files = || members.iter().filter(|m| !m.dir);
-        let program = |m: &Member| m.path.strip_prefix("usr/").and_then(program).map(str::to_string);
+        let program =
+            |m: &Member| m.path.strip_prefix("usr/bin/").filter(|name| !name.contains('/')).map(str::to_string);
         self.programs = files().filter_map(program).collect();
         self.firsts = files().filter_map(|m| Some((m.path.clone(), m.first.clone()?))).collect();
         self.quiet = true;
@@ -329,43 +349,106 @@ impl<'a> Own<'a> {
         self.names.iter().filter_map(rest).any(|rest| rest.is_empty() || rest.starts_with(['-', '_', '.']))
     }
 
-    /// Whether a file waits in `PATH` until somebody starts it. Under a name that nobody was told of it can be what a
-    /// program of root's looks for and has done without so far.
-    fn starts(&self, name: &str) -> bool {
-        name.is_empty() || !helps(name) && (self.tied(name) || self.named.contains(name))
+    /// Whether the program `name` at `path` waits until somebody starts it. Under a name that nobody was told of it can be
+    /// what a program of root's looks for and has done without so far.
+    fn starts(&mut self, path: &str, name: &str) -> Result<bool> {
+        if name.is_empty() {
+            return Ok(true);
+        }
+        let told = !helps(name) && !searched(name) && (self.tied(name) || self.named.contains(path));
+        Ok(told && !self.doubles(path, name)?)
+    }
+
+    /// Whether somebody else has a program `name` in another directory of `PATH` than the one at `path`. A shell starts
+    /// one of the two for that name, and completes both with what it finds for one.
+    fn doubles(&mut self, path: &str, name: &str) -> Result<bool> {
+        self.elsewhere(PATH.iter().map(|dir| format!("usr/{dir}/{name}")).filter(|other| other != path))
+    }
+
+    fn elsewhere(&mut self, paths: impl Iterator<Item = String>) -> Result<bool> {
+        for path in paths {
+            if !self.free(&path)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `command` is a program of this package for a shell that has the commands `own` itself.
+    fn runs(&mut self, command: &str, own: &str) -> Result<bool> {
+        // Those are contexts of the shell, or what it completes when there is no command yet.
+        let name = !command.starts_with(['-', '_']) && self.programs.contains(command);
+        if !name || own.lines().any(|own| own == command) {
+            return Ok(false);
+        }
+        let local = self.elsewhere(LOCAL.iter().map(|dir| format!("usr/{dir}/{command}")))?;
+        Ok(!local && !self.doubles(&format!("usr/bin/{command}"), command)?)
+    }
+
+    /// Whether nobody else has a program `command`.
+    fn unused(&mut self, command: &str) -> Result<bool> {
+        Ok(!self.elsewhere(PATH.iter().chain(&LOCAL).map(|dir| format!("usr/{dir}/{command}")))?)
     }
 
     /// Whether `rest`, a path under `usr`, completes a program of this package and nothing else. `None` for what is in no
     /// directory of completions.
-    fn completes(&self, rest: &str) -> Option<bool> {
-        let (dir, before, behind) = COMPLETIONS.iter().find(|(dir, ..)| rest.starts_with(dir))?;
+    fn completes(&mut self, rest: &str) -> Result<Option<bool>> {
+        let Some((dir, own)) = COMPLETIONS.iter().find(|(dir, _)| rest.starts_with(dir)) else { return Ok(None) };
         let name = &rest[dir.len()..];
         if name.is_empty() {
-            return Some(true);
+            return Ok(Some(true));
         }
-        let commands = before.iter().flat_map(|b| behind.iter().map(move |e| (b, e)));
-        let mut commands = commands.filter_map(|(b, e)| name.strip_prefix(b)?.strip_suffix(e));
-        Some(commands.any(|name| match *dir == ZSH {
-            true => self.completes_in_zsh(name, &format!("usr/{rest}")),
-            false => self.programs.contains(name),
+        let command = match *dir {
+            BASH => Some(name.strip_suffix(".bash").unwrap_or(name)),
+            FISH => name.strip_suffix(".fish"),
+            _ => name.strip_prefix('_'),
+        };
+        let Some(command) = command else { return Ok(Some(false)) };
+        Ok(Some(match *dir {
+            _ if !self.runs(command, own)? => false,
+            // bash loads `a.bash` for the command `a`, and for one that is called `a.bash`.
+            BASH => name == command || self.unused(name)?,
+            ZSH => self.completes_in_zsh(&format!("usr/{rest}"), own)?,
+            _ => true,
         }))
     }
 
     /// zsh goes by the first line of the file and not by its name: what commands it completes, or that it is for everything.
-    fn completes_in_zsh(&self, name: &str, path: &str) -> bool {
-        let Some(first) = self.firsts.get(path) else { return false };
-        if !self.programs.contains(name) || ZSH_OWN.lines().any(|own| own == name) {
-            return false;
-        }
+    fn completes_in_zsh(&mut self, path: &str, own: &str) -> Result<bool> {
+        let Some(first) = self.firsts.get(path).cloned() else { return Ok(false) };
         let mut words = first.split([' ', '\t']).filter(|word| !word.is_empty());
         match words.next() {
-            Some("#compdef") => words.all(|word| {
-                let command = word.split('=').next().unwrap_or_default();
-                self.programs.contains(command.strip_prefix('_').unwrap_or(command))
-            }),
-            Some("#autoload") => words.next().is_none(),
-            _ => true,
+            Some("#compdef") => {
+                // Each once: a line has room for the same one two thousand times.
+                for word in words.collect::<BTreeSet<_>>() {
+                    let command = word.split('=').next().unwrap_or_default();
+                    // Many name the function too, which is no command.
+                    let runs = match command.strip_prefix('_') {
+                        Some(function) => self.runs(function, own)? && self.unused(command)?,
+                        None => self.runs(command, own)?,
+                    };
+                    if !runs {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Some("#autoload") => Ok(words.next().is_none()),
+            _ => Ok(true),
         }
+    }
+
+    /// [`asked`] for a file that does not wait, with what only the machine can tell.
+    pub fn asked<'p>(&mut self, path: &'p str) -> Result<(&'static str, Option<&'p str>)> {
+        let name = path.strip_prefix("usr/").and_then(program).filter(|name| !name.is_empty());
+        let (why, tree) = asked(path);
+        if let Some(name) = name
+            && why == PROGRAM
+            && self.doubles(path, name)?
+        {
+            return Ok((DOUBLE, None));
+        }
+        Ok((why, tree))
     }
 
     /// The package's directory in `opt` that `path` is in, when it is that of a package of just this name.
@@ -393,9 +476,9 @@ impl<'a> Own<'a> {
         }
         let Some(rest) = path.strip_prefix("usr/") else { return Ok(false) };
         if let Some(name) = program(rest) {
-            return Ok(self.starts(name));
+            return self.starts(path, name);
         }
-        if let Some(completes) = self.completes(rest) {
+        if let Some(completes) = self.completes(rest)? {
             return Ok(completes);
         }
         let waits = |dir: &str| rest.strip_prefix(dir).is_some_and(|r| r.starts_with('/'));
@@ -474,6 +557,9 @@ const PACMAN: &str = "pacman or makepkg reads it";
 const HELPER: &str = "programs of root's start one of this name by themselves when there is one";
 const PROGRAM: &str =
     "none of the files you were shown names it, and whatever looks for a program of this name finds it";
+const DOUBLE: &str =
+    "another package has a program of this name in another directory of PATH, and a shell starts one of them for it";
+const SEARCHED: &str = "shells look for programs in a directory of this name";
 const COMPLETION: &str = "shells load it when somebody completes a command, also those of root";
 const TRUST: &str = "programs trust or load what it names, also as root";
 
@@ -585,10 +671,11 @@ pub(crate) fn asked(path: &str) -> (&'static str, Option<&str>) {
     if let Some(rest) = path.strip_prefix("usr/") {
         match program(rest) {
             Some(name) if helps(name) => return (HELPER, None),
+            Some(name) if searched(name) => return (SEARCHED, None),
             Some("") | None => {}
             Some(_) => return (PROGRAM, Some("usr/bin/")),
         }
-        if let Some((dir, ..)) = COMPLETIONS.iter().find(|(dir, ..)| rest.starts_with(dir)) {
+        if let Some((dir, _)) = COMPLETIONS.iter().find(|(dir, _)| rest.starts_with(dir)) {
             return (COMPLETION, Some(&path[.."usr/".len() + dir.len()]));
         }
     }

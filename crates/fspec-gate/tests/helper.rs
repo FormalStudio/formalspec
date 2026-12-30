@@ -129,6 +129,83 @@ fn a_yes_holds_for_what_was_asked_about_and_for_nothing_else() {
     assert_eq!(installed(h.check(&made, Some(&yes))), file);
 }
 
+/// The table in `docs/aur-gate.md`: pacman gets what was built now, or the one archive that the yes is to.
+#[test]
+fn what_lies_in_the_directory_is_only_taken_for_the_yes_to_it() {
+    let h = Helper::new();
+    let unit = |says: &str| [program("usr/bin/foo", 0o755), text("usr/lib/systemd/system/foo.service", says)];
+    let made = h.at("made/foo-1.0-1-x86_64.pkg.tar");
+    let kept = h.at("kept/packed-foo-1.0-1-x86_64.pkg.tar.zst");
+    // What a build is once it is written anew, and what is asked about it.
+    let of = |holds: &[Holds]| {
+        h.build(holds);
+        let unseen = match h.check(&made, None).unwrap() {
+            Answer::Ask(unseen) => Some(unseen),
+            Answer::Install(_) => None,
+        };
+        let archive = fs::read(&kept).unwrap();
+        fs::remove_file(&kept).unwrap();
+        (archive, unseen)
+    };
+    let quiet = [program("usr/bin/foo", 0o700)];
+    let (other_quiet, none) = of(&[program("usr/bin/foo", 0o755)]);
+    let (new_quiet, none_either) = of(&quiet);
+    assert!(none.is_none() && none_either.is_none() && other_quiet != new_quiet);
+    let (old, old_unseen) = of(&unit("old"));
+    let (new, new_unseen) = of(&unit("new"));
+    let (old_unseen, new_unseen) = (old_unseen.unwrap(), new_unseen.unwrap());
+    let (yes_old, yes_new) = (old_unseen.id().unwrap(), new_unseen.id().unwrap());
+    let refused = of(&unit("x")).0[..40].to_vec();
+
+    let leftovers = [None, Some(&other_quiet), Some(&old), Some(&refused), Some(&new), Some(&new_quiet)];
+    for (at, left) in leftovers.into_iter().enumerate() {
+        for yes in [None, Some("sha256-of another"), Some(yes_old.as_str()), Some(yes_new.as_str())] {
+            let put = || match left {
+                Some(left) => fs::write(&kept, left).unwrap(),
+                None => drop(fs::remove_file(&kept)),
+            };
+            let of_the_yes = left == Some(&old) && yes == Some(&yes_old);
+            let got = |holds: &[Holds]| {
+                h.build(holds);
+                put();
+                let answer = h.check(&made, yes).unwrap();
+                (answer, fs::read(&kept).unwrap())
+            };
+            let what = format!("leftover {at}, {yes:?}");
+            match got(&quiet) {
+                (Answer::Install(file), bytes) => {
+                    let left_agreed = of_the_yes || (left == Some(&new) && yes == Some(&yes_new));
+                    let want = if left_agreed { left.unwrap() } else { &new_quiet };
+                    assert!(file == kept && bytes == *want, "{what}");
+                }
+                (Answer::Ask(unseen), _) => panic!("{what}: {unseen:?}"),
+            }
+            match got(&unit("new")) {
+                (Answer::Install(_), bytes) if of_the_yes => assert!(bytes == old, "{what}"),
+                (Answer::Install(_), bytes) => assert!(yes == Some(&yes_new) && bytes == new, "{what}"),
+                (Answer::Ask(unseen), bytes) => {
+                    assert!(yes != Some(&yes_new) && unseen == new_unseen && bytes == new, "{what}");
+                }
+            }
+            // Without a build of now only the yes to what is there is good for something.
+            fs::remove_file(&made).unwrap();
+            put();
+            let agreed = of_the_yes || (left == Some(&new) && yes == Some(&yes_new));
+            assert_eq!(h.check(&made, yes).is_ok(), agreed, "{what}");
+        }
+    }
+    // Others can change this one behind the answer, and the last is somewhere else.
+    h.build(&unit("new"));
+    fs::write(&kept, &old).unwrap();
+    fs::set_permissions(&kept, fs::Permissions::from_mode(0o666)).unwrap();
+    assert_eq!(asked(h.check(&made, Some(&yes_old))), new_unseen);
+    fs::write(h.at("made/old"), &old).unwrap();
+    fs::remove_file(&kept).unwrap();
+    symlink(h.at("made/old"), &kept).unwrap();
+    assert_eq!(asked(h.check(&made, Some(&yes_old))), new_unseen);
+    assert!(kept.symlink_metadata().unwrap().is_file() && fs::read(h.at("made/old")).unwrap() == old);
+}
+
 #[test]
 fn only_a_package_file_of_who_asks_is_read() {
     let h = Helper::new();

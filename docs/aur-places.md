@@ -42,8 +42,18 @@ Programs that run as root look for others by name and do without them when they 
 has it started from then on. Two rules keep that from happening unasked.
 
 A program passes only when its name is that of the package, or that with `-`, `_` or `.` and more behind it, in any case,
-or when a file you read has it behind a `bin/`. Any other name was not told to anybody, and is asked about. `git foo`
+or when a file you read has its path. Any other name was not told to anybody, and is asked about. `git foo`
 starts `git-foo`, so a package `foo` with an unnamed `git-foo` asks, and one called `git-foo` does not.
+
+It is the whole path that counts: `/usr/bin/<program>` for one there, and `/usr/bin/vendor_perl/<program>` for one in that
+directory. A variable may stand in front, as in `$pkgdir/usr/bin/foo`. `/usr/sbin/foo`, `/opt/x/bin/foo` and
+`$srcdir/x/usr/bin/foo` are other files and say nothing of it, and neither does `/usr/bin/foo$x`, where the name goes on.
+
+A program is asked about under any name, that of the package included, when another package or somebody by hand has one of
+that name in another of the four directories. `/etc/profile.d/perlbin.sh` puts those of perl behind `/usr/bin` in `PATH`,
+so a `/usr/bin/shasum` is started in place of perl's own in `core_perl`, and a `vendor_perl/sudo` waits until `sudo` is
+removed. `core_perl`, `site_perl` and `vendor_perl` are no names for a program: a link in the place of one puts all that is
+behind it in `PATH`.
 
 These are asked about in any package and also when they were named, since nobody has to choose them (`HELPERS`):
 
@@ -66,13 +76,27 @@ installed. More than eight unnamed programs are one question; a helper is always
 
 ### Completions
 
-Root's shell loads a completion too, so one passes only for a program that the same package has in `/usr/bin`. For bash
-and fish the name of the file decides. zsh goes by the first line instead: `compinit` reads `#compdef` and the commands
-behind it, or an option or a context such as `-default-` that stands for much more. So each word there has to be such a
-program as well, or `#autoload` has to stand alone. A link, or a first line that is not text or longer than 4 KiB, is
-asked about. zsh looks in `site-functions` before its own directories, so names of its completion system and builtins
-(`_main_complete`, `_complete`, `_normal`, `_files`) are asked about in every package:
-[zsh-own.txt](../crates/fspec-gate/src/zsh-own.txt), from `Completion/Base`, `Completion/Zsh` and the `Type` and `Utility`
+Root's shell loads a completion too, and by the name of the command alone. So one passes only for a command that is this
+package's when somebody types its name:
+
+- The package has it in `/usr/bin` itself. One in a directory of perl stands behind `/usr/bin` in `PATH`, so the command can
+  be another package's by then.
+- Nobody else has one of that name in the directories of perl, `/usr/local/bin` or `/usr/local/sbin`.
+- The shell has no command of its own of that name, which it takes before any program: a builtin, a reserved word or, in
+  fish, a function. The lists are [bash-own.txt](../crates/fspec-gate/src/bash-own.txt),
+  [fish-own.txt](../crates/fspec-gate/src/fish-own.txt) and [zsh-own.txt](../crates/fspec-gate/src/zsh-own.txt), from
+  `compgen -b` and `-k` in bash 5.3, `builtin -n` and `functions -an` in fish 4.10, and `$builtins` and `$reswords` with
+  all modules of zsh 5.9.3.
+- It does not start with `-` or `_`. Those are contexts, such as `-default-` in zsh, or `_EmptycmD_`, which bash-completion
+  loads when there is no command yet.
+
+For bash and fish the name of the file decides. bash loads `foo.bash` for `foo` and for a command `foo.bash`, so the first
+has to be the package's and the second nobody else's. zsh goes by the first line instead: `compinit` reads `#compdef` and
+the commands behind it, or an option or a context that stands for much more. So each word there has to be such a command as
+well, or `#autoload` has to stand alone. `_foo` among them passes for `foo` when nobody else has a program `_foo`. A link,
+or a first line that is not text or longer than 4 KiB, is asked about. zsh looks in `site-functions` before its own
+directories, so names of its completion system (`_main_complete`, `_complete`, `_normal`, `_files`) are asked about in
+every package. They are in the list of zsh as well, from `Completion/Base`, `Completion/Zsh` and the `Type` and `Utility`
 directories of zsh 5.9, and every function there that starts with a bare `#autoload`.
 
 ### /opt
@@ -155,6 +179,9 @@ that needs more than 32 MiB of this is refused.
   that a service you have looks for and is not in the table above, is found once it is there. The same goes for a module
   some program imports when it exists.
 - **Completions of the package's own commands**, which run in the shell of whoever presses Tab behind them, root included.
+- **What comes later or from elsewhere under the same name**: a package installed after this one, or in the same run, with a
+  program of that name in another directory of `PATH`, and a directory that something else adds to `PATH`, such as
+  `/usr/lib/jvm/default/bin`.
 - **What was in `/opt/<name>` or refers to it from elsewhere**: a unit you wrote yourself, or one of another package, that
   starts something there.
 - **Data with a fault in what reads it**, such as a font or an icon made to break the program that draws it.
