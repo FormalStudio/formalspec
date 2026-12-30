@@ -795,7 +795,10 @@ npm packages are the registry tarball. One without runtime `dependencies` is
 unpacked and its `bin` linked; one with dependencies is installed with
 `npm install --omit=dev --prefix <dir>`, so the host needs npm on PATH. On a
 Mac that has none there, the newest Homebrew `node@N` keg supplies it, since
-Homebrew links nothing of a versioned formula. On a Mac without `brew_user`,
+Homebrew links nothing of a versioned formula. Failing both, a store package
+named `node` supplies it (`/opt/fspec/current/pkgs/node`, its `bin` at the top
+or one directory down): a host can take an upstream Node release without
+linking `node` and `npm` onto everyone's PATH. On a Mac without `brew_user`,
 Homebrew installs in the user scope, after the store: a package new to the Mac
 that needs an npm or oras Homebrew has not installed yet is deferred, and the
 next apply installs it.

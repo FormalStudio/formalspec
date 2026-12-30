@@ -407,7 +407,7 @@ impl Backend for StoreBackend {
             let tool = oras(cx, ops, staging)?;
             let waits = match origin {
                 Origin::Oci { .. } => tool.is_none(),
-                _ => missing_tool(p, origin, &search_path(), npm::BREW).is_some(),
+                _ => missing_tool(p, origin, &search_path(), npm::NODE_HOMES).is_some(),
             };
             if waits {
                 return Ok(());
@@ -569,7 +569,7 @@ fn awaited_tool(cx: &Cx, op: &Op, p: &Pkg) -> Option<&'static str> {
         return None;
     }
     let origin = target(cx, p).ok()?.origin;
-    missing_tool(p, &origin, &search_path(), npm::BREW)
+    missing_tool(p, &origin, &search_path(), npm::NODE_HOMES)
 }
 
 /// A disk image mounts through hdiutil; everything else unpacks in process.
