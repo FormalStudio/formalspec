@@ -505,9 +505,9 @@ fspec app review aur:<name> [--host <h>] [--file <path>] [--for machine|user] [-
         {
           "approve": "sha256-77d0...", "package": "foo", "version": "2.0-1", "file": "aur-packed-9f2c...-foo-2.0-1-x86_64.pkg.tar.zst", "hash": "sha256-1b3e...",
           "items": [
-            {"path": "/usr/share/libalpm/hooks/foo.hook", "why": "pacman runs what it says as root, ...", "mode": "0644", "owner": "root:root (0:0)", "size": 131, "sha256": "aa10...", "link": null, "text": "[Trigger]\n...", "files": null},
-            {"path": "/usr/bin/foo", "why": "runs with the rights of its owner, ...", "mode": "4755", "owner": "root:root (0:0)", "size": 40120, "sha256": "c2f4...", "link": null, "text": null, "files": null},
-            {"path": "/opt/foo/", "why": "fspec does not know that nothing acts on it by itself", "mode": "0755", "owner": "root:root (0:0)", "size": 98304211, "sha256": "e71d...", "link": null, "text": "0755 root:root (0:0)   40120 /opt/foo/foo\n...", "files": 245}
+            {"path": "/usr/share/libalpm/hooks/foo.hook", "why": "pacman runs what it says as root, ...", "mode": "0644", "owner": "root:root (0:0)", "size": 131, "sha256": "aa10...", "link": null, "text": "[Trigger]\n...", "files": null, "shown": false},
+            {"path": "/usr/bin/foo", "why": "runs with the rights of its owner, ...", "mode": "4755", "owner": "root:root (0:0)", "size": 40120, "sha256": "c2f4...", "link": null, "text": null, "files": null, "shown": false},
+            {"path": "/opt/foo/", "why": "fspec does not know that nothing acts on it by itself", "mode": "0755", "owner": "root:root (0:0)", "size": 98304211, "sha256": "e71d...", "link": null, "text": "0755 root:root (0:0)   40120 /opt/foo/foo\n...", "files": 245, "shown": false}
           ]
         }
       ]
@@ -526,7 +526,7 @@ fspec app review aur:<name> [--host <h>] [--file <path>] [--for machine|user] [-
 | `on` | The kinds of host in the spec that build this package, by the keys `fspec.lock` has them under |
 | `rev`, `was` | The AUR git commit, and the one `fspec.lock` has, or `null` |
 | `files` | Every file of that commit, `PKGBUILD` first, then `.install` files, `.SRCINFO` last. `text` is `null` for a file that is not text (it has a NUL or is not UTF-8): show its `size` in bytes and its `sha256` in hex instead, which every file has. `was` is the text at the locked commit, for a diff, and `was_sha256` the hash there, `null` for a file that is new. A link to another file of the commit is that file's text, and the build gets a copy; one that leads anywhere else fails the review |
-| `built` | What this machine built from these files that was not one of them and is outside [the places nothing acts on](aur-places.md), per built package. Empty before a build, for another `--host`, and once it was agreed to. `approve` is what `--approve-built` takes. An item is a text (`text`), a link (`link` is where it leads, with what the package has there in `text` when that is text), many files of one directory (`files` is how many, `path` ends in `/`, `text` is a list of them, `size` and `sha256` are over all of them), or none of these: show its `size` and `sha256`. An empty directory has a `path` that ends in `/` and no `files`. `why`, `mode` and `owner` are for the user to read |
+| `built` | What this machine built from these files that is outside [the places nothing acts on](aur-places.md), per built package. Empty before a build, for another `--host`, and once it was agreed to. `approve` is what `--approve-built` takes. An item is a text (`text`), a link (`link` is where it leads, with what the package has there in `text` when that is text), many files of one directory (`files` is how many, `path` ends in `/`, `text` is a list of them, `size` and `sha256` are over all of them), or none of these: show its `size` and `sha256`. An empty directory has a `path` that ends in `/` and no `files`. `shown` is `true` when its text is that of one of the `files`, so only its place is new. `why`, `mode` and `owner` are for the user to read |
 | `repo` | What the builds need from the distribution's own repos, as the PKGBUILD writes it (below). On a package it is what that build needs, beside `packages` it is all of it |
 
 A need in `repo` is `<name>` or `<name><op><version>`, with `=`, `==`, `>=`, `<=`, `>` or `<` for `<op>`, as
@@ -551,7 +551,7 @@ the build, with nothing installed, when the package has an install script that i
 root would go by that nobody can be shown or that others than root can change, or anything in its archive that fspec
 does not know.
 
-It fails too, with `code` `built`, when the build made something else that can act before anybody starts it: a
+It fails too, with `code` `built`, when the build made something that can act before anybody starts it, also from one of the `files`: a
 pacman hook, a systemd unit, a setuid program, or any file outside [the places nothing acts on](aur-places.md). The package stays in the cache.
 Ask for the review again, show the `built` of every package, and after a yes repeat the install or update with
 `--approve <review>` and one `--approve-built <approve>` for each. It names that one package file and everything in

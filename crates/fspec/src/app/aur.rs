@@ -45,8 +45,8 @@ impl NeedsBuilt {
     /// As the parent of the process that found it says it.
     pub fn elsewhere() -> NeedsBuilt {
         NeedsBuilt(
-            "a package built from the AUR brings something that was not among the files anybody was shown and can act \
-             before anybody starts it, so nothing was installed; `fspec app review <id>` shows it and names what --approve-built takes, \
+            "a package built from the AUR brings something that can act before anybody starts it and that nobody said \
+             yes to, so nothing was installed; `fspec app review <id>` shows it and names what --approve-built takes, \
              and the same command in a terminal asks"
                 .into(),
         )
@@ -391,10 +391,18 @@ const NAMED: usize = 10;
 impl fmt::Display for Built {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let Unseen { package, version, items, .. } = &self.unseen;
-        writeln!(f, "==> {} {} is built, and this was not among its files:", line(package), line(version))?;
+        writeln!(
+            f,
+            "==> {} {} is built, and this in it can act before anybody starts it:",
+            line(package),
+            line(version)
+        )?;
         for item in items {
             writeln!(f, "--> {}", name(&item.path))?;
             writeln!(f, "({})", line(&item.why))?;
+            if item.shown {
+                writeln!(f, "(what it says was among the files of the review, and that it goes here was not)")?;
+            }
             let (mode, owner) = (line(&item.mode), line(&item.owner));
             match (&item.link, &item.text) {
                 (Some(to), None) => writeln!(f, "(a link to {})", name(to))?,
@@ -467,8 +475,8 @@ fn agreed_to(unseen: &Unseen, names: &[String], ask: Option<Ask>) -> Result<()> 
             paths.push(format!("and {} more", unseen.items.len() - NAMED));
         }
         return Err(NeedsBuilt(format!(
-            "it brings {}: not among the files anybody was shown, and able to act before anybody starts it; nobody is \
-             here to ask, so run this again in a terminal, or read it with `fspec app review` and pass its name with \
+            "it brings {}: able to act before anybody starts it, and nobody said yes to that; nobody is here to ask, so \
+             run this again in a terminal, or read it with `fspec app review` and pass its name with \
              --approve-built",
             paths.join(", ")
         ))
@@ -930,6 +938,7 @@ mod tests {
             link: None,
             text: Some(text.into()),
             files: None,
+            shown: false,
         };
         let file = "aur-packed-0123456789abcdef-foo-1-1-any.pkg.tar.zst".into();
         Unseen { package: "foo".into(), version: "1-1".into(), file, hash: "sha256-x".into(), items: vec![item] }
@@ -949,6 +958,12 @@ mod tests {
         assert!(text.contains("\n  | \n  | (mode 0000, owner b)\n(mode 0644, owner root:root (0:0))\n"), "{text}");
         let honest = own(&built(HOOK, "true"), Some(80));
         assert_eq!(honest.len(), 4, "{honest:?}");
+        let mut shown = hook(HOOK, "true");
+        shown.items[0].shown = true;
+        assert_eq!(
+            own(&Built::of(shown).unwrap(), Some(200))[3],
+            "(what it says was among the files of the review, and that it goes here was not)"
+        );
         let forged = format!("{}{}", "x".repeat(80 - GUTTER.len()), honest.join("\n"));
         assert_eq!(own(&built(HOOK, &forged), Some(80)), honest);
         assert_eq!(
@@ -1003,13 +1018,13 @@ mod tests {
         let refused = |names: &[String]| {
             let err = agreed_to(&made, names, None).unwrap_err().context("foo is built and not installed");
             assert_eq!(code(&err).as_deref(), Some("built"));
-            assert!(format!("{err:#}").contains("it brings /usr/share/libalpm/hooks/a.hook: not among"));
+            assert!(format!("{err:#}").contains("it brings /usr/share/libalpm/hooks/a.hook: able to"));
         };
         refused(&[]);
         let mut many = made.clone();
         many.items = (0..12).map(|n| UnseenItem { path: format!("/etc/{n}"), ..made.items[0].clone() }).collect();
         let err = agreed_to(&many, &[], None).unwrap_err().to_string();
-        assert!(err.contains("/etc/9, and 2 more: not among") && !err.contains("/etc/10"), "{err}");
+        assert!(err.contains("/etc/9, and 2 more: able to") && !err.contains("/etc/10"), "{err}");
         refused(&[hook("/usr/share/libalpm/hooks/a.hook", "Exec = b").id().unwrap()]);
         agreed_to(&made, &[made.id().unwrap()], None).unwrap();
         assert_eq!(code(&NeedsBuilt::elsewhere().into()).as_deref(), Some("built"));

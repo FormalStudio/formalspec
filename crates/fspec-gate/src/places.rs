@@ -1,22 +1,22 @@
 //! Where a file waits until somebody starts or reads it, and what goes by the other places. `docs/aur-places.md` has the
 //! source of every entry.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 
-/// Under `usr`: programs, and data that a program opens for whoever started it. Nothing reads them by itself, so a file
-/// that nobody was shown is only installed without a question here, in the few places of [`KINDS`] and in what is the
-/// package's own.
-const WAITS: [&str; 26] = [
-    "bin",
+use crate::unseen::text;
+use crate::{Build, Shown};
+
+/// Under `usr`: data that a program opens for whoever started it. Nothing reads it by itself, so a file is only installed
+/// without a question here, in the few places of [`KINDS`] and where [`Own`] says so.
+const WAITS: [&str; 23] = [
     "include",
     "lib/cmake",
     "lib/pkgconfig",
     "share/aclocal",
     "share/appdata",
     "share/backgrounds",
-    "share/bash-completion/completions",
     "share/cmake",
     "share/doc",
     "share/fonts",
@@ -34,16 +34,11 @@ const WAITS: [&str; 26] = [
     "share/themes",
     "share/vala",
     "share/wallpapers",
-    "share/zsh/site-functions/_",
 ];
 
 /// Under `usr`: directories where only files with this end wait. Another one there is a setting for everybody.
-const KINDS: [(&str, &str); 4] = [
-    ("share/applications", ".desktop"),
-    ("share/fish/vendor_completions.d", ".fish"),
-    ("share/glib-2.0/schemas", ".gschema.xml"),
-    ("share/mime/packages", ".xml"),
-];
+const KINDS: [(&str, &str); 3] =
+    [("share/applications", ".desktop"), ("share/glib-2.0/schemas", ".gschema.xml"), ("share/mime/packages", ".xml")];
 
 /// Names in `usr/lib`, `usr/share`, `var/lib` and `var/cache` that are never a package's own, in small letters: what runs
 /// by itself looks there. Every name that ends in `.d` or starts with `python` is one too.
@@ -129,29 +124,193 @@ const READERS: [&str; 71] = [
     "terminfo",
 ];
 
+/// The same in `opt`: what the filesystem standard keeps for the administrator, and where programs of the system look for
+/// their own plugins, settings and certificates.
+const OPT_READERS: [&str; 23] = [
+    "bin",
+    "cni",
+    "containerd",
+    "cups",
+    "doc",
+    "freeware",
+    "gnome",
+    "gnu",
+    "homebrew",
+    "include",
+    "info",
+    "lib",
+    "local",
+    "man",
+    "nri",
+    "openssl",
+    "pkg",
+    "rh",
+    "sbin",
+    "sfw",
+    "share",
+    "var",
+    "virtualbox",
+];
+
+/// Programs that root's own look for by name and do without when they are not there. One that ends in a dot stands for every
+/// name that starts with it.
+const HELPERS: [&str; 34] = [
+    // mount, umount, fsck and mkfs, by the type of a file system
+    "fsck.",
+    "mkfs.",
+    "mount.",
+    "umount.",
+    // the kernel
+    "bridge-stp",
+    "critical_overtemp",
+    "drbdadm",
+    "hotplug",
+    "init",
+    "modprobe",
+    "nfs_cache_getent",
+    "nfsdcltrack",
+    "ocfs2_hb_ctl",
+    "poweroff",
+    "reboot",
+    "request-key",
+    "tomoyo-init",
+    // request-key, by its settings
+    "cifs.",
+    "key.",
+    "nfsidmap",
+    // what changes accounts, cron, dkms, the start of auditd, the end of a session and whoever sets up a network
+    "invoke-rc.d",
+    "multipathd",
+    "netconfig",
+    "nscd",
+    "pam_tally2",
+    "rc-service",
+    "resolvconf",
+    "restorecon",
+    "sendmail",
+    "service",
+    "sss_cache",
+    "sv",
+    "vdo",
+    "weak-modules",
+];
+/// Directories under `usr` that are in `PATH`.
+const PATH: [&str; 4] = ["bin", "bin/core_perl", "bin/site_perl", "bin/vendor_perl"];
+
+/// Where each shell looks for what completes a command, and what stands around the name of the command there.
+const COMPLETIONS: [(&str, &[&str], &[&str]); 3] = [
+    ("share/bash-completion/completions/", &[""], &["", ".bash"]),
+    (ZSH, &["_"], &[""]),
+    ("share/fish/vendor_completions.d/", &[""], &[".fish"]),
+];
+const ZSH: &str = "share/zsh/site-functions/";
+/// What zsh has of its own beside the completions of commands, its builtins included, without the `_` in front. A file of
+/// one of these names takes the place of zsh's.
+const ZSH_OWN: &str = include_str!("zsh-own.txt");
+
 /// What the AUR's guidelines put behind the name of the software for a package of upstream's binaries or of its repository.
 const VARIANTS: [&str; 8] = ["-bin", "-git", "-svn", "-hg", "-bzr", "-cvs", "-darcs", "-fossil"];
 
-/// The directories that belong to the packages of one build.
+/// Something in a package, as far as it says what else of it waits.
+pub(crate) struct Member {
+    pub path: String,
+    /// Whether something acts on it, also where files wait.
+    pub acts: bool,
+    pub dir: bool,
+    /// The first line of a completion of zsh, when it is text in a plain file.
+    pub first: Option<String>,
+}
+
+/// What of the packages of one build is their own.
 pub(crate) struct Own<'a> {
+    /// Without [`VARIANTS`].
     names: Vec<String>,
-    /// Whether a path is on this machine and of other packages than these.
+    /// The one there is, or `None` where another package of the build can have what acts on something in this one.
+    only: Option<&'a str>,
+    /// The programs that were named, by their path, in what was shown.
+    named: BTreeSet<String>,
+    /// Whether a path is on this machine and of other packages than these. With a slash behind it: whether anything in that
+    /// directory is.
     theirs: &'a dyn Fn(&str) -> Result<bool>,
     asked: BTreeMap<String, bool>,
+    /// The programs in the package that is looked at.
+    programs: BTreeSet<String>,
+    /// The first lines of its completions of zsh.
+    firsts: BTreeMap<String, String>,
+    /// Whether nothing in it acts but what may be in its directory in `opt`.
+    quiet: bool,
 }
 
 /// The name of the software in the package `name`.
-fn software(name: &str) -> String {
+fn software(name: &str) -> &str {
     let mut name = name;
     while let Some(less) = VARIANTS.iter().find_map(|end| name.strip_suffix(end)) {
         name = less;
     }
-    name.to_lowercase()
+    name
+}
+
+/// The names behind each `bin/` in `text`.
+fn named(text: &str) -> impl Iterator<Item = String> {
+    let part = |c: char| c.is_ascii_alphanumeric() || "@._+-".contains(c);
+    let names = text.match_indices("bin/").map(move |(at, bin)| {
+        let rest = &text[at + bin.len()..];
+        rest[..rest.find(|c| !part(c)).unwrap_or(rest.len())].to_string()
+    });
+    names.filter(|name| !name.is_empty())
+}
+
+/// The file in `PATH` that `rest`, a path under `usr`, is.
+pub(crate) fn program(rest: &str) -> Option<&str> {
+    let (dir, name) = rest.rsplit_once('/')?;
+    PATH.contains(&dir).then_some(name)
+}
+
+/// Whether [`Member::first`] is what a shell goes by for `path`.
+pub(crate) fn of_zsh(path: &str) -> bool {
+    path.strip_prefix("usr/").is_some_and(|rest| rest.starts_with(ZSH))
+}
+
+/// Whether something of root's starts a program of this name by itself.
+fn helps(name: &str) -> bool {
+    HELPERS.iter().any(|helper| name == *helper || (helper.ends_with('.') && name.starts_with(helper)))
 }
 
 impl<'a> Own<'a> {
-    pub fn of<'n>(names: impl IntoIterator<Item = &'n str>, theirs: &'a dyn Fn(&str) -> Result<bool>) -> Own<'a> {
-        Own { names: names.into_iter().map(software).collect(), theirs, asked: BTreeMap::new() }
+    pub fn of(build: Build<'a>, shown: &Shown, theirs: &'a dyn Fn(&str) -> Result<bool>) -> Own<'a> {
+        let texts = shown.values().filter_map(|bytes| text(bytes));
+        Own {
+            names: build
+                .names
+                .iter()
+                .map(String::as_str)
+                .chain([build.base])
+                .map(|n| software(n).to_string())
+                .collect(),
+            only: Some(build.names).filter(|names| names.len() == 1).map(|names| names[0].as_str()),
+            named: texts.flat_map(named).collect(),
+            theirs,
+            asked: BTreeMap::new(),
+            programs: BTreeSet::new(),
+            firsts: BTreeMap::new(),
+            quiet: false,
+        }
+    }
+
+    /// Takes in all that is in the package, before anything is asked about one of its files.
+    pub fn look(&mut self, members: Vec<Member>) -> Result<()> {
+        let files = || members.iter().filter(|m| !m.dir);
+        let program = |m: &Member| m.path.strip_prefix("usr/").and_then(program).map(str::to_string);
+        self.programs = files().filter_map(program).collect();
+        self.firsts = files().filter_map(|m| Some((m.path.clone(), m.first.clone()?))).collect();
+        self.quiet = true;
+        for m in files() {
+            if m.acts || !self.waits(&m.path)? {
+                self.quiet = false;
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn free(&mut self, path: &str) -> Result<bool> {
@@ -163,21 +322,83 @@ impl<'a> Own<'a> {
         Ok(free)
     }
 
+    /// Whether `name` is one of the package's, or one that it starts, in any case.
+    fn tied(&self, name: &str) -> bool {
+        let name = name.to_lowercase();
+        let rest = |own: &String| name.strip_prefix(own.to_lowercase().as_str()).map(str::to_string);
+        self.names.iter().filter_map(rest).any(|rest| rest.is_empty() || rest.starts_with(['-', '_', '.']))
+    }
+
+    /// Whether a file waits in `PATH` until somebody starts it. Under a name that nobody was told of it can be what a
+    /// program of root's looks for and has done without so far.
+    fn starts(&self, name: &str) -> bool {
+        name.is_empty() || !helps(name) && (self.tied(name) || self.named.contains(name))
+    }
+
+    /// Whether `rest`, a path under `usr`, completes a program of this package and nothing else. `None` for what is in no
+    /// directory of completions.
+    fn completes(&self, rest: &str) -> Option<bool> {
+        let (dir, before, behind) = COMPLETIONS.iter().find(|(dir, ..)| rest.starts_with(dir))?;
+        let name = &rest[dir.len()..];
+        if name.is_empty() {
+            return Some(true);
+        }
+        let commands = before.iter().flat_map(|b| behind.iter().map(move |e| (b, e)));
+        let mut commands = commands.filter_map(|(b, e)| name.strip_prefix(b)?.strip_suffix(e));
+        Some(commands.any(|name| match *dir == ZSH {
+            true => self.completes_in_zsh(name, &format!("usr/{rest}")),
+            false => self.programs.contains(name),
+        }))
+    }
+
+    /// zsh goes by the first line of the file and not by its name: what commands it completes, or that it is for everything.
+    fn completes_in_zsh(&self, name: &str, path: &str) -> bool {
+        let Some(first) = self.firsts.get(path) else { return false };
+        if !self.programs.contains(name) || ZSH_OWN.lines().any(|own| own == name) {
+            return false;
+        }
+        let mut words = first.split([' ', '\t']).filter(|word| !word.is_empty());
+        match words.next() {
+            Some("#compdef") => words.all(|word| {
+                let command = word.split('=').next().unwrap_or_default();
+                self.programs.contains(command.strip_prefix('_').unwrap_or(command))
+            }),
+            Some("#autoload") => words.next().is_none(),
+            _ => true,
+        }
+    }
+
+    /// The package's directory in `opt` that `path` is in, when it is that of a package of just this name.
+    pub fn bundle(&self, path: &str) -> Option<String> {
+        let (name, _) = path.strip_prefix("opt/")?.split_once('/')?;
+        let ours = self.only.is_some_and(|only| name == only || name == software(only));
+        (ours && !reads(name) && !OPT_READERS.contains(&name.to_lowercase().as_str())).then(|| format!("opt/{name}/"))
+    }
+
     /// Whether `path` is in the directory `root/<name of the package>`.
     fn has(&mut self, root: &str, path: &str) -> Result<bool> {
         let Some((name, _)) = path.strip_prefix(root).and_then(|p| p.strip_prefix('/')).and_then(|p| p.split_once('/'))
         else {
             return Ok(false);
         };
-        let small = name.to_lowercase();
-        let read = small.ends_with(".d") || small.starts_with("python") || READERS.contains(&small.as_str());
-        Ok(!read && self.names.contains(&small) && self.free(&format!("{root}/{name}"))?)
+        let ours = self.names.iter().any(|own| own.to_lowercase() == name.to_lowercase());
+        Ok(ours && !reads(name) && self.free(&format!("{root}/{name}"))?)
     }
 
     /// Whether nothing acts on the file `path` before somebody starts or reads it.
     pub fn waits(&mut self, path: &str) -> Result<bool> {
+        if let Some(dir) = self.bundle(path) {
+            // Something else in the package can start what is in there.
+            return Ok(self.quiet && self.free(&dir)?);
+        }
         let Some(rest) = path.strip_prefix("usr/") else { return Ok(false) };
-        let waits = |dir: &str| rest.strip_prefix(dir).is_some_and(|r| r.starts_with('/') || dir.ends_with("/_"));
+        if let Some(name) = program(rest) {
+            return Ok(self.starts(name));
+        }
+        if let Some(completes) = self.completes(rest) {
+            return Ok(completes);
+        }
+        let waits = |dir: &str| rest.strip_prefix(dir).is_some_and(|r| r.starts_with('/'));
         if WAITS.iter().any(|dir| waits(dir)) || KINDS.iter().any(|(dir, end)| waits(dir) && rest.ends_with(end)) {
             return Ok(true);
         }
@@ -224,6 +445,12 @@ impl<'a> Own<'a> {
     }
 }
 
+/// Whether something looks in every directory of this name, whatever package it is of.
+fn reads(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.ends_with(".d") || name.starts_with("python") || READERS.contains(&name.as_str())
+}
+
 /// What is behind `site-packages/` in a path under `usr`.
 fn python(rest: &str) -> Option<&str> {
     let (version, module) = rest.strip_prefix("lib/python3.")?.split_once("/site-packages/")?;
@@ -244,6 +471,10 @@ const ACCOUNTS: &str = "it says who may do what on this machine";
 const LIBRARY: &str = "every program that needs a library of its name loads it, also as root";
 const DKMS: &str = "dkms runs what it says as root, and builds a kernel module from what is beside it";
 const PACMAN: &str = "pacman or makepkg reads it";
+const HELPER: &str = "programs of root's start one of this name by themselves when there is one";
+const PROGRAM: &str =
+    "none of the files you were shown names it, and whatever looks for a program of this name finds it";
+const COMPLETION: &str = "shells load it when somebody completes a command, also those of root";
 const TRUST: &str = "programs trust or load what it names, also as root";
 
 /// Who goes by what is not in [`WAITS`], as far as it is known. It only says why there is a question.
@@ -350,6 +581,16 @@ pub(crate) fn asked(path: &str) -> (&'static str, Option<&str>) {
     let at = |dir: &str| path == dir || under(path, dir);
     if LOADED.iter().any(|dir| at(dir)) {
         return (KERNEL, tree(path));
+    }
+    if let Some(rest) = path.strip_prefix("usr/") {
+        match program(rest) {
+            Some(name) if helps(name) => return (HELPER, None),
+            Some("") | None => {}
+            Some(_) => return (PROGRAM, Some("usr/bin/")),
+        }
+        if let Some((dir, ..)) = COMPLETIONS.iter().find(|(dir, ..)| rest.starts_with(dir)) {
+            return (COMPLETION, Some(&path[.."usr/".len() + dir.len()]));
+        }
     }
     if let Some((_, why)) = KNOWN.iter().find(|(dir, _)| at(dir)) {
         return (why, None);

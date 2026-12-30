@@ -1,105 +1,12 @@
 //! What of a package file is taken for something that can act before anybody starts it.
 
-use fspec_store::aur::{File, Tree};
-use tar::EntryType::{self, Block, Char, Directory, Fifo, Link, Regular, Symlink};
+use tar::EntryType::{Block, Char, Directory, Fifo};
 
+use super::crafted::{Holds, INFO, packed, program, text};
 use crate::places::Own;
 use crate::repack::members;
-use crate::unseen::{Item, read};
-
-/// The file that says what a package is.
-pub(super) const INFO: &str = ".PKGINFO";
-
-/// A file in a package, as its header has it.
-#[derive(Clone)]
-pub(super) struct Holds {
-    pub path: String,
-    pub kind: EntryType,
-    pub mode: u32,
-    pub ids: (u64, u64),
-    pub names: (&'static str, &'static str),
-    pub mtime: u64,
-    pub device: (u32, u32),
-    /// `None` for that of `bytes`.
-    pub size: Option<u64>,
-    pub bytes: Vec<u8>,
-    pub to: String,
-    pub more: Vec<(&'static str, Vec<u8>)>,
-}
-
-impl Holds {
-    pub fn of(path: &str, kind: EntryType) -> Holds {
-        Holds {
-            path: path.into(),
-            kind,
-            mode: 0o644,
-            ids: (0, 0),
-            names: ("root", "root"),
-            mtime: 0,
-            device: (0, 0),
-            size: None,
-            bytes: vec![],
-            to: String::new(),
-            more: vec![],
-        }
-    }
-
-    pub fn file(path: &str, bytes: &[u8]) -> Holds {
-        Holds::of(path, Regular).holding(bytes)
-    }
-
-    pub fn link(path: &str, to: &str) -> Holds {
-        Holds { to: to.into(), ..Holds::of(path, Symlink) }
-    }
-
-    pub fn hard(path: &str, to: &str) -> Holds {
-        Holds { to: to.into(), ..Holds::of(path, Link) }
-    }
-
-    pub fn holding(self, bytes: impl AsRef<[u8]>) -> Holds {
-        Holds { bytes: bytes.as_ref().to_vec(), ..self }
-    }
-
-    pub fn with(mut self, key: &'static str, value: &[u8]) -> Holds {
-        self.more.push((key, value.to_vec()));
-        self
-    }
-}
-
-pub(super) fn text(path: &str, text: &str) -> Holds {
-    Holds::file(path, text.as_bytes())
-}
-
-pub(super) fn program(path: &str, mode: u32) -> Holds {
-    Holds { mode, ..Holds::file(path, b"\x7fELF\0") }
-}
-
-/// The tar a build could leave with `holds` in it.
-pub(super) fn packed(holds: &[Holds]) -> Vec<u8> {
-    let mut tar = tar::Builder::new(Vec::new());
-    for h in holds {
-        tar.append_pax_extensions(h.more.iter().map(|(key, value)| (*key, value.as_slice()))).unwrap();
-        let mut header = tar::Header::new_ustar();
-        header.set_entry_type(h.kind);
-        header.set_mode(h.mode);
-        header.set_size(h.size.unwrap_or(h.bytes.len() as u64));
-        header.set_username(h.names.0).unwrap();
-        header.set_groupname(h.names.1).unwrap();
-        header.set_uid(h.ids.0);
-        header.set_gid(h.ids.1);
-        header.set_mtime(h.mtime);
-        if matches!(h.kind, Char | Block) {
-            header.set_device_major(h.device.0).unwrap();
-            header.set_device_minor(h.device.1).unwrap();
-        }
-        // As it is: the setters refuse the paths that matter here.
-        header.as_mut_bytes()[..h.path.len()].copy_from_slice(h.path.as_bytes());
-        header.as_mut_bytes()[157..157 + h.to.len()].copy_from_slice(h.to.as_bytes());
-        header.set_cksum();
-        tar.append(&header, h.bytes.as_slice()).unwrap();
-    }
-    tar.into_inner().unwrap()
-}
+use crate::unseen::{Item, find, shows};
+use crate::{Build, Shown};
 
 fn found(holds: Holds) -> Result<Option<Item>, String> {
     let mut items = all(&[holds])?;
@@ -112,18 +19,37 @@ fn all(holds: &[Holds]) -> Result<Vec<Item>, String> {
     all_of(&["foo"], &[], holds)
 }
 
-/// The same for the packages `names`, on a machine where others have `theirs`.
+/// The same for the packages `names` of one build, on a machine where others have `theirs`.
 fn all_of(names: &[&str], theirs: &[&str], holds: &[Holds]) -> Result<Vec<Item>, String> {
-    let file = |bytes: &[u8]| File { bytes: bytes.to_vec(), executable: false };
-    let shown = Tree([("PKGBUILD".to_string(), file(b"shown")), ("logo".to_string(), file(b"\x7fELF\0"))].into());
+    let shown = [("PKGBUILD", "shown"), ("logo", "\x7fELF\0"), ("empty", ""), ("foo.sh", "/usr/bin/a /bin/b\n")];
+    all_shown(&shown, names, theirs, holds)
+}
+
+/// The same when someone was shown just `shown`.
+fn all_shown(shown: &[(&str, &str)], names: &[&str], theirs: &[&str], holds: &[Holds]) -> Result<Vec<Item>, String> {
+    let shown: Shown = shown.iter().map(|(name, text)| (name.to_string(), text.as_bytes().to_vec())).collect();
     let holds = [&[text(INFO, "pkgname = foo\npkgver = 1-1\n")], holds].concat();
     let package = members(packed(&holds).as_slice(), "foo", "1-1", Vec::new());
     let theirs = |path: &str| Ok(theirs.contains(&path));
-    let own = Own::of(names.iter().copied(), &theirs);
-    let items = package.and_then(|p| {
-        read(p.as_slice(), &["opt/hooks".into()], &["opt/db".into()], &shown, own)?.with_texts(p.as_slice())
-    });
+    let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+    let own = Own::of(Build { base: &names[0], names: &names }, &shown, &theirs);
+    let items = package.and_then(|p| find(|| Ok(p.as_slice()), &["opt/hooks".into()], &["opt/db".into()], &shown, own));
     items.map_err(|e| format!("{e:#}"))
+}
+
+/// Whether `found` is one question, about a file whose text was shown.
+fn as_shown(found: Result<Option<Item>, String>) -> bool {
+    found.unwrap().is_some_and(|item| item.shown && item.text.as_deref() == Some("shown"))
+}
+
+#[test]
+fn only_the_bytes_of_a_text_file_were_shown() {
+    let files: Shown = [("PKGBUILD", &b"a"[..]), ("sub/setup", b"b"), ("hook.bin", b"true\0"), ("empty", b"")]
+        .map(|(name, bytes)| (name.to_string(), bytes.to_vec()))
+        .into();
+    for (bytes, shown) in [(&b"b"[..], true), (b"", true), (b"true\0", false), (b"c", false), (b"b\n", false)] {
+        assert_eq!(shows(&files, bytes), shown, "{bytes:?}");
+    }
 }
 
 #[test]
@@ -176,8 +102,8 @@ fn what_root_goes_by_is_found_wherever_pacman_and_systemd_look() {
         "etc/integritytab",
     ] {
         let item = found(text(path, "made")).unwrap().unwrap_or_else(|| panic!("{path}"));
-        assert_eq!((item.text.as_deref(), item.size), (Some("made"), 4), "{path}");
-        assert_eq!(found(text(path, "shown")), Ok(None), "{path}");
+        assert_eq!((item.text.as_deref(), item.size, item.shown), (Some("made"), 4, false), "{path}");
+        assert!(as_shown(found(text(path, "shown"))), "{path}");
         // Not only asked about, as everything is that fspec knows nothing of.
         let loose = found(Holds { mode: 0o666, ..text(path, "made") }).expect_err(path);
         assert!(loose.contains("others than root can change"), "{path}: {loose}");
@@ -199,7 +125,7 @@ fn a_file_that_carries_rights_is_named_with_them_also_when_its_bytes_were_shown(
     let item = found(games).unwrap().unwrap();
     assert_eq!((item.path.as_str(), item.mode.as_str(), item.size), ("/usr/bin/a", "4755", 5));
     assert_eq!((item.owner.as_str(), &item.text), ("root:games (0:50)", &None));
-    assert_eq!(item.sha256, File { bytes: b"\x7fELF\0".to_vec(), executable: true }.sha256());
+    assert_eq!(item.sha256, super::repack::elf_hash());
     assert!(item.why.contains("its owner"));
     assert!(found(program("usr/bin/a", 0o2755)).unwrap().unwrap().why.contains("its group"));
     let can = program("usr/bin/a", 0o755).with("LIBARCHIVE.xattr.security.capability", b"AQAAAoAA");
@@ -277,7 +203,7 @@ fn a_second_name_is_only_for_a_plain_file_of_the_package() {
     let rights = [program("usr/bin/a", 0o755), Holds { mode: 0o4755, ..Holds::hard("usr/bin/b", "usr/bin/a") }];
     assert!(all(&rights).unwrap_err().contains("is a second name"));
     let git =
-        [program("usr/bin/git", 0o755), Holds::hard("usr/bin/a", "usr/bin/git"), Holds::hard("usr/bin/b", "usr/bin/a")];
+        [program("usr/bin/foo", 0o755), Holds::hard("usr/bin/a", "usr/bin/foo"), Holds::hard("usr/bin/b", "usr/bin/a")];
     assert_eq!(all(&git), Ok(vec![]));
 }
 
@@ -317,7 +243,7 @@ fn what_others_than_root_can_change_is_nothing_root_goes_by() {
     }
     // Its bytes were shown, and can be others tomorrow.
     for path in ["etc/pacman.d/hooks/a.hook", "usr/lib/systemd/system/a.service", "usr/lib/tmpfiles.d/a.conf"] {
-        assert_eq!(found(text(path, "shown")), Ok(None));
+        assert!(as_shown(found(text(path, "shown"))));
         for bad in [ana(text(path, "shown")), Holds { mode: 0o666, ..text(path, "shown") }] {
             assert!(found(bad).expect_err(path).contains("others than root can change its"));
         }
@@ -341,7 +267,6 @@ fn a_link_that_starts_a_unit_is_shown_with_what_the_unit_says() {
         items.into_iter().find(|i| i.path[1..] == link.path).unwrap().text
     };
     let says = |path: &str, says: &str| text(path, says);
-    // Also when the unit was among the files, and is no item of its own.
     for what in ["shown", "made"] {
         let link = Holds::link(&format!("{wants}/a.service"), "../a.service");
         assert_eq!(starts(link, &[says(unit, what)]).as_deref(), Some(what));
@@ -411,9 +336,7 @@ fn a_file_waits_only_in_the_places_that_nothing_goes_by() {
         "usr/lib/cmake/a/a.cmake",
         "usr/lib/pkgconfig/a.pc",
         "usr/share/applications/a.desktop",
-        "usr/share/bash-completion/completions/a",
         "usr/share/doc/a/b",
-        "usr/share/fish/vendor_completions.d/a.fish",
         "usr/share/fonts/TTF/a.ttf",
         "usr/share/glib-2.0/schemas/a.gschema.xml",
         "usr/share/icons/hicolor/scalable/apps/a.svg",
@@ -421,7 +344,6 @@ fn a_file_waits_only_in_the_places_that_nothing_goes_by() {
         "usr/share/locale/nl/LC_MESSAGES/a.mo",
         "usr/share/man/man1/a.1.gz",
         "usr/share/mime/packages/a.xml",
-        "usr/share/zsh/site-functions/_a",
         "usr/lib/foo/a.so",
         "usr/share/foo/a/b",
         "usr/lib/node_modules/a/b.js",
@@ -446,12 +368,13 @@ fn a_file_waits_only_in_the_places_that_nothing_goes_by() {
         ("etc/xdg/autostart/a.desktop", "logs in on the desktop"),
         ("home/ana/.bashrc", "does not know"),
         ("lib/a.so", "does not know"),
-        ("opt/foo/a", "does not know"),
+        ("opt/bar/a", "does not know"),
         ("root/.bashrc", "does not know"),
         ("run/a", "does not know"),
         ("srv/http/a", "does not know"),
         ("usr/a", "does not know"),
         ("usr/bina/a", "does not know"),
+        ("usr/includes/a.h", "does not know"),
         ("usr/lib/NetworkManager/dispatcher.d/a", "NetworkManager"),
         ("usr/lib/bar/a", "does not know"),
         ("usr/lib/dracut/modules.d/90a/module-setup.sh", "starts from"),
@@ -472,12 +395,14 @@ fn a_file_waits_only_in_the_places_that_nothing_goes_by() {
         ("usr/local/bin/sudo", "stands above"),
         ("usr/share/applications/mimeapps.list", "does not know"),
         ("usr/share/dbus-1/system-services/a.service", "D-Bus starts"),
-        ("usr/share/fish/vendor_completions.d/a", "shells run it"),
+        ("usr/share/fish/vendor_completions.d/a", "completes a command"),
         ("usr/share/fish/vendor_conf.d/a.fish", "shells run it"),
         ("usr/share/glib-2.0/schemas/a.gschema.override", "does not know"),
         ("usr/share/polkit-1/rules.d/a.rules", "polkit"),
         ("usr/share/wayland-sessions/a.desktop", "logs in on the desktop"),
-        ("usr/share/zsh/site-functions/add-zsh-hook", "shells run it"),
+        ("usr/share/zsh/site-functions/add-zsh-hook", "completes a command"),
+        ("usr/bin/c", "none of the files you were shown names it"),
+        ("usr/bin/mount.a", "start one of this name"),
         ("usr/src/a-1/dkms.conf", "dkms"),
         ("var/lib/foo/a", "does not know"),
         ("var/spool/cron/root", "cron runs"),
@@ -485,7 +410,7 @@ fn a_file_waits_only_in_the_places_that_nothing_goes_by() {
         let item = found(text(path, "made")).unwrap().unwrap_or_else(|| panic!("{path}"));
         assert!(item.why.contains(why), "{path}: {}", item.why);
         assert_eq!((item.path[1..].to_string(), item.text.as_deref()), (path.to_string(), Some("made")));
-        assert_eq!(found(text(path, "shown")), Ok(None), "{path}");
+        assert!(as_shown(found(text(path, "shown"))), "{path}");
         assert!(found(Holds::link(path, "/usr/bin/a")).unwrap().is_some(), "{path}");
     }
 }
@@ -530,18 +455,18 @@ fn a_directory_is_a_package_s_own_by_its_name_and_when_no_other_has_it() {
 #[test]
 fn many_files_of_one_directory_are_one_question() {
     let holds = |count: usize| -> Vec<Holds> {
-        let dir = Holds { mode: 0o750, ..Holds::of("opt/foo", Directory) };
-        [dir].into_iter().chain((0..count).map(|n| text(&format!("opt/foo/{n}"), "made"))).collect()
+        let dir = Holds { mode: 0o750, ..Holds::of("opt/bar", Directory) };
+        [dir].into_iter().chain((0..count).map(|n| text(&format!("opt/bar/{n}"), "made"))).collect()
     };
     assert_eq!(all(&holds(8)).unwrap().iter().filter(|i| i.files.is_none()).count(), 8);
     let mut many = holds(9);
     many.push(text("etc/foo.conf", "made"));
     let items = all(&many).unwrap();
-    assert_eq!(items.iter().map(|i| &i.path[..]).collect::<Vec<_>>(), ["/opt/foo/", "/etc/foo.conf"]);
+    assert_eq!(items.iter().map(|i| &i.path[..]).collect::<Vec<_>>(), ["/opt/bar/", "/etc/foo.conf"]);
     let dir = &items[0];
     assert_eq!((dir.files, dir.size, dir.mode.as_str()), (Some(9), 36, "0750"));
     let list: Vec<&str> = dir.text.as_deref().unwrap().lines().collect();
-    assert_eq!((list.len(), list[8]), (9, "0644 root:root (0:0)          4 /opt/foo/8"));
+    assert_eq!((list.len(), list[8]), (9, "0644 root:root (0:0)          4 /opt/bar/8"));
 
     // Another content of the same size is another question.
     many[3].bytes = b"mada".to_vec();
@@ -549,31 +474,41 @@ fn many_files_of_one_directory_are_one_question() {
     assert_eq!((&other.text, other.size), (&dir.text, dir.size));
     assert_ne!(other.sha256, dir.sha256);
     // What root goes by, what has rights and a link are still seen in there.
-    many[3] = program("opt/foo/2", 0o4755);
-    many[4] = text("opt/foo/a.hook", "made");
-    many[5] = Holds { mode: 0o666, ..text("opt/foo/4", "made") };
-    many[6] = Holds::link("opt/foo/5", "/etc/shadow");
-    many.extend((20..23).map(|n| text(&format!("opt/foo/{n}"), "made")));
+    many[3] = program("opt/bar/2", 0o4755);
+    many[4] = text("opt/bar/a.hook", "made");
+    many[5] = Holds { mode: 0o666, ..text("opt/bar/4", "made") };
+    many[6] = Holds::link("opt/bar/5", "/etc/shadow");
+    many.extend((20..23).map(|n| text(&format!("opt/bar/{n}"), "made")));
     let items = all(&many).unwrap();
     let paths: Vec<&str> = items.iter().map(|i| &i.path[..]).collect();
-    assert_eq!(paths, ["/opt/foo/", "/opt/foo/2", "/opt/foo/a.hook", "/etc/foo.conf"]);
+    assert_eq!(paths, ["/opt/bar/", "/opt/bar/2", "/opt/bar/a.hook", "/etc/foo.conf"]);
     assert!(items[0].why.ends_with("1 of them can be changed by others than root"), "{}", items[0].why);
-    assert!(items[0].text.as_deref().unwrap().contains("/opt/foo/5 -> /etc/shadow\n"));
+    assert!(items[0].text.as_deref().unwrap().contains("/opt/bar/5 -> /etc/shadow\n"));
 }
 
 #[test]
 fn a_directory_that_nobody_can_be_told_the_use_of_is_asked_about_when_it_is_empty() {
     let dir = |path: &str| Holds::of(path, Directory);
-    for path in ["usr/share/foo", "usr/lib/foo/a", "usr/share/doc", "var/lib/foo", "var/cache/foo", "var/cache/foo/a"] {
+    for path in [
+        "usr/share/foo",
+        "usr/lib/foo/a",
+        "usr/share/doc",
+        "usr/bin",
+        "usr/share/zsh/site-functions",
+        "opt/foo",
+        "var/lib/foo",
+        "var/cache/foo",
+        "var/cache/foo/a",
+    ] {
         assert_eq!(found(dir(path)), Ok(None), "{path}");
     }
     for path in
-        ["var/lib/bar", "var/lib/systemd", "etc/foo", "opt/foo", "run/foo", "usr/lib/bar", "srv/foo", "var/log/foo"]
+        ["var/lib/bar", "var/lib/systemd", "etc/foo", "opt/bar", "run/foo", "usr/lib/bar", "srv/foo", "var/log/foo"]
     {
         let item = found(dir(path)).unwrap().unwrap_or_else(|| panic!("{path}"));
         assert!(item.why.ends_with("it is empty"), "{path}: {}", item.why);
         let filled = all(&[dir(path), text(&format!("{path}/a"), "shown")]);
-        assert_eq!(filled, Ok(vec![]), "{path}");
+        assert_eq!(filled.unwrap().iter().map(|i| &i.path[1..]).collect::<Vec<_>>(), [format!("{path}/a")]);
     }
     let theirs = all_of(&["foo"], &["var/lib/foo"], &[dir("var/lib/foo")]).unwrap();
     assert_eq!(theirs.len(), 1, "another package keeps its state there");
@@ -597,6 +532,231 @@ fn more_than_anybody_can_be_shown_is_refused() {
     let err = all(&[links, vec![text("usr/share/foo/a", &large)]].concat()).unwrap_err();
     assert!(err.contains("more than anybody can be asked about"), "{err}");
     // Of the files of one directory only the list is shown.
-    let holds: Vec<Holds> = (0..40).map(|n| text(&format!("opt/foo/{n}"), &large)).collect();
+    let holds: Vec<Holds> = (0..40).map(|n| text(&format!("opt/bar/{n}"), &large)).collect();
     assert_eq!(all(&holds).unwrap().len(), 1);
+}
+
+/// A program of root's that has done without one of these runs it from the install on.
+#[test]
+fn a_program_is_asked_about_under_a_name_that_root_s_look_for() {
+    let named = "install -Dm755 a \"$pkgdir/usr/bin/a\"; ln -s a $pkgdir/usr/bin/mount.ntfs /usr/bin/request-key\n\
+                 cp b ${pkgdir}/usr/bin/b-tool_2.x+y@z";
+    let asked = |name: &str, path: &str| {
+        let found = all_shown(&[("PKGBUILD", named)], &[name], &[], &[program(path, 0o755)]).unwrap();
+        found.first().map(|item| item.why.clone())
+    };
+    // Also when it is named, or the package is called that.
+    for name in [
+        "mount.ntfs",
+        "umount.foo",
+        "fsck.foo",
+        "mkfs.foo",
+        "request-key",
+        "key.dns_resolver",
+        "cifs.idmap",
+        "sendmail",
+        "bridge-stp",
+        "sss_cache",
+        "hotplug",
+    ] {
+        for package in ["foo", name] {
+            for link in [false, true] {
+                let path = format!("usr/bin/{name}");
+                let holds = if link { Holds::link(&path, "foo") } else { program(&path, 0o755) };
+                let found = all_shown(&[("PKGBUILD", named)], &[package], &[], &[holds]).unwrap();
+                assert!(found[0].why.contains("start one of this name"), "{package}, {name}: {found:?}");
+            }
+        }
+    }
+    let untied = "none of the files you were shown names it";
+    for (package, path) in [
+        ("foo", "usr/bin/git-foo"),
+        ("foo", "usr/bin/foobar"),
+        ("foo", "usr/bin/fo"),
+        ("foo", "usr/bin/a.sh"),
+        ("foo", "usr/bin/b"),
+        ("foo", "usr/bin/b-tool_2"),
+        ("foo", "usr/bin/core_perl/bar"),
+        ("foo-tools", "usr/bin/foo"),
+    ] {
+        assert!(asked(package, path).is_some_and(|why| why.contains(untied)), "{package}, {path}");
+    }
+    for (package, path) in [
+        ("foo", "usr/bin/a"),
+        ("foo", "usr/bin/b-tool_2.x+y@z"),
+        ("foo", "usr/bin/foo"),
+        ("Foo-git", "usr/bin/foo"),
+        ("foo", "usr/bin/Foo-cli"),
+        ("foo", "usr/bin/foo_x"),
+        ("foo", "usr/bin/foo.sh"),
+        ("foo", "usr/bin/vendor_perl/foo"),
+        ("git-foo", "usr/bin/git-foo"),
+        // Not in the directory where they are looked for.
+        ("foo", "usr/lib/foo/mount.ntfs"),
+    ] {
+        assert_eq!(asked(package, path), None, "{package}, {path}");
+    }
+    assert!(asked("foo", "usr/bin/foo/a").is_some(), "no such directory is in PATH");
+    let many: Vec<Holds> = (0..9).map(|n| program(&format!("usr/bin/x{n}"), 0o755)).collect();
+    let many = all(&[many, vec![program("usr/bin/fsck.x", 0o755)]].concat()).unwrap();
+    assert_eq!(
+        many.iter().map(|i| (&i.path[..], i.files)).collect::<Vec<_>>(),
+        [("/usr/bin/", Some(9)), ("/usr/bin/fsck.x", None)]
+    );
+    assert!(many[0].why.contains(untied));
+}
+
+#[test]
+fn a_completion_waits_only_for_a_program_of_the_same_package() {
+    let asked = |path: &str, says: &str, programs: &[&str]| {
+        let programs = programs.iter().map(|name| program(&format!("usr/bin/{name}"), 0o755));
+        let holds: Vec<Holds> = [text(path, says)].into_iter().chain(programs).collect();
+        let found = all_of(&["foo"], &[], &holds).unwrap();
+        found.into_iter().any(|item| item.path[1..] == *path)
+    };
+    let [bash, zsh, fish] = [
+        "usr/share/bash-completion/completions",
+        "usr/share/zsh/site-functions",
+        "usr/share/fish/vendor_completions.d",
+    ];
+    for (dir, before, behind, says) in [
+        (bash, "", "", "x"),
+        (bash, "", ".bash", "x"),
+        (fish, "", ".fish", "x"),
+        (zsh, "_", "", "#compdef foo\nx"),
+        (zsh, "_", "", "#compdef foo foo-cli=foo _foo\nx"),
+        (zsh, "_", "", "#autoload\n"),
+        (zsh, "_", "", "x"),
+    ] {
+        let path = |name: &str| format!("{dir}/{before}{name}{behind}");
+        assert!(!asked(&path("foo"), says, &["foo", "foo-cli"]), "{path:?}", path = path("foo"));
+        assert!(asked(&path("foo"), says, &["foo-cli"]), "{}", path("foo"));
+        assert!(asked(&path("sudo"), says, &["foo", "foo-cli"]), "{}", path("sudo"));
+        assert!(asked(&path("a/foo"), says, &["foo", "foo-cli"]), "{}", path("a/foo"));
+    }
+    for path in [format!("{fish}/foo"), format!("{zsh}/foo"), format!("{bash}/foo.fish"), format!("{bash}/_foo")] {
+        assert!(asked(&path, "#compdef foo", &["foo"]), "{path}");
+    }
+    // zsh goes by what the first line says.
+    for says in [
+        "#compdef foo sudo",
+        "#compdef sudo",
+        "#compdef sudo=foo",
+        "#compdef\tfoo\tsudo",
+        "#compdef -p foo",
+        "#compdef -default-",
+        "#compdef -P *",
+        "#autoload +X",
+    ] {
+        assert!(asked(&format!("{zsh}/_foo"), says, &["foo"]), "{says}");
+    }
+    assert!(asked(&format!("{zsh}/_foo"), &format!("#compdef foo{}", " ".repeat(5000)), &["foo"]));
+    // A program of the same name does not make zsh's own function the package's.
+    for name in ["main_complete", "complete", "normal", "files", "gnu_generic", "cd"] {
+        assert!(asked(&format!("{zsh}/_{name}"), &format!("#compdef {name}"), &[name]), "{name}");
+        assert!(!asked(&format!("{fish}/{name}.fish"), "x", &[name]), "{name}");
+    }
+    let foo = program("usr/bin/foo", 0o755);
+    let completion = text(&format!("{zsh}/_a"), "#compdef a");
+    for other in [
+        Holds::link(&format!("{zsh}/_foo"), "/etc/a"),
+        Holds::hard(&format!("{zsh}/_foo"), &completion.path),
+        // zsh splits words at a NUL as well.
+        Holds::file(&format!("{zsh}/_foo"), b"#compdef\0a\n"),
+    ] {
+        let found = all(&[foo.clone(), program("usr/bin/a", 0o755), completion.clone(), other]).unwrap();
+        assert_eq!(found.iter().map(|i| &i.path[1..]).collect::<Vec<_>>(), [format!("{zsh}/_foo")]);
+    }
+}
+
+/// The first lines are kept until the package was read once.
+#[test]
+fn more_first_lines_than_fit_in_the_memory_are_asked_about() {
+    let line = format!("#compdef {}", "foo ".repeat(1000));
+    let of = |n: usize| {
+        [program(&format!("usr/bin/foo-{n}"), 0o755), text(&format!("usr/share/zsh/site-functions/_foo-{n}"), &line)]
+    };
+    let holds: Vec<Holds> = [program("usr/bin/foo", 0o755)].into_iter().chain((0..300).flat_map(of)).collect();
+    let fit = (1 << 20) / line.len();
+    let found = all(&holds).unwrap();
+    assert_eq!((found.len(), found[0].files), (1, Some(300 - fit as u64)));
+}
+
+/// `systemd-logind` goes by the name of an empty file, and a unit runs whatever it was shown as.
+#[test]
+fn a_shown_file_is_asked_about_where_it_is_put() {
+    let linger = found(text("var/lib/systemd/linger/root", "")).unwrap().unwrap();
+    assert!(!linger.shown && linger.why.contains("at every boot"), "{linger:?}");
+    let unit = found(text("etc/systemd/system/x.service", "shown")).unwrap().unwrap();
+    assert!(unit.shown && unit.why.contains("systemd"), "{unit:?}");
+    assert_eq!((unit.mode.as_str(), unit.owner.as_str()), ("0644", "root:root (0:0)"));
+    assert!(as_shown(found(text("etc/sudoers.d/a", "shown"))));
+    assert!(!found(text("etc/sudoers.d/a", "")).unwrap().unwrap().shown);
+    assert!(!found(program("etc/a", 0o755)).unwrap().unwrap().shown, "nobody was shown the logo as text");
+    assert!(!found(Holds::link("etc/a", "/usr/bin/a")).unwrap().unwrap().shown);
+}
+
+#[test]
+fn a_directory_in_opt_waits_when_nothing_else_in_the_package_acts() {
+    let asked = |names: &[&str], theirs: &[&str], holds: &[Holds]| -> Vec<String> {
+        all_of(names, theirs, holds).unwrap().into_iter().map(|i| i.path[1..].to_string()).collect()
+    };
+    let inside = program("opt/foo/bin/foo", 0o755);
+    let one = std::slice::from_ref(&inside);
+    let link = Holds::link("usr/bin/foo", "/opt/foo/bin/foo");
+    let desktop = text("usr/share/applications/foo.desktop", "Exec=/opt/foo/bin/foo");
+    assert!(asked(&["foo"], &[], &[inside.clone(), link, desktop, Holds::of("opt/foo/x", Directory)]).is_empty());
+    assert!(asked(&["foo-bin"], &[], one).is_empty() && asked(&["foo-git-bin"], &[], one).is_empty());
+    assert!(asked(&["foo-bin"], &[], &[text("opt/foo-bin/a", "x")]).is_empty());
+    // Another package has something in there, or it is somewhere else.
+    assert_eq!(asked(&["foo"], &["opt/foo/"], one), ["opt/foo/bin/foo"]);
+    // Whatever else acts may start it, and an install script runs as root.
+    for acts in [
+        text("usr/lib/systemd/system/foo.service", "[Service]\nExecStart=/opt/foo/bin/foo"),
+        text("usr/lib/systemd/system/foo.service", "shown"),
+        text("etc/ld.so.conf.d/foo.conf", "/opt/foo/lib"),
+        text("etc/profile.d/foo.sh", "PATH=/opt/foo/bin:$PATH"),
+        Holds::link("etc/xdg/autostart/foo.desktop", "/opt/foo/foo.desktop"),
+        text("usr/share/libalpm/hooks/foo.hook", "Exec = /opt/foo/bin/foo"),
+        text("usr/bin/bar", "exec /opt/foo/bin/foo"),
+        Holds::link("usr/lib/bar/plugin.so", "/opt/foo/lib/plugin.so"),
+        text("opt/bar/a", "x"),
+    ] {
+        for holds in [[inside.clone(), acts.clone()], [acts.clone(), inside.clone()]] {
+            let found = asked(&["foo"], &[], &holds);
+            assert!(found.contains(&inside.path) && found.contains(&acts.path) && found.len() == 2, "{found:?}");
+        }
+    }
+    assert_eq!(asked(&["foo"], &[], &[text("opt/foo/a.hook", "x"), inside.clone()]).len(), 2);
+    assert_eq!(asked(&["foo"], &[], &[text(".INSTALL", "shown"), inside.clone()]), ["opt/foo/bin/foo"]);
+    assert!(asked(&["foo"], &[], &[text(".INSTALL", "shown"), program("usr/lib/foo/a", 0o755)]).is_empty());
+    assert_eq!(asked(&["foo", "foo-daemon"], &[], one).len(), 1, "the other package can have what starts it");
+    // What has rights of its own is still asked about, and nothing beside it.
+    let setuid = program("opt/foo/sandbox", 0o4755);
+    let can = program("opt/foo/ping", 0o755).with("LIBARCHIVE.xattr.security.capability", b"AQAAAoAA");
+    let device = Holds::of("opt/foo/disk", Block);
+    let loose = Holds { mode: 0o666, ..text("opt/foo/log", "x") };
+    assert_eq!(
+        asked(&["foo"], &[], &[inside.clone(), setuid, can, device, loose]),
+        ["opt/foo/sandbox", "opt/foo/ping", "opt/foo/disk", "opt/foo/log"]
+    );
+    for (name, path) in [
+        ("foo", "opt/Foo/a"),
+        ("Foo", "opt/foo/a"),
+        ("foo", "opt/foo./a"),
+        ("foo", "opt/foo.d/a"),
+        ("foo", "opt/foobar/a"),
+        ("foo", "opt/foo"),
+        ("foo-tools", "opt/foo/a"),
+        ("foo", "usr/opt/foo/a"),
+        ("cni", "opt/cni/bin/bridge"),
+        ("containerd-bin", "opt/containerd/lib/a.so"),
+        ("VirtualBox", "opt/VirtualBox/a.so"),
+        ("local", "opt/local/lib/bash/a"),
+        ("bin", "opt/bin/a"),
+        ("systemd", "opt/systemd/a"),
+        ("tmpfiles.d", "opt/tmpfiles.d/a"),
+    ] {
+        assert_eq!(asked(&[name], &[], &[text(path, "x")]), [path], "{name}");
+    }
 }

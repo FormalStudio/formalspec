@@ -3,13 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufReader, Read};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use fspec_core::Paths;
 use fspec_core::activity::{self, InnerStep};
 use fspec_core::apply::{Backend, Cx, Op, Phase, Records};
@@ -19,9 +15,9 @@ use fspec_core::lock::LockedAur;
 use fspec_core::resource::{Pkg, Resource, Source};
 use fspec_core::runner::{Cmd, Output};
 use fspec_core::state::{Entry, State};
+use fspec_gate::{Build, Machine, Said, Shown, Unseen, hash, name_version};
 use fspec_store::aur::{Tree, fetch};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::family::Family;
 use crate::pkgs::{
@@ -29,8 +25,7 @@ use crate::pkgs::{
     recorded_names, reinstall_cmds, remove, run_all, run_announced, stale,
 };
 use crate::removal::{self, Stays};
-use crate::unseen::{self, Unseen};
-use crate::{aurora, locked, pkg, repack, text};
+use crate::{aurora, locked, pkg, text};
 
 /// Packages from the AUR.
 pub struct AurBackend {
@@ -79,20 +74,13 @@ const MADE: &str = ".pkg.tar";
 /// What the name of one in the cache ends with.
 const KEPT: &str = ".pkg.tar.zst";
 
-/// `name`, `version` of `name-version-rel-arch`. A name may hold dashes itself.
-fn parse_stem(stem: &str) -> Option<(&str, String)> {
-    let mut parts = stem.rsplitn(4, '-');
-    let (_arch, rel, ver) = (parts.next()?, parts.next()?, parts.next()?);
-    Some((parts.next()?, format!("{ver}-{rel}")))
-}
-
 /// What the files of `build`'s packages start with in the cache: the hash of what they were built
 /// from, so another commit's build never passes for this one.
 fn prefix(build: &LockedAur) -> String {
     format!("{OURS}{}-", hash_id(&build.hash))
 }
 
-/// Starts the name of a package that [`repack`] wrote. Behind `aur-` alone is an archive as the build of an older fspec
+/// Starts the name of a package that [`fspec_gate`] wrote. Behind `aur-` alone is an archive as the build of an older fspec
 /// left it. Those are not built packages any more, and are still kept from pacman.
 const OURS: &str = "aur-packed-";
 
@@ -108,7 +96,7 @@ fn cached(cx: &Cx, build: &LockedAur) -> Result<Option<BTreeMap<String, (String,
     for entry in entries {
         let file = entry?.file_name().to_string_lossy().into_owned();
         if let Some((name, version)) =
-            file.strip_prefix(&prefix).and_then(|f| f.strip_suffix(KEPT)).and_then(parse_stem)
+            file.strip_prefix(&prefix).and_then(|f| f.strip_suffix(KEPT)).and_then(name_version)
             && build.names.iter().any(|n| n == name)
         {
             found.insert(name.to_string(), (file.clone(), version));
@@ -135,8 +123,8 @@ fn staged(staging: &Path, build: &LockedAur) -> PathBuf {
     staging.join("aur").join(format!("{}-{}", build.base, build.rev))
 }
 
-/// Refuses the built package `file` when it has something that can act before anybody starts it and that nobody was
-/// shown, and `agree` gets no yes to it either. It is asked of the package and not of the PKGBUILD, which is bash and can
+/// Refuses the built package `file` when it has something that can act before anybody starts it and `agree` gets no yes
+/// to it. It is asked of the package and not of the PKGBUILD, which is bash and can
 /// write that in any way.
 fn check_package(
     cx: &Cx,
@@ -150,15 +138,15 @@ fn check_package(
         return Ok(());
     }
     let refused = || format!("{name} {version} is built and not installed");
-    let items = unseen::items(cx, file, &Tree::read(&staged(staging, build))?, build).with_context(refused)?;
-    if !items.is_empty() {
-        let unseen = Unseen {
-            package: name.into(),
-            version: version.into(),
-            file: file.file_name().context("a package file has a name")?.to_string_lossy().into_owned(),
-            hash: hash(file)?,
-            items,
-        };
+    let shown: Shown = Tree::read(&staged(staging, build))?.0.into_iter().map(|(name, f)| (name, f.bytes)).collect();
+    let run = |program: &str, args: &[&str]| {
+        let Output { status, stdout, stderr } = cx.runner.run(&Cmd::new(program).args(args.iter().copied()))?;
+        Ok(Said { status, stdout, stderr })
+    };
+    let machine = Machine { root: &cx.paths.system("/"), run: &run };
+    let of = Build { base: &build.base, names: &build.names };
+    let unseen = fspec_gate::unseen(file, (name, version), of, &shown, &machine).with_context(refused)?;
+    if let Some(unseen) = unseen {
         fspec_core::flock::write_synced(&asked(file), &serde_json::to_vec(&unseen)?)?;
         agree(&unseen).with_context(refused)?;
     }
@@ -180,7 +168,9 @@ fn asked(file: &Path) -> PathBuf {
 /// What [`passed`] says. The second line is what was looked at: a package that passed when that was less has only the
 /// first, or another second one, and passes again only through the check of today.
 fn passes_as(hash: &str) -> String {
-    format!("{hash}\nwritten by fspec: asked about all but what waits for somebody to start or read it\n")
+    format!(
+        "{hash}\nwritten by fspec: asked about all but what waits under a name of its own, also when its bytes were shown\n"
+    )
 }
 
 fn passes(file: &Path) -> Result<bool> {
@@ -201,18 +191,6 @@ pub fn unseen(paths: &Paths, build: &LockedAur) -> Result<Vec<Unseen>> {
     }
     waiting.sort_by(|a: &Unseen, b| a.file.cmp(&b.file));
     Ok(waiting)
-}
-
-fn hash(file: &Path) -> Result<String> {
-    let reading = || format!("reading {}", file.display());
-    let mut from = fs::File::open(file).with_context(reading)?;
-    let (mut hash, mut bytes) = (Sha256::new(), vec![0; 1 << 16]);
-    loop {
-        match from.read(&mut bytes).with_context(reading)? {
-            0 => return Ok(format!("sha256-{}", STANDARD.encode(hash.finalize()))),
-            n => hash.update(&bytes[..n]),
-        }
-    }
 }
 
 /// Whether `arg` is a file that [`prefix`] named.
@@ -387,17 +365,6 @@ fn install_files(files: &[PathBuf]) -> Cmd {
         .args(files.iter().map(|f| f.display().to_string()))
 }
 
-/// Opens a file the building account wrote. It may put a link in the file's place, which root
-/// would follow.
-fn made(from: &Path) -> Result<fs::File> {
-    let open = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(from);
-    let file = open.with_context(|| format!("reading {}", from.display()))?;
-    if !file.metadata()?.is_file() {
-        bail!("{} is not a file", from.display());
-    }
-    Ok(file)
-}
-
 impl AurBackend {
     fn account(&self, cx: &Cx, p: &Pkg) -> Result<String> {
         let user = (self.builder)().ok_or_else(|| {
@@ -463,7 +430,7 @@ impl AurBackend {
             let entry = entry?;
             let file = entry.file_name().to_string_lossy().into_owned();
             if let Some(stem) = file.strip_suffix(MADE)
-                && let Some((name, version)) = parse_stem(stem)
+                && let Some((name, version)) = name_version(stem)
                 && build.names.iter().any(|n| n == name)
             {
                 packages.insert(name.to_string(), (entry.path(), version, stem.to_string()));
@@ -476,9 +443,7 @@ impl AurBackend {
         fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         for (name, (path, version, stem)) in &packages {
             let to = dir.join(format!("{}{stem}{KEPT}", prefix(build)));
-            let made = made(path)?;
-            let size = made.metadata()?.len();
-            repack::write(BufReader::new(made), size, (name, version), &to)
+            fspec_gate::pack(path, None, (name, version), &to)
                 .with_context(|| format!("{name} {version} is built and not installed"))?;
         }
         remove_any(&work)

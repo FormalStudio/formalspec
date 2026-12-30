@@ -35,6 +35,7 @@ add each mapping you settle there, and drop nix-isms that only exist to work aro
 | `fspec-build` | `git(...)` builds: recipes, packing, builders over ssh, the CI cache |
 | `fspec-files` | `file` and `secret` |
 | `fspec-os` | Services per init, users, macOS defaults, distro units |
+| `fspec-gate` | The check of a built AUR package before pacman gets it; no fspec crate among its dependencies, since other programs use it ([docs/aur-gate.md](docs/aur-gate.md)) |
 | `fspec-pkgmgr` | Native package managers, Flatpak, Homebrew |
 | `fspec-image` | bootc images and their CI |
 | `fspec-remote` | Shipping the spec and applying or planning over ssh |

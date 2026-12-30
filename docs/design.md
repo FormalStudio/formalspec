@@ -211,7 +211,7 @@ pacman reads a package with libarchive, which takes a dozen formats, and a reade
 beside it finds other members in the same bytes than pacman installs. So the
 archive a build leaves is read once and never installed. fspec takes a tar as
 makepkg writes it, member by member, and writes those into an archive of its own
-([repack.rs](../crates/fspec-pkgmgr/src/repack.rs)): one format, one way to write
+([repack.rs](../crates/fspec-gate/src/repack.rs)): one format, one way to write
 each member, names, owners, modes, times and capabilities as they were. That file
 goes to root's cache, and it is the one that is shown, hashed, recorded and given
 to pacman. Whatever fspec does not know refuses the package: another format or
@@ -224,12 +224,15 @@ local build does not have.
 Which file is the install script only bash knows for sure, so each built package
 is asked too: unless its `.INSTALL` is byte for byte one of the text files shown,
 or it has none, it is not installed. The rest of it is read the same way
-([unseen.rs](../crates/fspec-pkgmgr/src/unseen.rs)), and the default is to ask: a
-file that was not among those shown is printed like them and asked about before
-`pacman -U`, unless its place is one that nothing acts on until somebody starts or
-reads the file. Those places are a short list, each with its source, in
-[aur-places.md](aur-places.md): `/usr/bin`, documentation, icons and the like, and
-the package's own `/usr/lib/<name>` and `/usr/share/<name>`. A list of the places
+([unseen.rs](../crates/fspec-gate/src/unseen.rs)), and the default is to ask: a
+file is printed and asked about before `pacman -U`, unless its place is one that
+nothing acts on until somebody starts or reads the file. That its bytes were among
+the files shown is said and is no pass, since the place decides what a file does.
+Those places are a short list, each with its source, in
+[aur-places.md](aur-places.md): programs in `/usr/bin` under the package's own name
+or one that was shown, their completions, documentation, icons and the like, and
+the package's own `/usr/lib/<name>`, `/usr/share/<name>` and, when nothing else in
+it acts, `/opt/<name>`. A list of the places
 root does go by missed some in every version of it, and with this one a gap costs a
 question. A link is asked about with the text it leads to, many files of one
 directory are one item with a list and a hash over all of them, and with nobody to
@@ -3251,6 +3254,7 @@ A cargo workspace under `crates/`:
 | `fspec-dev` | `dev.star` projects: locking, `lib()`/`bin()` resolution, activation, containers, services |
 | `fspec-image` | Containerfile and workflow generation, ghcr digest resolution, the bootc `image` backend |
 | `fspec-sources` | Resolvers (aqua, github, npm, cargo, flatpak, brew, git, nix, dnf, pacman, apt, xbps) and `fspec update` |
+| `fspec-gate` | What a built AUR package is judged by before pacman gets it, without the rest of fspec ([aur-gate.md](aur-gate.md)) |
 | `fspec-pkgmgr` | Flatpak, Homebrew and the distro package backends (dnf, pacman, apt, xbps), and the base packages of a classic distro |
 | `fspec-os` | Services and timers per init (systemd, launchd, runit, OpenRC, dinit, s6, cron), users, macOS `defaults` and `setting` |
 | `fspec-remote` | Remote hosts: ssh and tar command lines, the spec shipment, the probe check, `--all` ordering |

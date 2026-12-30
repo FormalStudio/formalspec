@@ -152,11 +152,6 @@ impl Tree {
         )
     }
 
-    /// Whether `bytes` are those of a file someone was shown as text.
-    pub fn shows(&self, bytes: &[u8]) -> bool {
-        self.0.iter().any(|(path, file)| file.bytes == bytes && self.text(path).is_some())
-    }
-
     /// The paths in the order to read them: the PKGBUILD, what runs at install, the rest, and the
     /// generated summary last.
     pub fn reading_order(&self) -> Vec<&str> {
@@ -535,13 +530,10 @@ mod tests {
     }
 
     #[test]
-    fn only_the_bytes_of_a_text_file_were_shown() {
+    fn what_was_written_is_read_back() {
         let files = tree(&[("PKGBUILD", b"a"), ("sub/setup", b"b"), ("hook.bin", b"true\0"), ("empty", b"")]);
         let dir = tempfile::tempdir().unwrap();
         files.write(dir.path()).unwrap();
         assert_eq!(Tree::read(dir.path()).unwrap(), files);
-        for (bytes, shown) in [(&b"b"[..], true), (b"", true), (b"true\0", false), (b"c", false), (b"b\n", false)] {
-            assert_eq!(files.shows(bytes), shown, "{bytes:?}");
-        }
     }
 }

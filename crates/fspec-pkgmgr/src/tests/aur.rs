@@ -9,7 +9,7 @@ use fspec_core::lock::LockedAur;
 use fspec_core::runner::{Cmd, LiveRunner, Runner};
 use fspec_store::aur::{File, Tree, snapshot_url};
 
-use super::unseen::{Holds, INFO, packed, program, text};
+use super::crafted::{Holds, INFO, packed, program, text};
 use super::*;
 use crate::{AurBackend, Unseen};
 use fspec_core::alpm::Dep;
@@ -36,6 +36,8 @@ struct Machine {
     hook_dirs: Mutex<String>,
     /// The package that each directory of the machine is of.
     owners: Mutex<BTreeMap<String, String>>,
+    /// Every file with its package, as `pacman -Ql` has them.
+    files: Mutex<String>,
 }
 
 /// What the distribution's repos hold, at which version, with what each needs.
@@ -131,7 +133,7 @@ impl Machine {
 
 /// What the package `file` has for `key` in its .PKGINFO.
 fn said(file: &str, key: &str) -> Vec<String> {
-    let mut package = tar::Archive::new(crate::repack::read(std::path::Path::new(file)).unwrap());
+    let mut package = tar::Archive::new(fspec_gate::contents(std::path::Path::new(file)).unwrap());
     let mut entries = package.entries().unwrap().map(Result::unwrap);
     let mut info = String::new();
     entries.find(|e| e.path_bytes() == INFO.as_bytes()).unwrap().read_to_string(&mut info).unwrap();
@@ -143,7 +145,10 @@ fn put_another(file: &std::path::Path) {
     let [name, version] = ["pkgname", "pkgver"].map(|key| said(file.to_str().unwrap(), key).remove(0));
     let info = format!("pkgname = {name}\npkgver = {version}\n");
     let package = packed(&[text(INFO, &info), text(".INSTALL", "true # another script")]);
-    crate::repack::write(package.as_slice(), package.len() as u64, (&name, &version), file).unwrap();
+    let made = file.with_file_name("another");
+    fs::write(&made, package).unwrap();
+    fspec_gate::pack(&made, None, (&name, &version), file).unwrap();
+    fs::remove_file(made).unwrap();
 }
 
 impl Runner for Machine {
@@ -193,6 +198,7 @@ impl Runner for Machine {
                 let owner = self.owners.lock().unwrap().get(args[2]).cloned();
                 Ok(Output { status: i32::from(owner.is_none()), ..ok(owner.into_iter().collect())? })
             }
+            ("pacman", "-Ql") => Ok(Output { stdout: self.files.lock().unwrap().clone(), ..Output::default() }),
             ("pacman-conf", "HookDir") => ok(vec![self.hook_dirs.lock().unwrap().clone()]),
             ("pacman-conf", "DBPath") => ok(vec!["/opt/db/".into()]),
             ("pacman-conf", "CacheDir") => ok(vec!["/opt/cache/".into(), "/srv/cache/".into()]),
@@ -684,7 +690,7 @@ enum Archive {
     Passed,
     /// By an fspec that did not look at install scripts.
     NeverCompared,
-    /// By one that looked at those and at nothing else, and by one that had a list of the places root goes by.
+    /// By one that looked at those and at nothing else, and by one that did not ask about what was shown.
     PassedLess,
     ChangedSince,
 }
@@ -702,7 +708,7 @@ fn to_change(archive: Archive, change: &str) -> (World, Machine, Vec<Desired>) {
             Archive::NeverCompared => fs::remove_file(mark).unwrap(),
             Archive::PassedLess => {
                 let hash = fs::read_to_string(&mark).unwrap().lines().next().unwrap().to_string();
-                let looked_at = "written by fspec: install script, files and directories root goes by, units, rights";
+                let looked_at = "written by fspec: asked about all but what waits for somebody to start or read it";
                 fs::write(mark, if at == 0 { hash } else { format!("{hash}\n{looked_at}\n") }).unwrap();
             }
             Archive::ChangedSince => {
@@ -831,10 +837,12 @@ fn foo_holding(files: &[(&'static str, &[u8])], holds: Vec<Holds>) -> (World, Ma
 }
 
 #[test]
-fn a_hook_that_was_shown_is_installed_without_a_question() {
+fn a_shown_file_that_root_goes_by_is_asked_about_as_one_that_was_shown() {
     let holds = vec![text("usr/share/libalpm/hooks/foo.hook", HOOK), program("usr/bin/foo", 0o755)];
     let (w, m) = foo_holding(&[("alpm.txt", HOOK.as_bytes())], holds);
-    apply(&w, &m, &AS_ANA, &[from_aur("foo")]).unwrap();
+    apply(&w, &m, &SAYS_YES, &[from_aur("foo")]).unwrap();
+    let asked = ASKED.take();
+    assert_eq!((asked.len(), asked[0].items.len(), asked[0].items[0].shown), (1, 1, true), "{asked:?}");
     assert_eq!(m.names(), ["base-devel", "foo"]);
 }
 
@@ -903,6 +911,46 @@ fn a_directory_of_its_name_is_only_its_own_when_no_other_package_has_it() {
         }
         apply(&w, &m, &SAYS_YES, &[from_aur("foo")]).unwrap();
         assert_eq!(asked().len(), questions, "{owner}, {there}");
+    }
+}
+
+#[test]
+fn a_directory_in_opt_is_only_its_own_when_nothing_of_another_package_is_below_it() {
+    let dir = |w: &World, path: &str| fs::create_dir_all(w.paths.system(path)).unwrap();
+    let link = |w: &World, path: &str| {
+        dir(w, "/srv/foo");
+        std::os::unix::fs::symlink(w.paths.system("/srv"), w.paths.system(path)).unwrap();
+    };
+    let real = |w: &World| dir(w, "/opt/foo");
+    let foo = "foo /opt/\nfoo /opt/foo/\nfoo /opt/foo/a\n";
+    // What is on the machine, what pacman says of it, and how many questions there are.
+    type Scene<'a> = (&'a dyn Fn(&World), String, usize);
+    let of: [Scene; 11] = [
+        (&|_| (), String::new(), 0),
+        (&|w| dir(w, "/opt"), "bar /opt/\n".into(), 0),
+        (&real, foo.into(), 0),
+        (&real, format!("{foo}bar /opt/\nbar /opt/foobar/a\nbar /usr/opt/foo/a\n"), 0),
+        (&real, format!("{foo}bar /opt/foo/\n"), 1),
+        (&real, format!("bar /opt/foo/x/y\n{foo}"), 1),
+        (&real, format!("{foo}foo-git /opt/foo/b\n"), 1),
+        (&real, String::new(), 1),
+        (&|w| link(w, "/opt"), foo.into(), 1),
+        (
+            &|w| {
+                dir(w, "/opt");
+                link(w, "/opt/foo");
+            },
+            foo.into(),
+            1,
+        ),
+        (&|w| fs::write(w.paths.system("/opt"), "").unwrap(), String::new(), 1),
+    ];
+    for (at, (make, files, questions)) in of.into_iter().enumerate() {
+        let (w, m) = foo_holding(&[], vec![program("opt/foo/a", 0o755), program("opt/foo/b/c", 0o755)]);
+        make(&w);
+        *m.files.lock().unwrap() = files;
+        apply(&w, &m, &SAYS_YES, &[from_aur("foo")]).unwrap();
+        assert_eq!(asked().len(), questions, "{at}");
     }
 }
 

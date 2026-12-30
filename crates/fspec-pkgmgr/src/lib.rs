@@ -13,15 +13,12 @@ mod flatpak;
 mod managers;
 mod pacman;
 mod pkgs;
-mod places;
 mod previous;
 mod publication;
 mod removal;
-mod repack;
 #[cfg(test)]
 mod tests;
 mod uki;
-mod unseen;
 mod zypper;
 
 use anyhow::{Result, bail};
@@ -37,8 +34,8 @@ pub use aurora::lines as aurora_lines;
 pub use brew::BrewBackend;
 pub use distro::DistroBackend;
 pub use flatpak::FlatpakBackend;
+pub use fspec_gate::{Item as UnseenItem, Unseen};
 pub use managers::{AptBackend, DnfBackend, MossBackend, PacmanBackend, XbpsBackend, ZypperBackend};
-pub use unseen::{Item as UnseenItem, Unseen};
 
 /// Between two steps of a change that has to survive a stop at any point: tests stop here.
 #[cfg(not(test))]

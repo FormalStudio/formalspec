@@ -13,11 +13,12 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 mod aur;
+#[path = "../../fspec-gate/src/tests/crafted.rs"]
+#[allow(dead_code)] // The tests of the gate use the rest.
+mod crafted;
 mod cut;
 pub(crate) mod mac;
 mod removal;
-mod repack;
-mod unseen;
 
 use crate::{
     AptBackend, AtollBackend, AurBackend, BrewBackend, DistroBackend, DnfBackend, FlatpakBackend, MossBackend,

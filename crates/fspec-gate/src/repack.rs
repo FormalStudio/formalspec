@@ -15,7 +15,6 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
-use fspec_core::journal::remove_any;
 use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
 use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 use sha2::{Digest, Sha256};
@@ -70,9 +69,13 @@ pub(crate) fn write(from: impl Read, size: u64, (name, version): (&str, &str), t
     // With its holes filled, which is what the members are written as.
     fits(size, room(dir)?)?;
     // One name, so what a run that was killed left there is gone with the next.
-    remove_any(&dir.join(PART))?;
+    match fs::remove_file(dir.join(PART)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e).context("removing what an earlier run left"),
+        _ => {}
+    }
     let part = tempfile::Builder::new().prefix(PART).rand_bytes(0).tempfile_in(dir)?;
-    let packed = members(from, name, version, Packed::new(part, CHUNK))?.finish();
+    // The account of the build can go on writing to it.
+    let packed = members(from.take(size), name, version, Packed::new(part, CHUNK))?.finish();
     let part = packed.with_context(|| format!("writing {}", to.display()))?;
     part.as_file().set_permissions(fs::Permissions::from_mode(0o644))?;
     part.as_file().sync_all()?;

@@ -3,9 +3,10 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 
+use sha2::{Digest, Sha256};
 use tar::EntryType::{self, Block, Char, Continuous, Directory, Fifo, GNULongName, GNUSparse, XGlobalHeader};
 
-use super::unseen::{Holds, INFO, packed, program, text};
+use super::crafted::{Holds, INFO, packed, program, text};
 use crate::repack::{Kept, Packed, check_end, fits, members, read, write};
 
 fn foo() -> Holds {
@@ -100,7 +101,7 @@ fn every_member_is_in_the_new_archive_as_it_was() {
     let lines: Vec<&str> = mtree.lines().collect();
     assert_eq!((lines[0], lines.len()), ("#mtree", holds.len()), "{mtree}");
     assert!(!mtree.contains("other"), "the build's own list says what pacman leaves out: {mtree}");
-    let elf = foo_hash();
+    let elf = elf_hash();
     for line in [
         "./usr time=0.0 mode=644 uid=0 gid=0 type=dir".to_string(),
         format!("./usr/bin/foo time=0.0 mode=2750 uid=3000000 gid=50 type=file size=5 sha256digest={elf}"),
@@ -115,8 +116,8 @@ fn every_member_is_in_the_new_archive_as_it_was() {
     assert_eq!(repacked(&made).unwrap(), made, "there is one way to write each");
 }
 
-fn foo_hash() -> String {
-    fspec_store::aur::File { bytes: b"\x7fELF\0".to_vec(), executable: true }.sha256()
+pub(super) fn elf_hash() -> String {
+    Sha256::digest(b"\x7fELF\0").iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[test]
@@ -341,4 +342,17 @@ fn only_a_whole_tar_of_this_very_package_is_taken() {
     let sum: u32 = old[..148].iter().chain(&old[156..512]).map(|b| u32::from(*b)).sum::<u32>() + 256;
     old[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
     assert!(repacked(&old).unwrap_err().contains("not the kind of tar that makepkg writes"));
+}
+
+/// The account of the build can go on writing to its file while it is read.
+#[test]
+fn only_as_much_is_read_as_there_was_room_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let to = dir.path().join("foo.pkg.tar.zst");
+    let mut package = packed(&[foo()]);
+    let size = package.len() as u64;
+    package.extend(vec![0; 1 << 20]);
+    let mut left = package.as_slice();
+    write(&mut left, size, ("foo", "1:2.0-1"), &to).unwrap();
+    assert_eq!(left.len(), 1 << 20);
 }

@@ -1543,6 +1543,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "fspec-gate"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "flate2",
+ "libc",
+ "ruzstd",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tar",
+ "tempfile",
+]
+
+[[package]]
 name = "fspec-image"
 version = "0.1.0"
 dependencies = [
@@ -1599,9 +1615,9 @@ dependencies = [
  "fspec-core",
  "fspec-eval",
  "fspec-files",
+ "fspec-gate",
  "fspec-store",
  "fspec-switch",
- "libc",
  "ruzstd",
  "serde",
  "serde_json",

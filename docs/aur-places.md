@@ -1,20 +1,22 @@
 # Which files of an AUR package are asked about
 
-fspec asks about every file of a built AUR package that was not among the files you read, unless its place is on the
-list below. A place is on it when nothing on the system acts on a file there until somebody starts or reads it. A place
-fspec does not know is asked about, so a list that misses one costs a question and not root.
+fspec asks about every file of a built AUR package, unless its place is on the list below. A place is on it when nothing
+on the system acts on a file there until somebody starts or reads it. A place fspec does not know is asked about, so a
+list that misses one costs a question and not root. That you read the same bytes in a file of the AUR changes nothing:
+where a file goes decides what it does, and an empty one in `/var/lib/systemd/linger` is a user whose units start at
+every boot. The question says so when you read what is in it.
 
-The list is `WAITS`, `KINDS` and the rules of `Own` in [places.rs](../crates/fspec-pkgmgr/src/places.rs), and
-[unseen.rs](../crates/fspec-pkgmgr/src/unseen.rs) applies it. What systemd, pacman, D-Bus, polkit, NetworkManager, the
+The list is `WAITS`, `KINDS` and the rules of `Own` in [places.rs](../crates/fspec-gate/src/places.rs), and
+[unseen.rs](../crates/fspec-gate/src/unseen.rs) applies it. What systemd, pacman, D-Bus, polkit, NetworkManager, the
 login screens, the shells and Python look for was taken from their man pages, `systemd-path`, `systemd-analyze unit-paths`
 and the paths in their programs on Arch Linux, with systemd 263, glibc 2.43, pacman 7.1.0, dbus 1.16.6, polkit 128,
-NetworkManager 1.58.1, Python 3.14, fish 4.10 and zsh 5.9.3. A change to the list needs a source here.
+NetworkManager 1.58.1, util-linux 2.42.4, keyutils 1.6.3, bash-completion 2.19.0, Python 3.14, fish 4.10 and zsh 5.9.3. A change to the list needs a source here.
 
 ## Installed without a question
 
 | Place under `/usr` | What reads it, and when | Source |
 | --- | --- | --- |
-| `bin/` | Whoever starts the program by its name | file-hierarchy(7), "/usr/bin/" |
+| `bin/<program>`, and the same in `core_perl`, `site_perl` and `vendor_perl` there | Whoever starts the program by its name. [Below](#names-in-usrbin) is which names pass | file-hierarchy(7), "/usr/bin/"; `/etc/profile.d/perlbin.sh` |
 | `include/`, `lib/cmake/`, `lib/pkgconfig/`, `share/pkgconfig/`, `share/cmake/`, `share/aclocal/`, `share/gir-1.0/`, `share/vala/` | A compiler or build tool, for whoever builds | file-hierarchy(7), "/usr/include/"; pkg-config(1); CMake's `find_package`, "Config Mode Search Procedure"; aclocal(1); g-ir-compiler(1); valac(1) |
 | `share/doc/`, `share/gtk-doc/`, `share/help/`, `share/info/`, `share/licenses/`, `share/man/` | A person, with a viewer. man-db indexes `man/` as the account `man` | file-hierarchy(7), "/usr/share/doc/"; info(1); PKGBUILD(5), `license`; manpath(5) |
 | `share/locale/` | gettext, for the messages of a program that runs | bindtextdomain(3) |
@@ -23,15 +25,84 @@ NetworkManager 1.58.1, Python 3.14, fish 4.10 and zsh 5.9.3. A change to the lis
 | `share/applications/*.desktop` | The menu, and it runs the program when somebody picks it. `mimeapps.list` and `defaults.list` there are asked about | freedesktop.org Desktop Entry and MIME Applications specifications |
 | `share/mime/packages/*.xml` | `update-mime-database`, as a table of file types | freedesktop.org Shared MIME-info specification |
 | `share/glib-2.0/schemas/*.gschema.xml` | `glib-compile-schemas`, as defaults of the program's own settings. A `.gschema.override` changes those of others and is asked about | glib-compile-schemas(1) |
-| `share/bash-completion/completions/`, `share/fish/vendor_completions.d/*.fish`, `share/zsh/site-functions/_*` | The shell, when somebody presses Tab behind the command of that name | bash-completion's README; fish-completions(1), "Where to put completions"; zshcompsys(1), "Autoloaded files" |
+| `share/bash-completion/completions/<program>` and `<program>.bash`, `share/fish/vendor_completions.d/<program>.fish`, `share/zsh/site-functions/_<program>` | The shell, when somebody presses Tab behind the command of that name. [Below](#completions) is when one passes | `_comp_load` in bash-completion; fish-completions(1), "Where to put completions"; zshcompsys(1), "Autoloaded files" |
 | `lib/python3.N/site-packages/` | A program that imports the module. Asked about are `.pth` and every other kind of file beside the modules, `sitecustomize` and `usercustomize`, which Python reads at every start, and a module that would come before one of another package | Python's `site` module; the order of `importlib.machinery.FileFinder` |
 | `lib/node_modules/<module>/` | A program that loads the module, unless another package has that directory | Node.js documentation, "Loading from node_modules folders" |
 | `lib/<name>/`, `share/<name>/` | The package's own programs | file-hierarchy(7), "/usr/lib/" and "Vendor packages" |
+| `/opt/<name>/` | The package's own programs. [Below](#opt) is when it passes | Filesystem Hierarchy Standard 3.0, 3.13 "/opt" |
 
 `<name>` is the name of the package or of its package base in any case, without `-bin`, `-git`, `-svn`, `-hg`, `-bzr`,
 `-cvs`, `-darcs` and `-fossil` (Arch's VCS package guidelines and AUR submission guidelines). The directory is not its
 own when a package of another name has it on the machine, alone or with this one (`pacman -Qqo`), nor when `<name>` is one that something else reads: every
 name that ends in `.d` or starts with `python`, and those in `READERS`, from the table below.
+
+### Names in /usr/bin
+
+Programs that run as root look for others by name and do without them when they are not there. A package that brings one
+has it started from then on. Two rules keep that from happening unasked.
+
+A program passes only when its name is that of the package, or that with `-`, `_` or `.` and more behind it, in any case,
+or when a file you read has it behind a `bin/`. Any other name was not told to anybody, and is asked about. `git foo`
+starts `git-foo`, so a package `foo` with an unnamed `git-foo` asks, and one called `git-foo` does not.
+
+These are asked about in any package and also when they were named, since nobody has to choose them (`HELPERS`):
+
+| Name | What starts it | Source |
+| --- | --- | --- |
+| `mount.<type>`, `umount.<type>` | mount and umount, for a file system of that type | mount(8), "External helpers"; umount(8), `--internal-only` |
+| `fsck.<type>`, `mkfs.<type>` | fsck, mkfs, and systemd at boot | fsck(8), mkfs(8), systemd-fsck@.service(8), systemd-makefs@.service(8) |
+| `request-key` | The kernel, for a key that is not there | request-key(8) |
+| `key.<type>`, `cifs.<type>`, `nfsidmap` | `request-key`, by its settings | request-key.conf(5) and `/etc/request-key.conf`; cifs.upcall(8), cifs.idmap(8), nfsidmap(8) |
+| `bridge-stp`, `critical_overtemp`, `drbdadm`, `hotplug`, `init`, `modprobe`, `nfs_cache_getent`, `nfsdcltrack`, `ocfs2_hb_ctl`, `poweroff`, `reboot`, `tomoyo-init` | The kernel | Linux 6.18: `net/bridge/br_private.h`, `drivers/macintosh/windfarm_core.c`, `drivers/block/drbd/drbd_main.c`, `drivers/base/Kconfig`, `init/main.c`, `kernel/module/Kconfig`, `fs/nfs/cache_lib.c`, `fs/nfsd/nfs4recover.c`, `fs/ocfs2/stackglue.c`, `kernel/reboot.c`, `security/tomoyo/Kconfig` |
+| `sendmail` | cron, anacron and at, with what a job said | crond(8), and the path in anacron and atd |
+| `nscd`, `sss_cache`, `pam_tally2` | useradd and the programs like it | the paths in them |
+| `resolvconf`, `netconfig` | NetworkManager, openvpn | NetworkManager.conf(5), `rc-manager`; the path in `dns-updown` |
+| `service`, `rc-service`, `invoke-rc.d`, `sv` | dhcpcd's hooks | `dhcpcd-run-hooks` |
+| `multipathd`, `vdo` | `blkdeactivate`, at the end of a session of the machine | the script |
+| `weak-modules`, `restorecon` | dkms; `augenrules` | the scripts |
+
+The paths come from all programs and scripts of 59 packages that have services, helpers and hooks, compared with what is
+installed. More than eight unnamed programs are one question; a helper is always one of its own.
+
+### Completions
+
+Root's shell loads a completion too, so one passes only for a program that the same package has in `/usr/bin`. For bash
+and fish the name of the file decides. zsh goes by the first line instead: `compinit` reads `#compdef` and the commands
+behind it, or an option or a context such as `-default-` that stands for much more. So each word there has to be such a
+program as well, or `#autoload` has to stand alone. A link, or a first line that is not text or longer than 4 KiB, is
+asked about. zsh looks in `site-functions` before its own directories, so names of its completion system and builtins
+(`_main_complete`, `_complete`, `_normal`, `_files`) are asked about in every package:
+[zsh-own.txt](../crates/fspec-gate/src/zsh-own.txt), from `Completion/Base`, `Completion/Zsh` and the `Type` and `Utility`
+directories of zsh 5.9, and every function there that starts with a bare `#autoload`.
+
+### /opt
+
+`/opt/<name>/` is for the package `<name>` by the standard, and nothing looks in there by itself. It passes when all of
+this holds:
+
+- `<name>` is the name of the package, as it is written or without the ending of its variant. The case counts.
+- The build makes that one package. Another one of the same build could have what starts something in there.
+- `/opt` and `/opt/<name>` are not there yet or are directories. Behind a link it would be another place.
+- No package of another name has anything in it (`pacman -Ql`), and neither does somebody who made it by hand.
+- Nothing else in the package acts: each of its other files passes by this page, and it has no install script. A unit, a
+  hook, a line in `ld.so.conf.d` or `profile.d` or a link from a place that is searched can start what is in
+  `/opt/<name>`, and says so in too many ways to read it. So with one of these both are asked about, also when you read
+  the unit.
+- `<name>` is not in `READERS` or `OPT_READERS`, where something looks:
+
+| Name in `/opt` | What looks there | Source |
+| --- | --- | --- |
+| `bin`, `doc`, `include`, `info`, `lib`, `man` | Kept for the administrator | Filesystem Hierarchy Standard 3.0, 3.13.2 |
+| `sbin`, `share`, `var` | man-db; cupsd, for drivers; the package manager opkg | `/etc/man_db.conf`; the path in `cups-driverd`; zsh's `_opkg` |
+| `cni`, `containerd`, `nri` | Container runtimes run plugins as root | `containerd config default`: `bin_dirs`, `bin_dir`, `path` and `plugin_path` |
+| `local`, `pkg` | bash, for builtins that are loaded | `BASH_LOADABLES_PATH` in bash |
+| `virtualbox` | libvirt loads its library | the path in `libvirt_driver_vbox.so` |
+| `openssl` | Qt, for certificates it trusts | the path in `libQt6Network.so` |
+| `cups`, `gnome`, `gnu`, `homebrew`, `rh`, `freeware`, `sfw` | foomatic-rip; xdg-utils; info; sqlite3_rsync; dkms; configure scripts | the paths in them |
+
+A setuid program, one with capabilities, a device and what others than root can change are asked about in there one by one.
+
+### Empty directories and rights
 
 An empty directory passes in all of these places, and as `/var/lib/<name>/` and `/var/cache/<name>/`. Any other empty one
 is asked about. Files with setuid, setgid or capabilities, devices, and whatever others than root can change are asked
@@ -56,7 +127,7 @@ Everything else is. This table is why some places are not on the list above, and
 | `dbus-1/` | The bus starts system services as root, and its policy says who may talk to them | dbus-daemon(1) |
 | `polkit-1/` | polkit runs its rules and reads its actions | polkit(8) |
 | `NetworkManager/` | Its dispatcher runs scripts as root, and it loads plugins and connections | NetworkManager.conf(5), NetworkManager-dispatcher(8) |
-| `/etc/profile.d`, `bash.bashrc`, `fish/vendor_conf.d`, `fish/vendor_functions.d`, `zsh/`, other names in `zsh/site-functions/` | Every shell that starts. zsh and fish take a function there over their own of the same name | bash(1), fish-language(1), zsh(1), `$fpath` and `$fish_function_path` in a shell |
+| `/etc/profile.d`, `bash.bashrc`, `fish/vendor_conf.d`, `fish/vendor_functions.d`, `zsh/`, other names in `zsh/site-functions/` and in the directories of completions | Every shell that starts. zsh and fish take a function there over their own of the same name | bash(1), fish-language(1), zsh(1), `$fpath` and `$fish_function_path` in a shell |
 | `/etc/xdg/autostart`, `xsessions/`, `wayland-sessions/`, `gdm/`, `sddm/`, `lightdm/`, `gnome-session/`, `X11/` | The login screen and the start of a session | freedesktop.org Desktop Application Autostart Specification, sddm.conf(5), xorg.conf.d(5), systemd-xdg-autostart-generator(8) |
 | `/etc/cron*`, `/var/spool/cron` | cron | cron(8), crontab(5) |
 | `/usr/lib/*.so*`, `/etc/ld.so.*`, `glibc-hwcaps/` | Every program that needs that library. `ldconfig`, which pacman runs, gives the name of an existing library to a new file with the same soname | ld.so(8), ldconfig(8), and a run: `libz.so.9.9` with the soname `libz.so.1` took the link `libz.so.1` over |
@@ -71,7 +142,8 @@ package is refused otherwise, and so is one with a file in `credstore.encrypted`
 
 ## What the question looks like
 
-A file outside these places comes with its text, up to 1 MiB, or with its size and sha256. When a directory such as
+A file outside these places comes with its text, up to 1 MiB, or with its size and sha256, and says whether that text was
+in a file you read. When a directory such as
 `/opt/<name>/` or `/usr/lib/<other name>/` has more than eight of them they are one item: how many, how large, a list,
 and one sha256 over the list and every file in it. Text is shown up to 64 KiB for a file in such a directory. A package
 that needs more than 32 MiB of this is refused.
@@ -79,7 +151,10 @@ that needs more than 32 MiB of this is refused.
 ## What this does not cover
 
 - **What the package's programs do** once somebody, or something that was agreed to, starts them.
-- **Names that something already tries to start.** A program in `/usr/bin` that a script, a unit or another package looks
-  for and does not find today is found once it is there. The same goes for a module some program imports when it exists.
-- **Completions**, which run in the shell of whoever presses Tab, root included.
+- **A name that was told to you.** A program in `/usr/bin` that carries the name of the package or stands in its files, and
+  that a service you have looks for and is not in the table above, is found once it is there. The same goes for a module
+  some program imports when it exists.
+- **Completions of the package's own commands**, which run in the shell of whoever presses Tab behind them, root included.
+- **What was in `/opt/<name>` or refers to it from elsewhere**: a unit you wrote yourself, or one of another package, that
+  starts something there.
 - **Data with a fault in what reads it**, such as a font or an icon made to break the program that draws it.

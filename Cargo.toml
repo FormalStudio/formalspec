@@ -42,6 +42,7 @@ fspec-core = { path = "crates/fspec-core" }
 fspec-dev = { path = "crates/fspec-dev" }
 fspec-eval = { path = "crates/fspec-eval" }
 fspec-store = { path = "crates/fspec-store" }
+fspec-gate = { path = "crates/fspec-gate" }
 fspec-files = { path = "crates/fspec-files" }
 fspec-sources = { path = "crates/fspec-sources" }
 fspec-pkgmgr = { path = "crates/fspec-pkgmgr" }

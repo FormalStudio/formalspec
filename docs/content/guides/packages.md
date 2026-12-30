@@ -183,11 +183,13 @@ apply to them.
   older fspec built has no record of it: fspec says so and leaves it out, and the next `fspec apply`
   compares it and installs it again.
 - **What else the build made is asked about too**, unless nothing acts on it until you start or read it.
-  Programs in `/usr/bin`, libraries and data in the package's own `/usr/lib/<name>` and
-  `/usr/share/<name>`, documentation, icons, fonts and menu entries install without a question. A
-  service, a hook, a file in `/etc` or `/opt`, a library in `/usr/lib` or anything in a place fspec does
-  not know was either one of the files you read, or fspec prints it after the build and asks before it
-  installs. Many files in one directory, as in `/opt/<name>`, are one entry with a list. A package that
+  Programs in `/usr/bin` that carry the package's name or that its files name, their completions,
+  libraries and data in the package's own `/usr/lib/<name>` and `/usr/share/<name>`, documentation,
+  icons, fonts and menu entries install without a question. So does `/opt/<name>`, when the package has
+  no install script and nothing else that acts. A service, a hook, a file in `/etc`, a library in
+  `/usr/lib`, a program under another name or anything in a place fspec does not know is printed after
+  the build, and fspec asks before it installs. That goes for a file you read too: the question then says
+  so. Many files in one directory are one entry with a list. A package that
   has these from upstream's archive asks at every new build. Without a terminal the apply fails, and
   `fspec app review` shows what to pass to `--approve-built`. The whole list, with the source of each
   place, is in [aur-places.md](https://github.com/FormalStudio/formalspec/blob/main/docs/aur-places.md).
