@@ -205,21 +205,60 @@ What is shown has to be what runs, so a PKGBUILD or install script that is not
 text is refused, at the review and again before a build, control characters are
 spelled out, and every line of a file is behind a gutter that no line of the
 review itself has. In a terminal fspec wraps long lines itself, so the rest of
-one is behind the gutter too. Which file is the install script only bash knows for
-sure, so each built package is asked too: unless its `.INSTALL` is byte for byte
-one of the text files shown, or it has none, it is not installed.
+one is behind the gutter too.
+
+pacman reads a package with libarchive, which takes a dozen formats, and a reader
+beside it finds other members in the same bytes than pacman installs. So the
+archive a build leaves is read once and never installed. fspec takes a tar as
+makepkg writes it, member by member, and writes those into an archive of its own
+([repack.rs](../crates/fspec-pkgmgr/src/repack.rs)): one format, one way to write
+each member, names, owners, modes, times and capabilities as they were. That file
+goes to root's cache, and it is the one that is shown, hashed, recorded and given
+to pacman. Whatever fspec does not know refuses the package: another format or
+kind of file, an attribute without a known meaning, a name that is not the plain
+path of a file or not UTF-8, two members of one name, a hard link with a content.
+The `.MTREE`, by which pacman picks the members it installs, is written anew over
+the ones that are there. The signature of a package is a file beside it that a
+local build does not have.
+
+Which file is the install script only bash knows for sure, so each built package
+is asked too: unless its `.INSTALL` is byte for byte one of the text files shown,
+or it has none, it is not installed. The rest of it is read the same way
+([unseen.rs](../crates/fspec-pkgmgr/src/unseen.rs)), and the default is to ask: a
+file that was not among those shown is printed like them and asked about before
+`pacman -U`, unless its place is one that nothing acts on until somebody starts or
+reads the file. Those places are a short list, each with its source, in
+[aur-places.md](aur-places.md): `/usr/bin`, documentation, icons and the like, and
+the package's own `/usr/lib/<name>` and `/usr/share/<name>`. A list of the places
+root does go by missed some in every version of it, and with this one a gap costs a
+question. A link is asked about with the text it leads to, many files of one
+directory are one item with a list and a hash over all of them, and with nobody to
+answer the package is not installed. Refused without a question is a package that
+writes where pacman and fspec keep their own state (`DBPath`, `CacheDir` and
+`GPGDir` of `pacman.conf` included), that has a hook, a unit or a setting of
+systemd or pacman that nobody can be shown or that others than root can change, a
+directory of those included, or that has a hard link to anything but a plain file
+of its own. The review does not cover what the package's programs do once someone,
+a shown hook or script, or another package's hook starts them.
+Reading and writing an archive takes a bounded amount of memory: it is compressed
+8 MiB at a time, a name may be as long as Linux takes, and one with more names than
+fit in 512 MiB is refused. So is one that is larger than what is free on the disk of
+the cache, holes counted.
 A package that passes gets its hash recorded beside it in the cache
 (`<file>.passed`), and every `pacman -U` of an apply, a rollback or a recovery
 after a crash goes through `DistroBackend::run`, which refuses a built package
-without that record or with other bytes. A rollback has no review to compare
-with, so it goes by the record. One it refuses, such as a package an older fspec
-built, stays out, and the next apply compares it and installs it again.
+without that record, with the record of an fspec that looked at less, or with
+other bytes. An archive that an older fspec left in the cache as the build made it
+counts as no build, so the package is built again when it is needed. A rollback has
+no review to compare with, so it goes by the record. One it refuses, such as a
+package an older fspec built, stays out, and the next apply compares it and
+installs it again.
 `fspec update <name>` prints the files in a terminal and asks, and away from one
 it fails; `fspec app` takes the name of a review instead
 ([shell-install.md](shell-install.md#aur-packages)). A plain `fspec update` leaves
 AUR packages where they are, so a nightly job never moves one. An apply asks
-nothing: it fetches the locked commit, compares the hash, and builds those files
-or none.
+nothing but that one question about what came out of a build: it fetches the locked
+commit, compares the hash, and builds those files or none.
 
 The build is part of the apply's system scope, as the account that started it
 (`SUDO_USER` or `PKEXEC_UID`), through `runuser` with an emptied environment and a

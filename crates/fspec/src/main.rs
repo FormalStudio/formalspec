@@ -143,6 +143,9 @@ enum Command {
         /// checked the spec against it, `none` for none.
         #[arg(long, hide = true, requires = "local")]
         app_had: Option<String>,
+        /// See `fspec app install --approve-built`. Set for the root end of one.
+        #[arg(long, hide = true, requires = "local")]
+        approve_built: Vec<String>,
         /// Leave out the new secrets no key on this machine decrypts, with a warning for each,
         /// instead of failing. The installer's first apply runs with it.
         #[arg(long)]
@@ -872,7 +875,9 @@ fn main() -> Result<()> {
             undo_installs,
             app_change,
             app_had,
+            approve_built,
         } => {
+            app::aur::approve_built(approve_built);
             let subject = match all {
                 true => "all".to_string(),
                 false => host.clone().unwrap_or_else(local_hostname),
@@ -881,7 +886,7 @@ fn main() -> Result<()> {
                 true => Operation::new(Kind::Apply, &subject, "Applying every host", None),
                 false => Operation::new(Kind::Apply, &subject, format!("Applying {subject}"), Some(&subject)),
             };
-            fspec_core::activity::run(op, || {
+            let applied = fspec_core::activity::run(op, || {
                 let (wait, skip) = (!*no_wait, *skip_undecryptable_secrets);
                 let early = !*all && !*local && names_this_machine(host.as_deref());
                 let spec =
@@ -976,7 +981,14 @@ fn main() -> Result<()> {
                     return fspec_remote::apply_all(&spec.hosts, &this, apply_one);
                 }
                 apply_one(named(&spec, host.as_deref())?)
-            })
+            });
+            if let Err(e) = &applied
+                && e.is::<app::aur::NeedsBuilt>()
+            {
+                eprintln!("Error: {e:?}");
+                std::process::exit(app::aur::NEEDS_BUILT);
+            }
+            applied
         }
         Command::Adopt { path, host } => {
             let spec = bootstrap::evaluate(&spec_path)?;
@@ -2258,7 +2270,9 @@ fn apply_local(
     let mut skipped = Vec::new();
     for scope in scopes {
         if scope == Scope::System && is_live(paths) && !is_root(env.runner.as_ref())? {
+            let built: Vec<String> = app::aur::built_args().collect();
             let mut args = vec!["apply", "--local"];
+            args.extend(built.iter().map(String::as_str));
             if !wait {
                 args.push("--no-wait");
             }
@@ -2782,6 +2796,9 @@ fn sudo_fspec(
     if !out.status.success() {
         if let Some(why) = out.status.code().filter(|_| how == app::Escalate::Pkexec).and_then(app::pkexec_failure) {
             bail!("{what} {}: {why}", command[0]);
+        }
+        if out.status.code() == Some(app::aur::NEEDS_BUILT) {
+            return Err(app::aur::NeedsBuilt::elsewhere().into());
         }
         bail!("{what} {} failed", command[0]);
     }

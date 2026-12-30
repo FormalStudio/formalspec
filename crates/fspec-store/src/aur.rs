@@ -152,23 +152,9 @@ impl Tree {
         )
     }
 
-    /// Fails when pacman would run an install script that is not one of these files as text, which is what someone was
-    /// shown. `scripts` is a tar with every `.INSTALL` of a package built from them.
-    pub fn check_installs(&self, scripts: &[u8]) -> Result<()> {
-        for entry in tar::Archive::new(scripts).entries()? {
-            let mut entry = entry?;
-            let mut script = Vec::new();
-            entry.read_to_end(&mut script)?;
-            let shown = |(path, file): (&String, &File)| file.bytes == script && self.text(path).is_some();
-            // pacman follows a link to what else the package has.
-            if !entry.header().entry_type().is_file() || !self.0.iter().any(shown) {
-                bail!(
-                    "pacman would run an install script as root that is not one of the text files you were shown: the \
-                     build writes or changes it, or the PKGBUILD names a file that is not text"
-                );
-            }
-        }
-        Ok(())
+    /// Whether `bytes` are those of a file someone was shown as text.
+    pub fn shows(&self, bytes: &[u8]) -> bool {
+        self.0.iter().any(|(path, file)| file.bytes == bytes && self.text(path).is_some())
     }
 
     /// The paths in the order to read them: the PKGBUILD, what runs at install, the rest, and the
@@ -222,7 +208,7 @@ impl Tree {
 }
 
 /// The files that each `install=` in the text of a PKGBUILD names, as far as it writes them out. What bash puts together
-/// only shows in the package it makes: [`Tree::check_installs`].
+/// only shows in the package it makes.
 fn installs(pkgbuild: &str) -> BTreeSet<String> {
     let code = pkgbuild.lines().filter(|l| !l.trim_start().starts_with('#'));
     let named = code.flat_map(|line| {
@@ -549,38 +535,13 @@ mod tests {
     }
 
     #[test]
-    fn a_built_package_runs_nothing_at_install_but_a_text_of_its_files() {
-        use tar::EntryType::{Link, Regular, Symlink};
+    fn only_the_bytes_of_a_text_file_were_shown() {
         let files = tree(&[("PKGBUILD", b"a"), ("sub/setup", b"b"), ("hook.bin", b"true\0"), ("empty", b"")]);
         let dir = tempfile::tempdir().unwrap();
         files.write(dir.path()).unwrap();
         assert_eq!(Tree::read(dir.path()).unwrap(), files);
-        let check = |scripts: &[(tar::EntryType, &[u8])]| {
-            let mut tar = tar::Builder::new(Vec::new());
-            for (kind, bytes) in scripts {
-                let mut h = tar::Header::new_ustar();
-                h.set_entry_type(*kind);
-                h.set_size(bytes.len() as u64);
-                h.set_mode(0o644);
-                match kind {
-                    Regular => tar.append_data(&mut h, ".INSTALL", *bytes).unwrap(),
-                    _ => tar.append_link(&mut h, ".INSTALL", "usr/bin/foo").unwrap(),
-                }
-            }
-            files.check_installs(&tar.into_inner().unwrap()).map_err(|e| e.to_string())
-        };
-        check(&[]).unwrap();
-        check(&[(Regular, b"b")]).unwrap();
-        for scripts in [
-            &[(Regular, &b"true\0"[..])][..],
-            &[(Regular, b"c")],
-            &[(Regular, b"b\n")],
-            &[(Symlink, b"")],
-            &[(Link, b"")],
-            &[(Regular, b"b"), (Regular, b"c")],
-        ] {
-            let err = check(scripts).unwrap_err();
-            assert!(err.contains("not one of the text files you were shown"), "{err}");
+        for (bytes, shown) in [(&b"b"[..], true), (b"", true), (b"true\0", false), (b"c", false), (b"b\n", false)] {
+            assert_eq!(files.shows(bytes), shown, "{bytes:?}");
         }
     }
 }

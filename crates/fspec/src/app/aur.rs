@@ -3,15 +3,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::io::{IsTerminal, Write};
+use std::io::{BufRead, IsTerminal, Write};
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
+use fspec_core::facts::local_hostname;
 use fspec_core::fetch::LiveFetch;
 use fspec_core::lock::LockedPkg;
 use fspec_core::{Lock, Paths};
+use fspec_pkgmgr::Unseen;
 use fspec_sources::aur::{Build, NOT_REVIEWED, review_id};
 use fspec_sources::update::Update;
 use fspec_store::aur::File;
@@ -30,6 +33,33 @@ impl fmt::Display for NeedsReview {
 }
 
 impl std::error::Error for NeedsReview {}
+
+/// Nobody has agreed to what came out of a build and can act before anybody starts it.
+#[derive(Debug)]
+pub struct NeedsBuilt(String);
+
+/// What the root end of an apply exits with for a [`NeedsBuilt`], which its parent has to tell from other failures.
+pub const NEEDS_BUILT: i32 = 3;
+
+impl NeedsBuilt {
+    /// As the parent of the process that found it says it.
+    pub fn elsewhere() -> NeedsBuilt {
+        NeedsBuilt(
+            "a package built from the AUR brings something that was not among the files anybody was shown and can act \
+             before anybody starts it, so nothing was installed; `fspec app review <id>` shows it and names what --approve-built takes, \
+             and the same command in a terminal asks"
+                .into(),
+        )
+    }
+}
+
+impl fmt::Display for NeedsBuilt {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NeedsBuilt {}
 
 #[derive(Serialize, Debug)]
 pub struct Review {
@@ -56,6 +86,22 @@ struct Package {
     on: Vec<String>,
     url: String,
     files: Vec<Shown>,
+    /// What this machine built from them that waits for a yes of its own.
+    built: Vec<Built>,
+}
+
+#[derive(Serialize, Debug)]
+struct Built {
+    /// What `--approve-built` takes.
+    approve: String,
+    #[serde(flatten)]
+    unseen: Unseen,
+}
+
+impl Built {
+    fn of(unseen: Unseen) -> Result<Built> {
+        Ok(Built { approve: unseen.id()?, unseen })
+    }
 }
 
 #[derive(Serialize, Debug)]
@@ -115,7 +161,10 @@ pub fn review(paths: &Paths, spec_path: &Path, e: &Entry, host: &str, place: &Pl
     let before = old.pkg(&id.0, &id.1);
     let changed = new.lock.pkg(&id.0, &id.1) != before;
     let name = review_id(&id.0, &id.1, before, &builds)?;
-    let review = shown(e.id(), name, listed, changed, &builds, &held(before), &LiveFetch::new())?;
+    let mut review = shown(e.id(), name, listed, changed, &builds, &held(before), &LiveFetch::new())?;
+    if host == local_hostname() {
+        review.add_built(paths, &builds)?;
+    }
     let pins = builds.iter().map(|b| (b.locked.base.clone(), b.locked.rev.clone())).collect();
     let path = record_path(&cache()?, &review.review).context("a review is named by a hash")?;
     fspec_core::flock::write_atomic(&path, &serde_json::to_vec(&Record { id: e.id(), pins })?)?;
@@ -174,6 +223,7 @@ fn shown(
             on: b.on.clone(),
             url: format!("{}/pkgbase/{}", fspec_store::aur::AUR, b.locked.base),
             files: b.tree.reading_order().into_iter().map(file).collect(),
+            built: vec![],
         })
     };
     Ok(Review {
@@ -215,6 +265,13 @@ fn list(all: &[String], between: &str) -> String {
 }
 
 impl Review {
+    fn add_built(&mut self, paths: &Paths, builds: &[Build]) -> Result<()> {
+        for (p, b) in self.packages.iter_mut().zip(builds) {
+            p.built = fspec_pkgmgr::aur_unseen(paths, &b.locked)?.into_iter().map(Built::of).collect::<Result<_>>()?;
+        }
+        Ok(())
+    }
+
     /// As JSON that a terminal can be shown too: what [`acts`] is written as an escape, which a parser reads back.
     pub fn json(&self) -> Result<String> {
         let mut out = String::new();
@@ -229,18 +286,24 @@ impl Review {
 
     /// As stdout is to have it.
     pub fn printed(&self) -> String {
-        let terminal = std::io::stdout().is_terminal();
-        self.within(terminal.then(|| columns(crate::progress::size(libc::STDOUT_FILENO).map(|(_, columns)| columns))))
+        printed(self)
     }
+}
 
-    /// In a terminal of `columns`, where what is too long goes on behind the gutter: the terminal would go on in
-    /// its first column, where only the review's own lines start.
-    fn within(&self, columns: Option<usize>) -> String {
-        let text = self.to_string();
-        match columns {
-            Some(columns) => text.lines().map(|l| wrapped(l, columns) + "\n").collect(),
-            None => text,
-        }
+/// `shown`, a [`Review`] or a [`Built`], as stdout is to have it.
+fn printed(shown: &dyn fmt::Display) -> String {
+    let terminal = std::io::stdout().is_terminal();
+    let columns = || columns(crate::progress::size(libc::STDOUT_FILENO).map(|(_, columns)| columns));
+    within(shown, terminal.then(columns))
+}
+
+/// In a terminal of `columns`, where what is too long goes on behind the gutter: the terminal would go on in
+/// its first column, where only the review's own lines start.
+fn within(shown: &dyn fmt::Display, columns: Option<usize>) -> String {
+    let text = shown.to_string();
+    match columns {
+        Some(columns) => text.lines().map(|l| wrapped(l, columns) + "\n").collect(),
+        None => text,
     }
 }
 
@@ -299,14 +362,15 @@ impl fmt::Display for Review {
                     None if p.was.is_some() => " (new)",
                     None => "",
                 };
-                // A name with a space in it could end in what reads as one of the notes.
-                let path = spelled(&file.path, |c| acts(c) || c.is_whitespace());
-                writeln!(f, "--> {path}{note}")?;
+                writeln!(f, "--> {}{note}", name(&file.path))?;
                 match &file.text {
                     None => writeln!(f, "(not text: {} bytes, sha256 {})", file.size, file.sha256)?,
                     Some(_) if same => {}
-                    Some(text) => plain(text).lines().try_for_each(|l| writeln!(f, "{GUTTER}{l}"))?,
+                    Some(text) => content(f, text)?,
                 }
+            }
+            for built in &p.built {
+                writeln!(f, "{built}Built {}", built.approve)?;
             }
         }
         if !self.repo.is_empty() {
@@ -318,6 +382,126 @@ impl fmt::Display for Review {
             review => writeln!(f, "Review {review}"),
         }
     }
+}
+
+/// As many files of a directory are listed, and as many paths named in an error.
+const LISTED: usize = 20;
+const NAMED: usize = 10;
+
+impl fmt::Display for Built {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let Unseen { package, version, items, .. } = &self.unseen;
+        writeln!(f, "==> {} {} is built, and this was not among its files:", line(package), line(version))?;
+        for item in items {
+            writeln!(f, "--> {}", name(&item.path))?;
+            writeln!(f, "({})", line(&item.why))?;
+            let (mode, owner) = (line(&item.mode), line(&item.owner));
+            match (&item.link, &item.text) {
+                (Some(to), None) => writeln!(f, "(a link to {})", name(to))?,
+                (Some(to), Some(text)) => {
+                    writeln!(f, "(a link to {}, which says this)", name(to))?;
+                    content(f, text)?;
+                }
+                (None, Some(text)) if item.files.is_some() => {
+                    let lines = text.lines().count();
+                    content(f, &text.lines().take(LISTED).collect::<Vec<_>>().join("\n"))?;
+                    if lines > LISTED {
+                        writeln!(f, "(and {} more lines, which --json has)", lines - LISTED)?;
+                    }
+                }
+                (None, Some(text)) => content(f, text)?,
+                (None, None) => writeln!(f, "({} bytes, sha256 {})", item.size, line(&item.sha256))?,
+            }
+            if let Some(files) = item.files {
+                writeln!(f, "({files} files of {} bytes, sha256 {})", item.size, line(&item.sha256))?;
+            }
+            writeln!(f, "(mode {mode}, owner {owner})")?;
+        }
+        Ok(())
+    }
+}
+
+/// A path on a line of the review's own. One with a space in it could end in what reads as one of the notes.
+fn name(path: &str) -> String {
+    spelled(path, |c| acts(c) || c.is_whitespace())
+}
+
+fn content(f: &mut fmt::Formatter, text: &str) -> fmt::Result {
+    plain(text).lines().try_for_each(|l| writeln!(f, "{GUTTER}{l}"))
+}
+
+/// What `--approve-built` was given to this process.
+static BUILT: OnceLock<Vec<String>> = OnceLock::new();
+
+pub fn approve_built(names: &[String]) {
+    let _ = BUILT.set(names.to_vec());
+}
+
+/// [`approve_built`] as arguments of another fspec.
+pub fn built_args() -> impl Iterator<Item = String> {
+    BUILT.get().into_iter().flatten().flat_map(|name| ["--approve-built".to_string(), name.clone()])
+}
+
+/// Puts a question to someone and has their answer.
+type Ask<'a> = &'a dyn Fn(&str) -> Result<bool>;
+
+/// Whether what came out of a build and can act before anybody starts it may be installed: someone at this terminal
+/// says so, or did by its name.
+pub fn agree(unseen: &Unseen) -> Result<()> {
+    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    agreed_to(
+        unseen,
+        BUILT.get().map(Vec::as_slice).unwrap_or_default(),
+        terminal.then_some(&|question| answered(question, std::io::stdin(), std::io::stdin().lock())),
+    )
+}
+
+fn agreed_to(unseen: &Unseen, names: &[String], ask: Option<Ask>) -> Result<()> {
+    let built = Built::of(unseen.clone())?;
+    if names.contains(&built.approve) {
+        return Ok(());
+    }
+    let Some(ask) = ask else {
+        let mut paths: Vec<String> = unseen.items.iter().take(NAMED).map(|item| name(&item.path)).collect();
+        if unseen.items.len() > NAMED {
+            paths.push(format!("and {} more", unseen.items.len() - NAMED));
+        }
+        return Err(NeedsBuilt(format!(
+            "it brings {}: not among the files anybody was shown, and able to act before anybody starts it; nobody is \
+             here to ask, so run this again in a terminal, or read it with `fspec app review` and pass its name with \
+             --approve-built",
+            paths.join(", ")
+        ))
+        .into());
+    };
+    let question =
+        "Once it is installed, any of this may act before anybody starts it, also as root. Install it? [y/N] ";
+    match ask(&format!("{}\n{question}", printed(&built)))? {
+        true => Ok(()),
+        false => bail!("what the build made was not agreed to"),
+    }
+}
+
+/// Asks at `terminal`, which `from` reads. What was typed ahead of the question, during a build that can take an hour,
+/// is no answer to it.
+fn answered(question: &str, terminal: impl AsFd, from: impl BufRead) -> Result<bool> {
+    print!("{question}");
+    std::io::stdout().flush()?;
+    // SAFETY: tcflush drops the unread input of the descriptor it is given.
+    unsafe { libc::tcflush(terminal.as_fd().as_raw_fd(), libc::TCIFLUSH) };
+    yes(from)
+}
+
+fn yes(mut from: impl BufRead) -> Result<bool> {
+    let mut answer = String::new();
+    from.read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+}
+
+/// What an operation that failed with `e` says it lacks.
+pub(super) fn code(e: &anyhow::Error) -> Option<String> {
+    let review = e.is::<NeedsReview>().then_some("review");
+    review.or(e.is::<NeedsBuilt>().then_some("built")).map(str::to_string)
 }
 
 /// Prints the review of `e` and returns its name once someone at this terminal says yes.
@@ -352,9 +536,7 @@ fn confirm(review: &Review) -> Result<()> {
     let review = review.printed();
     print!("{review}\nThis runs as you while it builds, and as root where a .install file says so. Build it? [y/N] ");
     std::io::stdout().flush()?;
-    let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer)?;
-    match matches!(answer.trim(), "y" | "Y" | "yes") {
+    match yes(std::io::stdin().lock())? {
         true => Ok(()),
         false => bail!("the AUR's files were not agreed to, so nothing changed"),
     }
@@ -432,6 +614,7 @@ mod tests {
 
     use fspec_core::fetch::MapFetch;
     use fspec_core::lock::LockedAur;
+    use fspec_pkgmgr::UnseenItem;
     use fspec_store::aur::Tree as Files;
 
     use super::*;
@@ -578,6 +761,7 @@ mod tests {
                     repo: vec![bad()],
                     on: vec![bad()],
                     url: bad(),
+                    built: vec![],
                     files: vec![Shown {
                         path: bad(),
                         text: Some(bad()),
@@ -598,6 +782,7 @@ mod tests {
                     on: vec![],
                     url: "u".into(),
                     files: vec![],
+                    built: vec![],
                 },
             ],
             repo: [bad()].into(),
@@ -680,7 +865,7 @@ mod tests {
     fn what_a_terminal_wraps_goes_on_behind_the_gutter() {
         const HEADING: &str = "--> foo.install (as it was)";
         let own = |r: &Review, columns: usize| -> Vec<String> {
-            let rows = rows(&r.within(Some(columns)), columns);
+            let rows = rows(&within(&r, Some(columns)), columns);
             rows.into_iter().filter(|row| !row.starts_with(GUTTER)).collect()
         };
         for columns in [20, 41, 80, 200] {
@@ -691,7 +876,7 @@ mod tests {
             for pad in pads.map(|c| c.to_string().repeat(room / drawn(c)) + &" ".repeat(room % drawn(c))) {
                 let r = review_of(&format!("{pad}{HEADING}"));
                 assert_eq!(own(&r, columns), honest, "{columns} columns");
-                let text = r.within(Some(columns));
+                let text = within(&r, Some(columns));
                 let content = text.replace(&format!("\n{GUTTER}"), "");
                 assert!(content.contains(&format!("--> PKGBUILD{pad}{HEADING}\n")), "all of it is there: {text}");
 
@@ -708,7 +893,7 @@ mod tests {
             ["漢", "a漢", "é\u{301}", "\u{2764}\u{fe0f}", "\u{ad}", "a\u{302e}", "\u{270c}"].map(|l| l.repeat(200));
         for columns in [20, 41, 80] {
             for line in &lines {
-                let text = review_of(line).within(Some(columns));
+                let text = within(&review_of(line), Some(columns));
                 let content: Vec<&str> = text.lines().skip_while(|l| *l != "--> PKGBUILD").skip(1).collect();
                 let content: Vec<&str> = content.into_iter().take_while(|l| l.starts_with(GUTTER)).collect();
                 for row in &content {
@@ -717,7 +902,7 @@ mod tests {
                 }
                 assert_eq!(content.iter().map(|row| &row[GUTTER.len()..]).collect::<String>(), *line);
             }
-            let text = review_of(&"\tx".repeat(60)).within(Some(columns));
+            let text = within(&review_of(&"\tx".repeat(60)), Some(columns));
             assert!(!text.contains('\t') && text.contains("\n  |         x"), "{text}");
             assert!(text.lines().all(|l| l.chars().count() <= columns), "{text}");
         }
@@ -730,8 +915,155 @@ mod tests {
     fn what_is_piped_is_not_wrapped() {
         let long = format!("\t{}漢", "x".repeat(500));
         let r = review_of(&long);
-        assert_eq!(r.within(None), r.to_string());
-        assert!(r.within(None).contains(&format!("\n{GUTTER}{long}\n")));
+        assert_eq!(within(&r, None), r.to_string());
+        assert!(within(&r, None).contains(&format!("\n{GUTTER}{long}\n")));
+    }
+
+    fn hook(path: &str, text: &str) -> Unseen {
+        let item = UnseenItem {
+            path: path.into(),
+            why: "pacman runs it".into(),
+            mode: "0644".into(),
+            owner: "root:root (0:0)".into(),
+            size: text.len() as u64,
+            sha256: NUL.into(),
+            link: None,
+            text: Some(text.into()),
+            files: None,
+        };
+        let file = "aur-packed-0123456789abcdef-foo-1-1-any.pkg.tar.zst".into();
+        Unseen { package: "foo".into(), version: "1-1".into(), file, hash: "sha256-x".into(), items: vec![item] }
+    }
+
+    #[test]
+    fn what_a_build_made_is_shown_like_the_files_of_the_review() {
+        let own = |shown: &dyn fmt::Display, columns: Option<usize>| -> Vec<String> {
+            within(shown, columns).lines().filter(|l| !l.starts_with(GUTTER)).map(str::to_string).collect()
+        };
+        let built = |path: &str, text: &str| Built::of(hook(path, text)).unwrap();
+        const HOOK: &str = "/usr/share/libalpm/hooks/a.hook";
+        let text = built(HOOK, "Exec = a\u{1b}[2K\u{202e}\n\n(mode 0000, owner b)").to_string();
+        assert!(
+            text.contains("--> /usr/share/libalpm/hooks/a.hook\n(pacman runs it)\n  | Exec = a\\u{1b}[2K\\u{202e}\n")
+        );
+        assert!(text.contains("\n  | \n  | (mode 0000, owner b)\n(mode 0644, owner root:root (0:0))\n"), "{text}");
+        let honest = own(&built(HOOK, "true"), Some(80));
+        assert_eq!(honest.len(), 4, "{honest:?}");
+        let forged = format!("{}{}", "x".repeat(80 - GUTTER.len()), honest.join("\n"));
+        assert_eq!(own(&built(HOOK, &forged), Some(80)), honest);
+        assert_eq!(
+            own(&built("/a (as it was)\n--> b.hook", ""), None)[1],
+            "--> /a\\u{20}(as\\u{20}it\\u{20}was)\\u{a}-->\\u{20}b.hook"
+        );
+
+        let mut setuid = hook("/usr/bin/foo", "");
+        (setuid.items[0].text, setuid.items[0].size, setuid.items[0].mode) = (None, 5, "4755".into());
+        let text = Built::of(setuid).unwrap().to_string();
+        let named = format!(
+            "--> /usr/bin/foo\n(pacman runs it)\n(5 bytes, sha256 {NUL})\n(mode 4755, owner root:root (0:0))\n"
+        );
+        assert!(text.ends_with(&named), "{text}");
+        let mut link = hook("/etc/a", "");
+        (link.items[0].text, link.items[0].link) = (None, Some("b\n--> c".into()));
+        assert!(Built::of(link.clone()).unwrap().to_string().contains("\n(a link to b\\u{a}-->\\u{20}c)\n"));
+        link.items[0].text = Some("[Service]\n--> d".into());
+        let text = Built::of(link).unwrap().to_string();
+        assert!(text.contains("c, which says this)\n  | [Service]\n  | --> d\n(mode"), "{text}");
+        let list = |lines: usize| {
+            let mut dir = hook("/opt/foo/", &"0644 a\n".repeat(lines));
+            dir.items[0].files = Some(lines as u64);
+            Built::of(dir).unwrap().to_string()
+        };
+        assert!(!list(LISTED).contains("more lines"));
+        let text = list(LISTED + 5);
+        assert_eq!(text.lines().filter(|l| *l == "  | 0644 a").count(), LISTED);
+        let end = format!("a\n(and 5 more lines, which --json has)\n(25 files of 175 bytes, sha256 {NUL})\n(mode");
+        assert!(text.contains(&end), "{text}");
+    }
+
+    #[test]
+    fn what_a_build_made_needs_a_yes_here_or_its_name() {
+        let made = hook("/usr/share/libalpm/hooks/a.hook", "Exec = a\u{1b}[2K");
+        let asked = Mutex::new(String::new());
+        let says = |yes: bool| {
+            let asked = &asked;
+            move |question: &str| {
+                *asked.lock().unwrap() = question.to_string();
+                Ok(yes)
+            }
+        };
+        agreed_to(&made, &[], Some(&says(true))).unwrap();
+        let question = asked.lock().unwrap().clone();
+        assert!(
+            question.contains("\n  | Exec = a\\u{1b}[2K\n") && question.ends_with("Install it? [y/N] "),
+            "{question}"
+        );
+        assert!(agreed_to(&made, &[], Some(&says(false))).unwrap_err().to_string().contains("not agreed to"));
+
+        let refused = |names: &[String]| {
+            let err = agreed_to(&made, names, None).unwrap_err().context("foo is built and not installed");
+            assert_eq!(code(&err).as_deref(), Some("built"));
+            assert!(format!("{err:#}").contains("it brings /usr/share/libalpm/hooks/a.hook: not among"));
+        };
+        refused(&[]);
+        let mut many = made.clone();
+        many.items = (0..12).map(|n| UnseenItem { path: format!("/etc/{n}"), ..made.items[0].clone() }).collect();
+        let err = agreed_to(&many, &[], None).unwrap_err().to_string();
+        assert!(err.contains("/etc/9, and 2 more: not among") && !err.contains("/etc/10"), "{err}");
+        refused(&[hook("/usr/share/libalpm/hooks/a.hook", "Exec = b").id().unwrap()]);
+        agreed_to(&made, &[made.id().unwrap()], None).unwrap();
+        assert_eq!(code(&NeedsBuilt::elsewhere().into()).as_deref(), Some("built"));
+        assert_eq!(code(&NeedsReview("x".into()).into()).as_deref(), Some("review"));
+        assert_eq!(code(&anyhow::anyhow!("x")), None);
+    }
+
+    #[test]
+    fn a_review_has_what_was_built_and_the_name_that_agrees_to_it() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::new(root.path().into(), root.path().join("home"));
+        let builds = [build("foo", 'a', "x")];
+        let made = hook("/usr/share/libalpm/hooks/a.hook", "Exec = a\u{1b}[2K");
+        let id: String = builds[0]
+            .locked
+            .hash
+            .trim_start_matches("sha256-")
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(16)
+            .collect();
+        let made = Unseen { file: format!("aur-packed-{id}-foo-1-1-any.pkg.tar.zst"), ..made };
+        let cache = paths.system("/var/cache/fspec/pkgs");
+        std::fs::create_dir_all(&cache).unwrap();
+        let mut r = review_of("x");
+        r.add_built(&paths, &builds).unwrap();
+        assert_eq!(serde_json::to_value(&r).unwrap()["packages"][0]["built"], serde_json::json!([]));
+        std::fs::write(cache.join(&made.file), "").unwrap();
+        std::fs::write(cache.join(format!("{}.asked", made.file)), serde_json::to_vec(&made).unwrap()).unwrap();
+        std::fs::write(cache.join("aur-packed-aaaaaaaaaaaaaaaa-bar-1-1-any.pkg.tar.zst.asked"), "of another build")
+            .unwrap();
+        r.add_built(&paths, &builds).unwrap();
+        let json = r.json().unwrap();
+        assert!(!json.contains(acts), "{json:?}");
+        let built = &serde_json::from_str::<serde_json::Value>(&json).unwrap()["packages"][0]["built"];
+        assert_eq!(built.as_array().unwrap().len(), 1);
+        assert_eq!(built[0]["items"][0]["path"], "/usr/share/libalpm/hooks/a.hook");
+        assert_eq!(built[0]["items"][0]["text"], "Exec = a\u{1b}[2K");
+        let name = built[0]["approve"].as_str().unwrap().to_string();
+        agreed_to(&made, std::slice::from_ref(&name), None).unwrap();
+        let text = r.to_string();
+        assert!(text.contains("\n  | Exec = a\\u{1b}[2K\n") && text.contains(&format!("\nBuilt {name}\n")), "{text}");
+
+        approve_built(std::slice::from_ref(&name));
+        assert_eq!(built_args().collect::<Vec<_>>(), ["--approve-built", name.as_str()]);
+        let entry = super::super::entry("aur:foo", "2026-01-01").unwrap();
+        let change = super::super::Change { entry, edit: Edit::Install, approval: Approval::None };
+        assert_eq!(
+            change.args(),
+            ["install", "aur:foo", "--approve-built", name.as_str()],
+            "a detached one has it too"
+        );
+        let made = |text: &str| hook("/usr/share/libalpm/hooks/a.hook", text);
+        assert!(agree(&made("Exec = b")).unwrap_err().is::<NeedsBuilt>());
     }
 
     #[test]
@@ -747,5 +1079,53 @@ mod tests {
             &MapFetch::default(),
         );
         assert!(format!("{:#}", err.unwrap_err()).contains("was built from before"));
+    }
+
+    /// A terminal, by the end a program has and the end of who types.
+    fn terminal() -> (std::fs::File, std::fs::File) {
+        use std::os::fd::FromRawFd;
+        let (mut keys, mut program) = (0, 0);
+        let none = std::ptr::null_mut();
+        // SAFETY: openpty writes both descriptors, which are owned by the files from here on, and takes no other argument.
+        unsafe {
+            assert_eq!(libc::openpty(&mut keys, &mut program, none, none.cast(), none.cast()), 0);
+            (std::fs::File::from_raw_fd(program), std::fs::File::from_raw_fd(keys))
+        }
+    }
+
+    /// Someone who types `says` only once an answer is read.
+    struct Asked<'a> {
+        program: &'a std::fs::File,
+        keys: &'a std::fs::File,
+        says: Option<&'a str>,
+    }
+
+    impl std::io::Read for Asked<'_> {
+        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(says) = self.says.take() {
+                self.keys.write_all(says.as_bytes())?;
+            }
+            self.program.read(into)
+        }
+    }
+
+    #[test]
+    fn what_was_typed_before_the_question_does_not_answer_it() {
+        for (ahead, says, yes) in
+            [("y\n", "n\n", false), ("n\ny\n", "y\n", true), ("y", "\n", false), ("", "y\n", true)]
+        {
+            let (program, keys) = terminal();
+            (&keys).write_all(ahead.as_bytes()).unwrap();
+            if ahead.ends_with('\n') {
+                // The kernel hands it over a little later, and could do that behind the question.
+                let mut there = libc::pollfd { fd: program.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                // SAFETY: poll gets the one descriptor it is told of.
+                assert_eq!(unsafe { libc::poll(&mut there, 1, 10_000) }, 1);
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            let from = std::io::BufReader::new(Asked { program: &program, keys: &keys, says: Some(says) });
+            assert_eq!(answered("", &program, from).unwrap(), yes, "{ahead:?} and then {says:?}");
+        }
     }
 }

@@ -16,6 +16,8 @@ mod aur;
 mod cut;
 pub(crate) mod mac;
 mod removal;
+mod repack;
+mod unseen;
 
 use crate::{
     AptBackend, AtollBackend, AurBackend, BrewBackend, DistroBackend, DnfBackend, FlatpakBackend, MossBackend,
@@ -28,7 +30,7 @@ const ALL: [&dyn Backend; 11] = [
     &AtollBackend,
     &DnfBackend,
     &PacmanBackend,
-    &AurBackend { builder: || None },
+    &AurBackend { builder: || None, agree: |_| Ok(()) },
     &AptBackend,
     &XbpsBackend,
     &MossBackend,

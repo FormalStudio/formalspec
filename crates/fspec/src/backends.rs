@@ -22,7 +22,7 @@ pub fn all() -> Vec<&'static dyn Backend> {
         &AtollBackend,
         &DnfBackend,
         &PacmanBackend,
-        &AurBackend { builder: fspec_pkgmgr::aur_invoker },
+        &AurBackend { builder: fspec_pkgmgr::aur_invoker, agree: crate::app::aur::agree },
         &AptBackend,
         &XbpsBackend,
         &MossBackend,

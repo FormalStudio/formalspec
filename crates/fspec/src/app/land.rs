@@ -406,6 +406,9 @@ impl Machine for Live<'_> {
         // pacman does not go back once a distribution is upgraded, so there is nothing to undo.
         let how = How { wait: true, skip_secrets: false, upgrade, undo_installs: !upgrade, app: made.new, had: None };
         if let Some(alias) = alias {
+            if super::aur::built_args().next().is_some() {
+                bail!("--approve-built is for what this machine built; run it on {host}");
+            }
             same_login(&LiveRunner, &alias, &made.key)?;
             activity::phase(Phase::Remote, None);
             activity::step(|s| s.item = Some(format!("{host} over ssh")));

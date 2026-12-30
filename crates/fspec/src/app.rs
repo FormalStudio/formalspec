@@ -127,6 +127,10 @@ pub struct Approve {
     /// The files of an AUR package that may be built, as `fspec app review` names them.
     #[arg(long, value_name = "REVIEW")]
     approve: Option<String>,
+    /// What came out of a build and can act before anybody starts it, as `fspec app review` names it once an install
+    /// failed for it. Given once for each package.
+    #[arg(long, value_name = "NAME")]
+    approve_built: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -1192,6 +1196,7 @@ enum Approval {
 
 impl Approval {
     fn of(given: &Approve) -> Approval {
+        aur::approve_built(&given.approve_built);
         given.approve.clone().map_or(Approval::None, Approval::Review)
     }
 }
@@ -1203,6 +1208,7 @@ impl Change {
         if let Approval::Review(review) = &self.approval {
             args.extend(["--approve".to_string(), review.clone()]);
         }
+        args.extend(aur::built_args());
         args
     }
 }
@@ -1229,7 +1235,7 @@ fn conclude(paths: &Paths, op: Operation, body: impl FnOnce() -> Result<Ending>)
         Err(e) => {
             // One that failed with its commit already in said so itself.
             if !activity::has_ended() {
-                let code = e.is::<aur::NeedsReview>().then(|| "review".to_string());
+                let code = aur::code(&e);
                 activity::ended(Ending { state: Ended::Failed, commit: None, pushed: false, code, packages: None });
             }
             Err(e)

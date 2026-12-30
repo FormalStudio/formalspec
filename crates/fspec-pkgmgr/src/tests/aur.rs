@@ -1,7 +1,7 @@
 //! `aur(...)` against a pacman that keeps what it was told and a makepkg that writes files.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -9,8 +9,9 @@ use fspec_core::lock::LockedAur;
 use fspec_core::runner::{Cmd, LiveRunner, Runner};
 use fspec_store::aur::{File, Tree, snapshot_url};
 
+use super::unseen::{Holds, INFO, packed, program, text};
 use super::*;
-use crate::AurBackend;
+use crate::{AurBackend, Unseen};
 use fspec_core::alpm::Dep;
 
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -29,6 +30,12 @@ struct Machine {
     log: Mutex<Vec<String>>,
     /// makepkg fails.
     broken: AtomicBool,
+    /// The files in a built package, by its name.
+    holds: Mutex<BTreeMap<String, Vec<Holds>>>,
+    /// What pacman.conf has as HookDir.
+    hook_dirs: Mutex<String>,
+    /// The package that each directory of the machine is of.
+    owners: Mutex<BTreeMap<String, String>>,
 }
 
 /// What the distribution's repos hold, at which version, with what each needs.
@@ -108,17 +115,35 @@ impl Machine {
         let script = fs::read(script).ok();
         for name in info.packages.keys() {
             let version = info.version()?;
-            let lines = [
-                format!("{name} {version}"),
-                info.run_needs(name, "x86_64").join(" "),
-                info.provides(name, "x86_64").join(" "),
-            ];
-            let mut package = lines.join("\n").into_bytes();
-            package.extend(script.iter().flat_map(|s| [b"\n", s.as_slice()].concat()));
-            fs::write(format!("{out}/{name}-{version}-x86_64.pkg.tar.zst"), package)?;
+            let of = |key: &str, all: Vec<String>| all.iter().map(|n| format!("{key} = {n}\n")).collect::<String>();
+            let needs = of("depend", info.run_needs(name, "x86_64"));
+            let provides = of("provides", info.provides(name, "x86_64"));
+            let info = format!("pkgname = {name}\npkgver = {version}\n{needs}{provides}");
+            let mut holds = vec![text(INFO, &info)];
+            holds.extend(script.iter().map(|s| Holds::file(".INSTALL", s)));
+            holds.extend(self.holds.lock().unwrap().get(name).into_iter().flatten().cloned());
+            let ext = args.iter().find_map(|a| a.strip_prefix("PKGEXT=")).unwrap();
+            fs::write(format!("{out}/{name}-{version}-x86_64{ext}"), packed(&holds))?;
         }
         Ok(Output::default())
     }
+}
+
+/// What the package `file` has for `key` in its .PKGINFO.
+fn said(file: &str, key: &str) -> Vec<String> {
+    let mut package = tar::Archive::new(crate::repack::read(std::path::Path::new(file)).unwrap());
+    let mut entries = package.entries().unwrap().map(Result::unwrap);
+    let mut info = String::new();
+    entries.find(|e| e.path_bytes() == INFO.as_bytes()).unwrap().read_to_string(&mut info).unwrap();
+    info.lines().filter_map(|l| l.strip_prefix(&format!("{key} = "))).map(str::to_string).collect()
+}
+
+/// Puts the package `file` in the cache again with another install script and nothing else in it.
+fn put_another(file: &std::path::Path) {
+    let [name, version] = ["pkgname", "pkgver"].map(|key| said(file.to_str().unwrap(), key).remove(0));
+    let info = format!("pkgname = {name}\npkgver = {version}\n");
+    let package = packed(&[text(INFO, &info), text(".INSTALL", "true # another script")]);
+    crate::repack::write(package.as_slice(), package.len() as u64, (&name, &version), file).unwrap();
 }
 
 impl Runner for Machine {
@@ -164,19 +189,16 @@ impl Runner for Machine {
                 names.iter().filter(|n| **n != "%n").for_each(|n| after.sync_one(n));
                 ok(after.names().into_iter().filter(|n| !there.contains(n)).collect())
             }
-            ("bsdtar", "-cf") => {
-                let mut tar = tar::Builder::new(fs::File::create(args[1])?);
-                let package = fs::read(args.last().unwrap().strip_prefix('@').unwrap())?;
-                if let Some(script) = package.splitn(4, |b| *b == b'\n').nth(3) {
-                    let mut h = tar::Header::new_ustar();
-                    h.set_size(script.len() as u64);
-                    tar.append_data(&mut h, ".INSTALL", script)?;
-                }
-                tar.finish()?;
-                ok(vec![])
+            ("pacman", "-Qqo") => {
+                let owner = self.owners.lock().unwrap().get(args[2]).cloned();
+                Ok(Output { status: i32::from(owner.is_none()), ..ok(owner.into_iter().collect())? })
             }
+            ("pacman-conf", "HookDir") => ok(vec![self.hook_dirs.lock().unwrap().clone()]),
+            ("pacman-conf", "DBPath") => ok(vec!["/opt/db/".into()]),
+            ("pacman-conf", "CacheDir") => ok(vec!["/opt/cache/".into(), "/srv/cache/".into()]),
+            ("pacman-conf", "GPGDir") => ok(vec!["/opt/gnupg/".into()]),
             ("pacman", "-Up") => {
-                let name = |file: &&str| fs::read_to_string(file).unwrap().split(' ').next().unwrap().to_string();
+                let name = |file: &&str| said(file, "pkgname").remove(0);
                 ok(names.iter().filter(|n| **n != "%n").map(name).collect())
             }
             ("pacman", "-S") => {
@@ -187,15 +209,12 @@ impl Runner for Machine {
                 let mut after = self.installed.lock().unwrap().clone();
                 let mut new = vec![];
                 for file in names {
-                    let text = String::from_utf8_lossy(&fs::read(file)?).into_owned();
-                    let mut lines =
-                        text.split('\n').map(|l| l.split(' ').filter(|w| !w.is_empty()).map(str::to_string));
-                    let own: Vec<String> = lines.next().unwrap().collect();
-                    let [needs, provides] = [(); 2].map(|()| lines.next().unwrap().collect::<Vec<String>>());
+                    let [mut name, mut version, needs, provides] =
+                        ["pkgname", "pkgver", "depend", "provides"].map(|key| said(file, key));
                     let file = file.rsplit('/').next().unwrap().to_string();
-                    let package = Installed { version: own[1].clone(), dep: false, needs, provides, file };
-                    after.insert(own[0].clone(), package.clone());
-                    new.push((own[0].clone(), package));
+                    let package = Installed { version: version.remove(0), dep: false, needs, provides, file };
+                    after.insert(name[0].clone(), package.clone());
+                    new.push((name.remove(0), package));
                 }
                 if let Some(stderr) = unmet(&after) {
                     return Ok(Output { status: 1, stderr, ..Output::default() });
@@ -293,8 +312,32 @@ fn from_aur(name: &str) -> Desired {
     pkg(name, json!({"kind": "aur", "name": name}), "pinned")
 }
 
-const AS_ANA: AurBackend = AurBackend { builder: || Some("ana".into()) };
-const AS_NOBODY: AurBackend = AurBackend { builder: || None };
+const AS_ANA: AurBackend =
+    AurBackend { builder: || Some("ana".into()), agree: |unseen| panic!("asked about {unseen:?}") };
+const AS_NOBODY: AurBackend = AurBackend { builder: || None, ..AS_ANA };
+const SAYS_YES: AurBackend = AurBackend {
+    agree: |unseen| {
+        ASKED.with_borrow_mut(|a| a.push(unseen.clone()));
+        Ok(())
+    },
+    ..AS_ANA
+};
+const SAYS_NO: AurBackend = AurBackend {
+    agree: |unseen| {
+        ASKED.with_borrow_mut(|a| a.push(unseen.clone()));
+        anyhow::bail!("they said no")
+    },
+    ..AS_ANA
+};
+
+thread_local! {
+    static ASKED: std::cell::RefCell<Vec<Unseen>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+/// The paths each question since the last call was about.
+fn asked() -> Vec<Vec<String>> {
+    ASKED.take().into_iter().map(|u| u.items.into_iter().map(|i| i.path).collect()).collect()
+}
 
 fn apply(w: &World, m: &Machine, aur: &AurBackend, want: &[Desired]) -> anyhow::Result<Plan> {
     apply_scope(&Cx { runner: m, ..w.cx(Scope::System) }, &[aur, &PacmanBackend, &DistroBackend], want)
@@ -641,6 +684,8 @@ enum Archive {
     Passed,
     /// By an fspec that did not look at install scripts.
     NeverCompared,
+    /// By one that looked at those and at nothing else, and by one that had a list of the places root goes by.
+    PassedLess,
     ChangedSince,
 }
 
@@ -651,13 +696,17 @@ fn to_change(archive: Archive, change: &str) -> (World, Machine, Vec<Desired>) {
     built_qt(&mut w, 'b', "1.0");
     apply(&w, &m, &AS_ANA, &[from_aur("qt")]).unwrap();
     assert_eq!(marks(&w).len(), 2);
-    for mark in marks(&w) {
+    for (at, mark) in marks(&w).into_iter().enumerate() {
         match archive {
             Archive::Passed => {}
             Archive::NeverCompared => fs::remove_file(mark).unwrap(),
+            Archive::PassedLess => {
+                let hash = fs::read_to_string(&mark).unwrap().lines().next().unwrap().to_string();
+                let looked_at = "written by fspec: install script, files and directories root goes by, units, rights";
+                fs::write(mark, if at == 0 { hash } else { format!("{hash}\n{looked_at}\n") }).unwrap();
+            }
             Archive::ChangedSince => {
-                let mut file = fs::OpenOptions::new().append(true).open(mark.with_extension("")).unwrap();
-                file.write_all(b"\ntrue # another script").unwrap();
+                put_another(&mark.with_extension(""));
             }
         }
     }
@@ -689,7 +738,7 @@ fn files(m: &Machine) -> BTreeMap<String, String> {
 }
 
 const CHANGES: [&str; 3] = ["replaced", "removed", "from the repos"];
-const ARCHIVES: [Archive; 3] = [Archive::Passed, Archive::NeverCompared, Archive::ChangedSince];
+const ARCHIVES: [Archive; 4] = [Archive::Passed, Archive::NeverCompared, Archive::PassedLess, Archive::ChangedSince];
 
 /// What `m` is after `change` was undone, with `before` what it was.
 fn check_undone(w: &World, m: &Machine, archive: Archive, before: &BTreeMap<String, String>, place: &str) {
@@ -705,7 +754,7 @@ fn check_undone(w: &World, m: &Machine, archive: Archive, before: &BTreeMap<Stri
     was.paths = w.paths.clone();
     built_qt(&mut was, 'b', "1.0");
     let again = apply(&was, m, &AS_ANA, &[from_aur("qt")]);
-    if archive == Archive::NeverCompared {
+    if matches!(archive, Archive::NeverCompared | Archive::PassedLess) {
         again.unwrap();
         assert_eq!(files(m), *before, "{place}: compared, and in from the cache");
         assert_eq!(makepkgs(m), 0, "{place}");
@@ -767,8 +816,163 @@ fn a_journal_of_an_fspec_that_compared_nothing_installs_no_built_package() {
     let cmd = Cmd::new("pacman").args(["-U", "--noconfirm", "--needed"]).arg(file.display().to_string());
     journal.record(fspec_core::journal::Undo::Run { cmd }).unwrap();
     let err = format!("{:#}", fspec_core::apply::recover(&cx, &[&DistroBackend]).unwrap_err());
-    assert!(err.contains("is one of the files you were shown") && err.contains("To give up on that"), "{err}");
+    assert!(err.contains("you were asked about what") && err.contains("To give up on that"), "{err}");
     assert!(m.take().is_empty());
+}
+
+const HOOK: &str = "[Trigger]\nOperation = Install\nType = Package\nTarget = *\n\n[Action]\nWhen = PostTransaction\nExec = /usr/bin/foo\n";
+
+fn foo_holding(files: &[(&'static str, &[u8])], holds: Vec<Holds>) -> (World, Machine) {
+    let (mut w, m) = (World::on("arch", &[]), Machine::default());
+    m.add("base-devel", "1-1", &[]);
+    with_files(&mut w, "", "cmake", files);
+    m.holds.lock().unwrap().insert("foo".into(), holds);
+    (w, m)
+}
+
+#[test]
+fn a_hook_that_was_shown_is_installed_without_a_question() {
+    let holds = vec![text("usr/share/libalpm/hooks/foo.hook", HOOK), program("usr/bin/foo", 0o755)];
+    let (w, m) = foo_holding(&[("alpm.txt", HOOK.as_bytes())], holds);
+    apply(&w, &m, &AS_ANA, &[from_aur("foo")]).unwrap();
+    assert_eq!(m.names(), ["base-devel", "foo"]);
+}
+
+#[test]
+fn what_a_build_gives_root_s_rights_is_installed_after_a_yes_to_exactly_that() {
+    for (holds, path) in [
+        (text("usr/share/libalpm/hooks/foo.hook", HOOK), "/usr/share/libalpm/hooks/foo.hook"),
+        (text("etc/pacman.d/hooks/foo.hook", HOOK), "/etc/pacman.d/hooks/foo.hook"),
+        // Where the HookDir of pacman.conf is.
+        (text("opt/hooks/foo.hook", HOOK), "/opt/hooks/foo.hook"),
+        (program("usr/bin/foo", 0o4755), "/usr/bin/foo"),
+        (text("etc/foo.conf", "x"), "/etc/foo.conf"),
+    ] {
+        let (w, m) = foo_holding(&[("foo.hook", b"[Trigger]\n")], vec![holds]);
+        *m.hook_dirs.lock().unwrap() = "/opt/hooks/".into();
+        let waiting = || {
+            crate::aur_unseen(
+                &w.paths,
+                w.lock.pkg("foo", "aur:foo").unwrap().artifacts["x86_64-linux"].aur.last().unwrap(),
+            )
+            .unwrap()
+        };
+        // The second time the package comes from the cache.
+        for builds in [1, 0] {
+            let err = format!("{:#}", apply(&w, &m, &SAYS_NO, &[from_aur("foo")]).unwrap_err());
+            assert!(err.contains("foo 1.0-1 is built and not installed: they said no"), "{err}");
+            assert_eq!(asked(), [[path]]);
+            let log = m.take();
+            assert_eq!(log.iter().filter(|l| *l == "ana: makepkg").count(), builds, "{path}: {log:?}");
+            assert!(!log.iter().any(|l| l.starts_with("-U")), "{path}: {log:?}");
+            assert_eq!(m.names(), ["base-devel"], "{path}");
+            assert!(marks(&w).is_empty(), "{path}: a rollback would take it for one that passed");
+            assert_eq!(waiting().len(), 1, "{path}: a review can show it");
+        }
+        apply(&w, &m, &SAYS_YES, &[from_aur("foo")]).unwrap();
+        assert_eq!(asked(), [[path]]);
+        assert_eq!((m.names().len(), marks(&w).len(), waiting().len()), (2, 1, 0), "{path}");
+
+        apply(&w, &m, &AS_ANA, &[]).unwrap();
+        apply(&w, &m, &AS_ANA, &[from_aur("foo")]).unwrap();
+        assert_eq!(makepkgs(&m), 0, "{path}: the yes was to this very file");
+        apply(&w, &m, &AS_ANA, &[]).unwrap();
+        let file = marks(&w)[0].with_extension("");
+        let kept = fs::read(&file).unwrap();
+        fs::write(&file, [kept.as_slice(), b"other"].concat()).unwrap();
+        let err = format!("{:#}", apply(&w, &m, &SAYS_NO, &[from_aur("foo")]).unwrap_err());
+        assert!(err.contains("it goes on behind its end"), "{path}: {err}");
+        put_another(&file);
+        let err = format!("{:#}", apply(&w, &m, &SAYS_NO, &[from_aur("foo")]).unwrap_err());
+        assert!(err.contains("pacman would run an install script"), "{path}: this is another file: {err}");
+        assert_eq!((asked().len(), m.names().len()), (0, 1), "{path}");
+    }
+}
+
+#[test]
+fn a_directory_of_its_name_is_only_its_own_when_no_other_package_has_it() {
+    for (owner, there, questions) in
+        [("", false, 0), ("foo", true, 0), ("foo-git", true, 1), ("foo\nbar", true, 1), ("bar", true, 1), ("", true, 1)]
+    {
+        let (w, m) = foo_holding(&[], vec![program("usr/lib/foo/a.so", 0o755), text("usr/lib/foo/b", "x")]);
+        if there {
+            fs::create_dir_all(w.paths.system("/usr/lib/foo")).unwrap();
+        }
+        if !owner.is_empty() {
+            m.owners.lock().unwrap().insert("/usr/lib/foo".into(), owner.into());
+        }
+        apply(&w, &m, &SAYS_YES, &[from_aur("foo")]).unwrap();
+        assert_eq!(asked().len(), questions, "{owner}, {there}");
+    }
+}
+
+#[test]
+fn a_built_package_that_was_agreed_to_comes_back_in_a_rollback() {
+    let (mut w, m) = foo_holding(&[], vec![text("usr/share/libalpm/hooks/foo.hook", HOOK)]);
+    apply(&w, &m, &SAYS_YES, &[from_aur("foo")]).unwrap();
+    let before = files(&m);
+    let foo = package(&mut w, "foo", 'c', "2.0", "", "");
+    lock(&mut w, "foo", vec![foo]);
+    let want = [from_aur("foo"), pkg("broken", json!({"kind": "npm", "name": "broken"}), "pinned")];
+    let cx = Cx { runner: &m, ..w.cx(Scope::System) };
+    m.take();
+    let err = format!("{:#}", apply_scope(&cx, &[&SAYS_YES, &DistroBackend, &Broken], &want).unwrap_err());
+    assert!(err.contains("the disk is full"), "{err}");
+    assert_eq!(m.take().iter().filter(|l| l.starts_with("-U")).count(), 2, "the new one, and the old one again");
+    assert_eq!(files(&m), before);
+    asked();
+}
+
+#[test]
+fn a_package_that_moves_a_hook_directory_of_pacman_conf_is_refused() {
+    let (w, m) = foo_holding(&[], vec![Holds::link("opt/hooks", "/home/ana/hooks")]);
+    *m.hook_dirs.lock().unwrap() = "/etc/pacman.d/hooks/\n/opt/hooks/".into();
+    let err = format!("{:#}", apply(&w, &m, &SAYS_YES, &[from_aur("foo")]).unwrap_err());
+    assert!(err.contains("its /opt/hooks takes the place of a directory"), "{err}");
+    assert_eq!((m.names().len(), marks(&w).len()), (1, 0));
+}
+
+#[test]
+fn a_package_that_brings_what_pacman_keeps_is_refused() {
+    for path in ["opt/db/local/foo-1.0-1/install", "srv/cache/bar-1-1-any.pkg.tar.zst", "opt/gnupg/trustdb.gpg"] {
+        let (w, m) = foo_holding(&[], vec![text(path, "true")]);
+        let err = format!("{:#}", apply(&w, &m, &SAYS_YES, &[from_aur("foo")]).unwrap_err());
+        assert!(err.contains("only pacman and fspec write"), "{err}");
+        assert_eq!((m.names().len(), marks(&w).len()), (1, 0));
+    }
+}
+
+#[test]
+fn a_build_that_fspec_cannot_write_anew_is_neither_kept_nor_installed() {
+    let (w, m) = foo_holding(&[], vec![text("opt/a", "x"), Holds::hard("opt/z", "opt/a").holding("y")]);
+    for _ in 0..2 {
+        let err = format!("{:#}", apply(&w, &m, &SAYS_YES, &[from_aur("foo")]).unwrap_err());
+        assert!(err.contains("foo 1.0-1 is built and not installed: its opt/z is no plain file and has a"), "{err}");
+        assert_eq!(fs::read_dir(w.paths.system("/var/cache/fspec/pkgs")).unwrap().count(), 0);
+        assert_eq!((m.names().len(), makepkgs(&m)), (1, 1));
+    }
+}
+
+/// An fspec before this one kept the archive as the build left it.
+#[test]
+fn an_archive_that_fspec_did_not_write_is_not_taken_from_the_cache() {
+    let (w, m) = foo_holding(&[], vec![]);
+    apply(&w, &m, &AS_ANA, &[from_aur("foo")]).unwrap();
+    let ours = marks(&w)[0].with_extension("");
+    let name = ours.file_name().unwrap().to_str().unwrap().replace("aur-packed-", "aur-");
+    let theirs = ours.with_file_name(name);
+    fs::rename(&ours, &theirs).unwrap();
+    fs::rename(marks(&w).remove(0), theirs.with_added_extension("passed")).unwrap();
+    apply(&w, &m, &AS_ANA, &[]).unwrap();
+    m.take();
+    apply(&w, &m, &AS_ANA, &[from_aur("foo")]).unwrap();
+    assert_eq!(makepkgs(&m), 1);
+    fs::remove_file(theirs.with_added_extension("passed")).unwrap();
+    let cmd = Cmd::new("pacman").args(["-U", "--noconfirm"]).arg(theirs.display().to_string());
+    assert!(
+        crate::aur::refuse(&Cx { runner: &m, ..w.cx(Scope::System) }, &cmd).is_some(),
+        "and still kept from pacman"
+    );
 }
 
 /// `w` with the lock of the spec from before the change.
@@ -888,9 +1092,11 @@ fn a_change_of_one_app_on_cachyos_moves_nothing_else() {
     let artifact = Artifact { aur: vec![foo], ..Default::default() };
     w.lock.upsert(locked("foo", "aur:foo", Some("1-1"), &[(fspec_core::lock::CACHYOS, artifact)]));
     // The file of a version that the repos have moved on from.
-    let (url, file) = ("https://m/btop-1-1-any.pkg.tar.zst", "btop 1-1\n\n");
-    w.fetch.bodies.insert(url.into(), file.into());
-    let artifact = Artifact { url: Some(url.into()), hash: Some(sri(file.as_bytes())), ..Default::default() };
+    let url = "https://m/btop-1-1-any.pkg.tar.zst";
+    let file = packed(&[text(INFO, "pkgname = btop\npkgver = 1-1\n")]);
+    let file = ruzstd::encoding::compress_to_vec(file.as_slice(), ruzstd::encoding::CompressionLevel::Fastest);
+    w.fetch.bodies.insert(url.into(), file.clone());
+    let artifact = Artifact { url: Some(url.into()), hash: Some(sri(&file)), ..Default::default() };
     w.lock.upsert(locked("btop", "pacman:", Some("1-1"), &[("x86_64-linux", artifact)]));
     let btop = pkg("btop", json!({"kind": "pacman"}), "pinned");
     apply_scope(&Cx { runner: &m, ..w.cx(Scope::System) }, &[&PacmanBackend], std::slice::from_ref(&btop)).unwrap();

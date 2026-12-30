@@ -168,9 +168,10 @@ This runs as you while it builds, and as root where a .install file says so. Bui
 ```
 
 Your yes is the commit in `fspec.lock`, with a hash of its files and those of every AUR package it
-needs. `fspec apply` builds that commit on every machine without asking again, and refuses files that
-differ. An update shows what changed since the commit you have. A plain `fspec update` leaves AUR
-packages alone; name one to move it. `release_age` does not apply to them.
+needs. `fspec apply` builds that commit on every machine, and refuses files that differ. It asks again
+only about what the build made that can act before you start it. An update shows what changed since the commit
+you have. A plain `fspec update` leaves AUR packages alone; name one to move it. `release_age` does not
+apply to them.
 
 - **The PKGBUILD and install scripts must be UTF-8 without NUL bytes**, since you cannot read what they
   would run otherwise. This holds for a commit `fspec.lock` already has too: an apply that has to build
@@ -181,6 +182,19 @@ packages alone; name one to move it. `release_age` does not apply to them.
   A failed apply puts the old package back only when that one passed the same comparison. One that an
   older fspec built has no record of it: fspec says so and leaves it out, and the next `fspec apply`
   compares it and installs it again.
+- **What else the build made is asked about too**, unless nothing acts on it until you start or read it.
+  Programs in `/usr/bin`, libraries and data in the package's own `/usr/lib/<name>` and
+  `/usr/share/<name>`, documentation, icons, fonts and menu entries install without a question. A
+  service, a hook, a file in `/etc` or `/opt`, a library in `/usr/lib` or anything in a place fspec does
+  not know was either one of the files you read, or fspec prints it after the build and asks before it
+  installs. Many files in one directory, as in `/opt/<name>`, are one entry with a list. A package that
+  has these from upstream's archive asks at every new build. Without a terminal the apply fails, and
+  `fspec app review` shows what to pass to `--approve-built`. The whole list, with the source of each
+  place, is in [aur-places.md](https://github.com/FormalStudio/formalspec/blob/main/docs/aur-places.md).
+- **What is not shown**: what the package's programs do when they run.
+- **fspec writes the package file that pacman gets**, from the files it found in the one the build made.
+  A build that makes something else than a plain package fails with the file it is about: a name that is
+  not UTF-8, an attribute fspec does not know, an archive that is no tar.
 - **The build runs as you**, never as root, so start the apply from your own account and let fspec
   ask for root. A root shell or a root timer can install a package that was built before, but not
   build one.

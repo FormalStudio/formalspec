@@ -301,9 +301,9 @@ source. Reading the catalog whole costs about 1.5s, so the launcher asks once pe
 ## Install and uninstall
 
 ```
-fspec app install <id> [--repo <url>] [--approve <review>] [--host <h>] [--file <path>] [--for machine|user] [--detach]
+fspec app install <id> [--repo <url>] [--approve <review>] [--approve-built <name>]... [--host <h>] [--file <path>] [--for machine|user] [--detach]
 fspec app uninstall <id> [--host <h>] [--file <path>] [--for machine|user] [--detach]
-fspec app update <id> [--approve <review>] [--host <h>] [--file <path>] [--for machine|user] [--detach]
+fspec app update <id> [--approve <review>] [--approve-built <name>]... [--host <h>] [--file <path>] [--for machine|user] [--detach]
 ```
 
 ### Ids
@@ -496,9 +496,22 @@ fspec app review aur:<name> [--host <h>] [--file <path>] [--for machine|user] [-
       "files": [
         {"path": "PKGBUILD", "text": "pkgname=foo-lib\n...", "size": 912, "sha256": "41c0...", "was": null, "was_sha256": null},
         {"path": "logo.png", "text": null, "size": 20480, "sha256": "9be2...", "was": null, "was_sha256": null}
-      ]
+      ],
+      "built": []
     },
-    {"base": "foo", "names": ["foo"], "...": "..."}
+    {
+      "base": "foo", "names": ["foo"], "...": "...",
+      "built": [
+        {
+          "approve": "sha256-77d0...", "package": "foo", "version": "2.0-1", "file": "aur-packed-9f2c...-foo-2.0-1-x86_64.pkg.tar.zst", "hash": "sha256-1b3e...",
+          "items": [
+            {"path": "/usr/share/libalpm/hooks/foo.hook", "why": "pacman runs what it says as root, ...", "mode": "0644", "owner": "root:root (0:0)", "size": 131, "sha256": "aa10...", "link": null, "text": "[Trigger]\n...", "files": null},
+            {"path": "/usr/bin/foo", "why": "runs with the rights of its owner, ...", "mode": "4755", "owner": "root:root (0:0)", "size": 40120, "sha256": "c2f4...", "link": null, "text": null, "files": null},
+            {"path": "/opt/foo/", "why": "fspec does not know that nothing acts on it by itself", "mode": "0755", "owner": "root:root (0:0)", "size": 98304211, "sha256": "e71d...", "link": null, "text": "0755 root:root (0:0)   40120 /opt/foo/foo\n...", "files": 245}
+          ]
+        }
+      ]
+    }
   ],
   "repo": ["cmake>=4", "qt6-base"]
 }
@@ -513,6 +526,7 @@ fspec app review aur:<name> [--host <h>] [--file <path>] [--for machine|user] [-
 | `on` | The kinds of host in the spec that build this package, by the keys `fspec.lock` has them under |
 | `rev`, `was` | The AUR git commit, and the one `fspec.lock` has, or `null` |
 | `files` | Every file of that commit, `PKGBUILD` first, then `.install` files, `.SRCINFO` last. `text` is `null` for a file that is not text (it has a NUL or is not UTF-8): show its `size` in bytes and its `sha256` in hex instead, which every file has. `was` is the text at the locked commit, for a diff, and `was_sha256` the hash there, `null` for a file that is new. A link to another file of the commit is that file's text, and the build gets a copy; one that leads anywhere else fails the review |
+| `built` | What this machine built from these files that was not one of them and is outside [the places nothing acts on](aur-places.md), per built package. Empty before a build, for another `--host`, and once it was agreed to. `approve` is what `--approve-built` takes. An item is a text (`text`), a link (`link` is where it leads, with what the package has there in `text` when that is text), many files of one directory (`files` is how many, `path` ends in `/`, `text` is a list of them, `size` and `sha256` are over all of them), or none of these: show its `size` and `sha256`. An empty directory has a `path` that ends in `/` and no `files`. `why`, `mode` and `owner` are for the user to read |
 | `repo` | What the builds need from the distribution's own repos, as the PKGBUILD writes it (below). On a package it is what that build needs, beside `packages` it is all of it |
 
 A need in `repo` is `<name>` or `<name><op><version>`, with `=`, `==`, `>=`, `<=`, `>` or `<` for `<op>`, as
@@ -533,8 +547,18 @@ and asks.
 
 A PKGBUILD or install script that is not text fails the review, and so does a dependency or a version with
 characters pacman does not allow, since what someone is shown would not be what runs. An install also fails after
-the build, with nothing installed, when the package has an install script that is not one of the `files`. The files
-are data from a stranger: a program that prints `text`, `path` or any other field to a terminal has to take the
+the build, with nothing installed, when the package has an install script that is not one of the `files`, a file
+root would go by that nobody can be shown or that others than root can change, or anything in its archive that fspec
+does not know.
+
+It fails too, with `code` `built`, when the build made something else that can act before anybody starts it: a
+pacman hook, a systemd unit, a setuid program, or any file outside [the places nothing acts on](aur-places.md). The package stays in the cache.
+Ask for the review again, show the `built` of every package, and after a yes repeat the install or update with
+`--approve <review>` and one `--approve-built <approve>` for each. It names that one package file and everything in
+it that is shown, so another build needs another yes. A caller that does not know `built` never gets such a package
+installed. In a terminal fspec prints it and asks.
+
+The files are data from a stranger: a program that prints `text`, `path` or any other field to a terminal has to take the
 control characters out. The JSON itself has them as `\u` escapes.
 
 A review reads the newest commit the AUR has. When the AUR does not answer, it exits 1 with the
@@ -542,7 +566,8 @@ reason; nothing is retried.
 
 `fspec.lock` gets the commits and a hash of their files, so the commit to the spec holds the approval:
 another machine's apply, a reinstall after `fspec app undo` or a rebuild builds those files and no
-others, without asking again. The build runs in the system scope of the apply as the account that
+others. It asks once more when the build there made something of that kind that is not in those files, and
+fails when nobody can answer. The build runs in the system scope of the apply as the account that
 started it, never as root, with `makepkg`; what it needs is installed first, and what only the build
 needed is removed after it. `base-devel` stays once a build needed it, since every build does. pacman
 installs the result. An uninstall takes along what was installed for the package and nothing needs any
@@ -623,7 +648,7 @@ The operation carries `outcome`, `null` while it runs and for every kind but `in
 | `unknown` | Only from `fspec app result`: fspec was killed while it changed the machine. The next apply repairs it first | |
 
 Only `applied` and `pending-push` mean installed (or removed). `code` is `review` when a package of
-the AUR needs its files approved, else `null`; `packages` is an upgrade's list.
+the AUR needs its files approved, `built` when what its build made needs that, else `null`; `packages` is an upgrade's list.
 
 ```
 fspec app result <op> [--json]
