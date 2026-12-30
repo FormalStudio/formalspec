@@ -205,7 +205,15 @@ What is shown has to be what runs, so a PKGBUILD or install script that is not
 text is refused, at the review and again before a build, control characters are
 spelled out, and every line of a file is behind a gutter that no line of the
 review itself has. In a terminal fspec wraps long lines itself, so the rest of
-one is behind the gutter too.
+one is behind the gutter too. Which file is the install script only bash knows for
+sure, so each built package is asked too: unless its `.INSTALL` is byte for byte
+one of the text files shown, or it has none, it is not installed.
+A package that passes gets its hash recorded beside it in the cache
+(`<file>.passed`), and every `pacman -U` of an apply, a rollback or a recovery
+after a crash goes through `DistroBackend::run`, which refuses a built package
+without that record or with other bytes. A rollback has no review to compare
+with, so it goes by the record. One it refuses, such as a package an older fspec
+built, stays out, and the next apply compares it and installs it again.
 `fspec update <name>` prints the files in a terminal and asks, and away from one
 it fails; `fspec app` takes the name of a review instead
 ([shell-install.md](shell-install.md#aur-packages)). A plain `fspec update` leaves

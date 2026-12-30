@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use crate::family::Family;
 use crate::pkgs::{drift_names, install_new, live_wanted, present, record_names, recorded_names, remove};
 use crate::removal::{self, Stays};
-use crate::{aurora, pacman, text, zypper};
+use crate::{aur, aurora, pacman, text, zypper};
 
 /// The `packages` list of `fedora(...)`, `arch(...)`, `tumbleweed(...)` and the other classic
 /// distros, installed with that distro's package manager, and the `repo(...)` resources it
@@ -363,7 +363,7 @@ impl Backend for DistroBackend {
     }
 
     fn run(&self, cx: &Cx, cmd: &Cmd, undoing: bool) -> Option<Result<Output>> {
-        aurora::run(cx, cmd, undoing)
+        aur::refuse(cx, cmd).or_else(|| aurora::run(cx, cmd, undoing))
     }
 
     fn confirm(&self, cx: &Cx, committing: bool) -> Result<()> {

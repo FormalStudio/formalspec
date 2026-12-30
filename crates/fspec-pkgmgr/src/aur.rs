@@ -14,7 +14,7 @@ use fspec_core::facts::Os;
 use fspec_core::journal::{Journal, Undo, remade, remove_any};
 use fspec_core::lock::LockedAur;
 use fspec_core::resource::{Pkg, Resource, Source};
-use fspec_core::runner::Cmd;
+use fspec_core::runner::{Cmd, Output};
 use fspec_core::state::{Entry, State};
 use fspec_store::aur::{Tree, fetch};
 use serde_json::{Map, Value};
@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 use crate::family::Family;
 use crate::pkgs::{
     PUBLISHED, cache_dir, hash_id, install_cmds, install_new, live_versions, moved_on, names_drift, names_record,
-    recorded_names, reinstall_cmds, remove, run_all, run_announced, stale,
+    recorded_names, reinstall_cmds, remove, run_all, run_announced, sri, stale,
 };
 use crate::removal::{self, Stays};
 use crate::{aurora, locked, pkg, text};
@@ -116,6 +116,61 @@ fn missing(cx: &Cx, build: &LockedAur, here: &Here) -> Result<bool> {
 
 fn staged(staging: &Path, build: &LockedAur) -> PathBuf {
     staging.join("aur").join(format!("{}-{}", build.base, build.rev))
+}
+
+/// Refuses the built package `file` when pacman would run a script at install that nobody was shown. It is asked of the
+/// package and not of the PKGBUILD, which is bash and can name or write that script in any way.
+fn check_script(cx: &Cx, build: &LockedAur, file: &Path, staging: &Path) -> Result<()> {
+    if cx.runner.only_logs() {
+        return Ok(());
+    }
+    let scripts = staging.join("install-scripts.tar");
+    // The stranger's build wrote this archive. bsdtar reads it with the library pacman does, so both find the same in it.
+    let copy = Cmd::new("bsdtar").arg("-cf").arg(scripts.display().to_string());
+    cx.runner.check(&copy.args(["--format=ustar", "--include", ".INSTALL"]).arg(format!("@{}", file.display())))?;
+    let scripts = fs::read(&scripts).with_context(|| format!("reading {}", scripts.display()))?;
+    let checked = Tree::read(&staged(staging, build))?.check_installs(&scripts);
+    checked.with_context(|| format!("{} {} is built and not installed", build.base, build.version))?;
+    fspec_core::flock::write_synced(&passed(file), hash(file)?.as_bytes())
+}
+
+/// Beside a built package in the cache: the hash it had when it passed [`check_script`]. The files it was compared with
+/// are not there any more when a rollback or a recovery puts it back.
+fn passed(file: &Path) -> PathBuf {
+    file.with_added_extension("passed")
+}
+
+fn hash(file: &Path) -> Result<String> {
+    Ok(sri(&fs::read(file).with_context(|| format!("reading {}", file.display()))?))
+}
+
+/// Whether `arg` is a file that [`prefix`] named.
+fn is_built(arg: &str) -> bool {
+    let file = arg.rsplit('/').next().unwrap_or(arg);
+    file.strip_prefix("aur-").and_then(|f| f.split_once('-')).is_some_and(|(id, _)| id.len() == 16)
+}
+
+/// Refuses a built package that is not, byte for byte, one that passed [`check_script`].
+fn check_passed(file: &str) -> Result<()> {
+    let file = Path::new(file);
+    if fs::read_to_string(passed(file)).ok() != Some(hash(file)?) {
+        bail!(
+            "nothing shows that the install script in {} is one of the files you were shown, so pacman does not get \
+             it; `fspec apply` compares them before it installs the package again",
+            file.display()
+        );
+    }
+    Ok(())
+}
+
+/// The answer to a pacman command with a built package that did not pass. Every command of an install, a rollback and a
+/// recovery comes by here, also one from the journal of an fspec that compared nothing.
+pub(crate) fn refuse(cx: &Cx, cmd: &Cmd) -> Option<Result<Output>> {
+    if cx.runner.only_logs() || !aurora::mutates(cmd) {
+        return None;
+    }
+    let refused = cmd.args.iter().filter(|a| is_built(a)).find_map(|f| check_passed(f).err());
+    refused.map(Err)
 }
 
 fn installed(cx: &Cx) -> Result<BTreeSet<String>> {
@@ -412,6 +467,8 @@ impl AurBackend {
                     self.build(cx, &self.account(cx, p)?, build, staging)?;
                 }
                 let made = cached(cx, build)?.with_context(|| format!("the build of {} left the cache", build.base))?;
+                let files: Vec<PathBuf> = made.values().map(|(f, _)| cache_dir(cx).join(f)).collect();
+                files.iter().try_for_each(|f| check_script(cx, build, f, staging))?;
                 // A package from the cache still needs what it runs on.
                 let needs = unmet(cx, &run_needs(cx, &staged(staging, build), build)?)?;
                 if !needs.is_empty() {
@@ -425,7 +482,6 @@ impl AurBackend {
                     file = Some(f.clone());
                 }
                 here.keep(cx, journal, &made.keys().cloned().collect())?;
-                let files: Vec<PathBuf> = made.values().map(|(f, _)| cache_dir(cx).join(f)).collect();
                 if aurora::here(cx) {
                     aurora::check_files(cx, &files)?;
                 }

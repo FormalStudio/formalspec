@@ -48,6 +48,7 @@ pub(super) fn everywhere<S>(
                 return places;
             }
             places += 1;
+            assert!(places < 500, "the apply fails also when nothing cuts it off");
             check(&s, &format!("command {left}, {}", if after { "after it" } else { "ahead of it" }));
         }
     }

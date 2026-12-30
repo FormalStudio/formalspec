@@ -2,7 +2,7 @@
 //! resolver reads what a build needs from them, the caller is shown them, and the build runs on
 //! them, so all three are the same bytes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
 
@@ -137,9 +137,10 @@ impl Tree {
     /// Fails when a file that runs by itself, the PKGBUILD or an install script, is not text: bash runs it all the
     /// same, and nobody can be shown what it does.
     pub fn check_scripts(&self) -> Result<()> {
-        let info = self.srcinfo()?;
-        // An install script can have any name.
-        let runs = |path: &str| path == "PKGBUILD" || path.ends_with(".install") || info.installs(path);
+        // An install script can have any name. makepkg takes it from the PKGBUILD, whatever the .SRCINFO says.
+        let mut named = self.srcinfo()?.installs();
+        named.extend(self.text("PKGBUILD").map(installs).unwrap_or_default());
+        let runs = |path: &str| path == "PKGBUILD" || path.ends_with(".install") || named.contains(path);
         let Some((path, file)) = self.0.iter().find(|(path, _)| runs(path) && self.text(path).is_none()) else {
             return Ok(());
         };
@@ -149,6 +150,25 @@ impl Tree {
              once the AUR has one",
             path.escape_debug()
         )
+    }
+
+    /// Fails when pacman would run an install script that is not one of these files as text, which is what someone was
+    /// shown. `scripts` is a tar with every `.INSTALL` of a package built from them.
+    pub fn check_installs(&self, scripts: &[u8]) -> Result<()> {
+        for entry in tar::Archive::new(scripts).entries()? {
+            let mut entry = entry?;
+            let mut script = Vec::new();
+            entry.read_to_end(&mut script)?;
+            let shown = |(path, file): (&String, &File)| file.bytes == script && self.text(path).is_some();
+            // pacman follows a link to what else the package has.
+            if !entry.header().entry_type().is_file() || !self.0.iter().any(shown) {
+                bail!(
+                    "pacman would run an install script as root that is not one of the text files you were shown: the \
+                     build writes or changes it, or the PKGBUILD names a file that is not text"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// The paths in the order to read them: the PKGBUILD, what runs at install, the rest, and the
@@ -166,6 +186,27 @@ impl Tree {
         paths
     }
 
+    /// The files [`Tree::write`] wrote into `dir`.
+    pub fn read(dir: &Path) -> Result<Tree> {
+        use std::os::unix::fs::PermissionsExt;
+        let mut files = BTreeMap::new();
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(at) = dirs.pop() {
+            for entry in std::fs::read_dir(&at).with_context(|| format!("reading {}", at.display()))? {
+                let path = entry?.path();
+                let meta = std::fs::symlink_metadata(&path)?;
+                if meta.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+                let name = path.strip_prefix(dir)?.to_str().context("a file name that is not text")?.to_string();
+                files.insert(name, File { bytes, executable: meta.permissions().mode() & 0o111 != 0 });
+            }
+        }
+        Ok(Tree(files))
+    }
+
     /// Write the files into `dir`, which must be empty.
     pub fn write(&self, dir: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
@@ -178,6 +219,34 @@ impl Tree {
         }
         Ok(())
     }
+}
+
+/// The files that each `install=` in the text of a PKGBUILD names, as far as it writes them out. What bash puts together
+/// only shows in the package it makes: [`Tree::check_installs`].
+fn installs(pkgbuild: &str) -> BTreeSet<String> {
+    let code = pkgbuild.lines().filter(|l| !l.trim_start().starts_with('#'));
+    let named = code.flat_map(|line| {
+        line.match_indices("install=").filter_map(|(at, key)| {
+            let before = line[..at].chars().next_back();
+            let assigns = before.is_none_or(|c| c.is_whitespace() || ";&|({".contains(c));
+            assigns.then(|| beside("PKGBUILD", &word(&line[at + key.len()..])))?
+        })
+    });
+    named.collect()
+}
+
+/// The first word of `text` as bash reads it, without its quotes.
+fn word(text: &str) -> String {
+    let (mut word, mut quote) = (String::new(), None);
+    for c in text.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            None if matches!(c, '"' | '\'') => quote = Some(c),
+            None if c.is_whitespace() || ";&|)".contains(c) => break,
+            _ => word.push(c),
+        }
+    }
+    word
 }
 
 /// A `.SRCINFO`: the values of the package base, and of each package in it.
@@ -241,9 +310,9 @@ impl Srcinfo {
         Ok(version)
     }
 
-    fn installs(&self, path: &str) -> bool {
+    fn installs(&self) -> BTreeSet<String> {
         let all = self.global.iter().chain(self.packages.values().flatten());
-        all.into_iter().any(|(key, value)| key == "install" && value == path)
+        all.filter(|(key, _)| key == "install").filter_map(|(_, path)| beside("PKGBUILD", path)).collect()
     }
 
     pub fn builds_for(&self, arch: &str) -> bool {
@@ -439,5 +508,79 @@ mod tests {
             }
         }
         check("logo.png", b"\x89PNG\0").unwrap();
+    }
+
+    fn tree(files: &[(&str, &[u8])]) -> Tree {
+        let file = |bytes: &[u8]| File { bytes: bytes.to_vec(), executable: false };
+        Tree(files.iter().map(|(path, bytes)| (path.to_string(), file(bytes))).collect())
+    }
+
+    #[test]
+    fn an_install_script_the_srcinfo_does_not_name_is_found_in_the_pkgbuild() {
+        let check = |pkgbuild: &str, install: &str| {
+            let info = format!("pkgbase = foo\n{install}pkgname = foo\n");
+            let files = [("PKGBUILD", pkgbuild.as_bytes()), (".SRCINFO", info.as_bytes()), ("hook.bin", b"true\0")];
+            tree(&files).check_scripts().map_err(|e| e.to_string())
+        };
+        for pkgbuild in [
+            "install=hook.bin",
+            "install=./hook.bin",
+            "install='hook.bin' # runs at install",
+            "install=\"./hook\".bin; pkgver=1",
+            "pkgver=1;install=hook.bin",
+            "package_foo() {\n\tinstall=hook.bin\n}",
+            "package_foo() { install=hook.bin; }",
+        ] {
+            let err = check(pkgbuild, "").expect_err(pkgbuild);
+            assert!(err.contains("its hook.bin is not text"), "{pkgbuild}: {err}");
+        }
+        assert!(check("", "install = ./hook.bin\n").unwrap_err().contains("its hook.bin is not text"));
+        for pkgbuild in [
+            "source=(hook.bin)",
+            "# install=hook.bin",
+            "_install=hook.bin",
+            "make --install=hook.bin",
+            "install=foo.install",
+            "install=",
+            "install=../hook.bin",
+        ] {
+            check(pkgbuild, "").unwrap_or_else(|e| panic!("{pkgbuild}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_built_package_runs_nothing_at_install_but_a_text_of_its_files() {
+        use tar::EntryType::{Link, Regular, Symlink};
+        let files = tree(&[("PKGBUILD", b"a"), ("sub/setup", b"b"), ("hook.bin", b"true\0"), ("empty", b"")]);
+        let dir = tempfile::tempdir().unwrap();
+        files.write(dir.path()).unwrap();
+        assert_eq!(Tree::read(dir.path()).unwrap(), files);
+        let check = |scripts: &[(tar::EntryType, &[u8])]| {
+            let mut tar = tar::Builder::new(Vec::new());
+            for (kind, bytes) in scripts {
+                let mut h = tar::Header::new_ustar();
+                h.set_entry_type(*kind);
+                h.set_size(bytes.len() as u64);
+                h.set_mode(0o644);
+                match kind {
+                    Regular => tar.append_data(&mut h, ".INSTALL", *bytes).unwrap(),
+                    _ => tar.append_link(&mut h, ".INSTALL", "usr/bin/foo").unwrap(),
+                }
+            }
+            files.check_installs(&tar.into_inner().unwrap()).map_err(|e| e.to_string())
+        };
+        check(&[]).unwrap();
+        check(&[(Regular, b"b")]).unwrap();
+        for scripts in [
+            &[(Regular, &b"true\0"[..])][..],
+            &[(Regular, b"c")],
+            &[(Regular, b"b\n")],
+            &[(Symlink, b"")],
+            &[(Link, b"")],
+            &[(Regular, b"b"), (Regular, b"c")],
+        ] {
+            let err = check(scripts).unwrap_err();
+            assert!(err.contains("not one of the text files you were shown"), "{err}");
+        }
     }
 }

@@ -28,7 +28,7 @@ declared in your spec or left alone.
 | `/usr/local/share/<dest>` | Links made by `pkg(share = ...)` (Linux) |
 | `/etc/<dest>` | Links made by `pkg(etc = ...)` (Linux) |
 | `/Applications/<App>.app` | Copies made by `pkg(apps = ...)` (macOS; a clone on APFS) |
-| `/var/cache/fspec/pkgs/` | Cached distro package files the lock pins, and the packages built from the AUR |
+| `/var/cache/fspec/pkgs/` | Cached distro package files the lock pins, and the packages built from the AUR, each with a `.passed` file once its install script was compared with what you read |
 | `/var/cache/fspec/pacman/` | The package lists an upgrade is checked against and made from, until it has run |
 | `/var/cache/fspec/aur/` | Where an AUR package builds, deleted when it is done |
 | `/var/cache/fspec/keys/` | Repository signing keys for `repo(...)` |

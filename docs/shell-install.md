@@ -532,9 +532,10 @@ before that, on the network, the declaration or the AUR's answer, has `code` `nu
 and asks.
 
 A PKGBUILD or install script that is not text fails the review, and so does a dependency or a version with
-characters pacman does not allow, since what someone is shown would not be what runs. The files are data from a
-stranger: a program that prints `text`, `path` or any other field to a terminal has to take the control characters
-out. The JSON itself has them as `\u` escapes.
+characters pacman does not allow, since what someone is shown would not be what runs. An install also fails after
+the build, with nothing installed, when the package has an install script that is not one of the `files`. The files
+are data from a stranger: a program that prints `text`, `path` or any other field to a terminal has to take the
+control characters out. The JSON itself has them as `\u` escapes.
 
 A review reads the newest commit the AUR has. When the AUR does not answer, it exits 1 with the
 reason; nothing is retried.

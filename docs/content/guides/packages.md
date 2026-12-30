@@ -176,6 +176,11 @@ packages alone; name one to move it. `release_age` does not apply to them.
   would run otherwise. This holds for a commit `fspec.lock` already has too: an apply that has to build
   it fails until you update to a revision that corrects the file. Any other file that is not text, such
   as an icon, is listed with its size and sha256.
+- **The install script is one of the files you read**, byte for byte. When the build writes or changes the
+  script pacman would run as root, the package is built and not installed, and the apply fails.
+  A failed apply puts the old package back only when that one passed the same comparison. One that an
+  older fspec built has no record of it: fspec says so and leaves it out, and the next `fspec apply`
+  compares it and installs it again.
 - **The build runs as you**, never as root, so start the apply from your own account and let fspec
   ask for root. A root shell or a root timer can install a package that was built before, but not
   build one.

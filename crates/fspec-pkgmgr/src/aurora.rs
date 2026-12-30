@@ -29,7 +29,7 @@ pub(crate) fn here(cx: &Cx) -> bool {
 const UNCONFIRMED: &str = "boot-unconfirmed";
 
 /// Whether `cmd` can change packages: everything pacman does but a query and a dry run.
-fn mutates(cmd: &Cmd) -> bool {
+pub(crate) fn mutates(cmd: &Cmd) -> bool {
     let query = |op: &str| op.starts_with("-Q") || op.starts_with("-T") || ["-Sp", "-Sup", "-Rp", "-Up"].contains(&op);
     cmd.program.rsplit('/').next() == Some("pacman") && !cmd.args.first().is_some_and(|op| query(op))
 }

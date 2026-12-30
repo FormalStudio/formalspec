@@ -110,7 +110,7 @@ pub(crate) fn cache_dir(cx: &Cx) -> PathBuf {
     cx.paths.system("/var/cache/fspec/pkgs")
 }
 
-fn sri(bytes: &[u8]) -> String {
+pub(crate) fn sri(bytes: &[u8]) -> String {
     format!("sha256-{}", STANDARD.encode(Sha256::digest(bytes)))
 }
 
@@ -446,7 +446,10 @@ fn upgrade(
     if let Some(done) = on_state(cx, journal, fam, &cmds) {
         return done;
     }
-    if !moved_on(cx, fam) {
+    if !moved_on(cx, fam) && rec.contains_key(PUBLISHED) {
+        let cmd = cached_file(cx, rec).map(|prev| Family::replace_file(&prev));
+        journal.record(Undo::Remake { cmd, names: had.to_vec(), stale: stale(cx) })?;
+    } else if !moved_on(cx, fam) {
         let undo = match cached_file(cx, rec) {
             Some(prev) if w.cached.as_ref().is_some_and(|c| c.published) => vec![Family::replace_file(&prev)],
             Some(prev) => fam.install_file(&prev, had),
