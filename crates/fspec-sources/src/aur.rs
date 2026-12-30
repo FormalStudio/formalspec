@@ -299,6 +299,7 @@ fn read(base: &str, arch: &str, cx: &Cx) -> Result<Node> {
     };
     let tree = Arc::new(fetch(cx.fetch, &rev)?);
     let info = tree.srcinfo()?;
+    tree.check_scripts()?;
     if info.base != base {
         bail!("its .SRCINFO is of {}", info.base);
     }

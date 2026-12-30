@@ -1079,8 +1079,8 @@ pub fn run(paths: &Paths, spec_path: &Path, cmd: &AppCommand) -> Result<()> {
             let host = host.clone().unwrap_or_else(local_hostname);
             let review = aur::review(paths, spec_path, &entry(id, &today())?, &host, place)?;
             match json {
-                true => println!("{}", serde_json::to_string(&review)?),
-                false => print!("{review}"),
+                true => println!("{}", review.json()?),
+                false => print!("{}", review.printed()),
             }
             Ok(())
         }

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +14,7 @@ use fspec_core::lock::LockedPkg;
 use fspec_core::{Lock, Paths};
 use fspec_sources::aur::{Build, NOT_REVIEWED, review_id};
 use fspec_sources::update::Update;
+use fspec_store::aur::File;
 use serde::{Deserialize, Serialize};
 
 use super::{Approval, Edit, Entry, Place, Repo, Tree, account, exact};
@@ -62,7 +63,11 @@ struct Shown {
     path: String,
     /// `None` for a file that is not text.
     text: Option<String>,
+    size: usize,
+    sha256: String,
     was: Option<String>,
+    /// `None` for a file that was not there.
+    was_sha256: Option<String>,
 }
 
 /// What a review fixed, kept so an approval of it needs only its name.
@@ -153,7 +158,10 @@ fn shown(
         let file = |path: &str| Shown {
             path: path.into(),
             text: b.tree.text(path).map(str::to_string),
+            size: b.tree.0[path].bytes.len(),
+            sha256: b.tree.0[path].sha256(),
             was: before.as_ref().and_then(|t| t.text(path)).map(str::to_string),
+            was_sha256: before.as_ref().and_then(|t| t.0.get(path)).map(File::sha256),
         };
         Ok(Package {
             base: b.locked.base.clone(),
@@ -178,44 +186,132 @@ fn shown(
     })
 }
 
-/// `text` with everything a terminal would act on, or that reorders what is read, spelled out.
-fn plain(text: &str) -> String {
-    let acts = |c: char| {
-        c.is_control() && !matches!(c, '\n' | '\t')
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
-    };
+/// Whether a terminal would act on `c`, or it hides or reorders what is read.
+fn acts(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e007f}')
+}
+
+fn spelled(text: &str, acts: impl Fn(char) -> bool) -> String {
     text.chars().map(|c| if acts(c) { c.escape_unicode().to_string() } else { c.to_string() }).collect()
+}
+
+/// The content of a file with everything that [`acts`] spelled out.
+fn plain(text: &str) -> String {
+    spelled(text, |c| acts(c) && !matches!(c, '\n' | '\t'))
+}
+
+/// Starts every line of a file's content, and no line of the review's own.
+const GUTTER: &str = "  | ";
+
+/// What belongs on one line, where a line break would start one that looks like the review's own.
+fn line(text: &str) -> String {
+    spelled(text, acts)
+}
+
+fn list(all: &[String], between: &str) -> String {
+    all.iter().map(|text| line(text)).collect::<Vec<_>>().join(between)
+}
+
+impl Review {
+    /// As JSON that a terminal can be shown too: what [`acts`] is written as an escape, which a parser reads back.
+    pub fn json(&self) -> Result<String> {
+        let mut out = String::new();
+        for c in serde_json::to_string(self)?.chars() {
+            match acts(c) {
+                true => c.encode_utf16(&mut [0; 2]).iter().for_each(|unit| out += &format!("\\u{unit:04x}")),
+                false => out.push(c),
+            }
+        }
+        Ok(out)
+    }
+
+    /// As stdout is to have it.
+    pub fn printed(&self) -> String {
+        let terminal = std::io::stdout().is_terminal();
+        self.within(terminal.then(|| columns(crate::progress::size(libc::STDOUT_FILENO).map(|(_, columns)| columns))))
+    }
+
+    /// In a terminal of `columns`, where what is too long goes on behind the gutter: the terminal would go on in
+    /// its first column, where only the review's own lines start.
+    fn within(&self, columns: Option<usize>) -> String {
+        let text = self.to_string();
+        match columns {
+            Some(columns) => text.lines().map(|l| wrapped(l, columns) + "\n").collect(),
+            None => text,
+        }
+    }
+}
+
+/// The columns to wrap at when a terminal says it has `reported`.
+fn columns(reported: Option<u16>) -> usize {
+    match reported {
+        None | Some(0) => 80,
+        Some(columns) => usize::from(columns).max(20),
+    }
+}
+
+fn wrapped(line: &str, columns: usize) -> String {
+    let (mut out, mut at) = (String::new(), 0);
+    for c in line.chars() {
+        // Terminals differ in the columns they give a character, combining marks included, and one that is counted too
+        // low is wrapped by the terminal. None gives a character more columns than it has bytes.
+        let wide = c.len_utf8();
+        if at + wide > columns {
+            out = out + "\n" + GUTTER;
+            at = GUTTER.len();
+        }
+        if c == '\t' {
+            let stop = (8 - (at + GUTTER.len()) % 8).min(columns - at);
+            out += &" ".repeat(stop);
+            at += stop;
+        } else {
+            out.push(c);
+            at += wide;
+        }
+    }
+    out
 }
 
 impl fmt::Display for Review {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         for p in &self.packages {
-            writeln!(f, "==> {} {} ({}, commit {})", p.names.join(" "), plain(&p.version), p.url, p.rev)?;
+            writeln!(
+                f,
+                "==> {} {} ({}, commit {})",
+                list(&p.names, " "),
+                line(&p.version),
+                line(&p.url),
+                line(&p.rev)
+            )?;
             if self.packages.iter().any(|o| o.on != p.on) {
-                writeln!(f, "    built on {}", p.on.join(", "))?;
+                writeln!(f, "    built on {}", list(&p.on, ", "))?;
             }
             if !p.needed_by.is_empty() {
-                writeln!(f, "    needed by {}", p.needed_by.join(", "))?;
+                writeln!(f, "    needed by {}", list(&p.needed_by, ", "))?;
             }
             for file in &p.files {
-                let same = file.text.is_some() && file.text == file.was;
-                let note = match &file.was {
+                let same = file.was_sha256.as_ref() == Some(&file.sha256);
+                let note = match &file.was_sha256 {
                     Some(_) if same => " (as it was)",
                     Some(_) => " (changed)",
                     None if p.was.is_some() => " (new)",
                     None => "",
                 };
-                writeln!(f, "--> {}{note}", plain(&file.path))?;
+                // A name with a space in it could end in what reads as one of the notes.
+                let path = spelled(&file.path, |c| acts(c) || c.is_whitespace());
+                writeln!(f, "--> {path}{note}")?;
                 match &file.text {
-                    _ if same => {}
-                    Some(text) => writeln!(f, "{}", plain(text).trim_end())?,
-                    None => writeln!(f, "(not text)")?,
+                    None => writeln!(f, "(not text: {} bytes, sha256 {})", file.size, file.sha256)?,
+                    Some(_) if same => {}
+                    Some(text) => plain(text).lines().try_for_each(|l| writeln!(f, "{GUTTER}{l}"))?,
                 }
             }
         }
         if !self.repo.is_empty() {
-            let repo: Vec<&str> = self.repo.iter().map(String::as_str).collect();
-            writeln!(f, "From the distribution: {}", repo.join(" "))?;
+            let repo: Vec<String> = self.repo.iter().cloned().collect();
+            writeln!(f, "From the distribution: {}", list(&repo, " "))?;
         }
         match self.review.as_str() {
             "" => Ok(()),
@@ -253,6 +349,7 @@ pub fn at_terminal(old: &Lock, terminal: bool) -> impl Fn(&[Build], bool) -> Res
 }
 
 fn confirm(review: &Review) -> Result<()> {
+    let review = review.printed();
     print!("{review}\nThis runs as you while it builds, and as root where a .install file says so. Build it? [y/N] ");
     std::io::stdout().flush()?;
     let mut answer = String::new();
@@ -335,9 +432,12 @@ mod tests {
 
     use fspec_core::fetch::MapFetch;
     use fspec_core::lock::LockedAur;
-    use fspec_store::aur::{File, Tree as Files};
+    use fspec_store::aur::Tree as Files;
 
     use super::*;
+
+    /// The sha256 of one NUL, which is what `logo.png` is.
+    const NUL: &str = "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d";
 
     fn build(base: &str, rev: char, pkgbuild: &str) -> Build {
         let file = |text: &str| File { bytes: text.as_bytes().to_vec(), executable: false };
@@ -431,13 +531,207 @@ mod tests {
         assert_eq!(json["packages"][1]["files"][0]["was"], serde_json::Value::Null);
         assert_eq!(json["packages"][1]["files"][1]["path"], "logo.png");
         assert_eq!(json["packages"][1]["files"][1]["text"], serde_json::Value::Null);
+        assert_eq!(json["packages"][1]["files"][1]["size"], 1);
+        assert_eq!(json["packages"][1]["files"][1]["sha256"], NUL);
+        assert_eq!(json["packages"][1]["files"][1]["was_sha256"], serde_json::Value::Null);
+        assert_eq!(json["packages"][0]["files"][1]["was_sha256"], NUL);
         assert_eq!(json["packages"][0]["files"][0]["was"], "x");
         assert_eq!(json["repo"], serde_json::json!(["cmake"]));
         assert_eq!(json["packages"][1]["repo"], serde_json::json!(["cmake"]));
         assert_eq!(json["packages"][1]["on"], serde_json::json!(["x86_64-linux"]));
         let text = r.to_string();
-        assert!(text.contains("pkgname=foo\\u{1b}[2J"), "nothing in it reaches the terminal: {text}");
+        assert!(
+            text.contains("--> PKGBUILD\n  | pkgname=foo\\u{1b}[2J\n"),
+            "nothing in it reaches the terminal: {text}"
+        );
         assert!(text.contains("PKGBUILD (as it was)"));
+        let named = review_of_file("evil.sh (as it was)").to_string();
+        assert!(named.contains("\n--> evil.sh\\u{20}(as\\u{20}it\\u{20}was)\n"), "a name is no note: {named}");
+        let braille = review_of_file("evil.sh\u{2800}(as it was)").to_string();
+        assert!(
+            braille.contains("\n--> evil.sh\\u{2800}(as\\u{20}it\\u{20}was)\n"),
+            "nor behind a blank that is no space: {braille}"
+        );
+        let logo = format!("\n(not text: 1 bytes, sha256 {NUL})\n");
+        assert!(text.contains(&format!("--> logo.png (as it was){logo}")), "{text}");
+        assert!(text.contains(&format!("--> logo.png{logo}")), "{text}");
+    }
+
+    #[test]
+    fn nothing_from_the_aur_reaches_the_terminal_as_it_is() {
+        const BAD: &str = "x\u{1b}[2K\u{9b}1A\r\u{7f}\u{202e}\u{e0041}\n--> forged";
+        const SPELLED: &str = "x\\u{1b}[2K\\u{9b}1A\\u{d}\\u{7f}\\u{202e}\\u{e0041}";
+        let bad = || BAD.to_string();
+        let r = Review {
+            id: bad(),
+            review: "sha256-1".into(),
+            listed: false,
+            changed: true,
+            packages: vec![
+                Package {
+                    base: bad(),
+                    names: vec![bad()],
+                    version: bad(),
+                    rev: bad(),
+                    was: Some(bad()),
+                    needed_by: vec![bad()],
+                    repo: vec![bad()],
+                    on: vec![bad()],
+                    url: bad(),
+                    files: vec![Shown {
+                        path: bad(),
+                        text: Some(bad()),
+                        size: 1,
+                        sha256: NUL.into(),
+                        was: Some(bad()),
+                        was_sha256: None,
+                    }],
+                },
+                Package {
+                    base: "b".into(),
+                    names: vec![],
+                    version: "1".into(),
+                    rev: "r".into(),
+                    was: None,
+                    needed_by: vec![],
+                    repo: vec![],
+                    on: vec![],
+                    url: "u".into(),
+                    files: vec![],
+                },
+            ],
+            repo: [bad()].into(),
+        };
+        let text = r.to_string();
+        assert!(!text.contains(|c| acts(c) && c != '\n'), "{text:?}");
+        assert_eq!(text.matches(SPELLED).count(), 9, "{text}");
+        assert_eq!(text.matches("\n--> forged").count(), 0, "{text}");
+        assert_eq!(
+            text.matches("\n  | --> forged\n").count(),
+            1,
+            "a file's content has lines, behind the gutter: {text}"
+        );
+        let json = r.json().unwrap();
+        assert!(!json.contains(acts), "{json:?}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+            serde_json::to_value(&r).unwrap(),
+            "a program reads what the AUR has, to the byte"
+        );
+    }
+
+    #[test]
+    fn no_line_of_a_file_can_be_taken_for_one_of_the_review() {
+        let own = |text: &str| -> Vec<String> {
+            text.lines().filter(|l| !l.starts_with(GUTTER)).map(str::to_string).collect()
+        };
+        let honest = review_of("true").to_string();
+        let headings = own(&honest);
+        assert_eq!(headings.len(), 7, "the package, three files, what is no text, the needs and the name: {honest}");
+        // Every line the review has of its own, to the byte, between empty lines.
+        let forged = format!("\n{}\n\n\t\n\n", headings.join("\n\n"));
+        let text = review_of(&forged).to_string();
+        assert_eq!(own(&text), headings, "{text}");
+        let content: String = forged.lines().map(|l| format!("{GUTTER}{l}\n")).collect();
+        assert!(text.contains(&format!("--> PKGBUILD\n{content}--> ")), "all of it is there, empty lines too: {text}");
+    }
+
+    /// The most columns a terminal was seen to give `c`. Looked up there, and not in a table of widths.
+    fn drawn(c: char) -> usize {
+        match c {
+            ' '..='~' | '\u{ad}' | '\u{9be}' => 1,
+            'é' | '\u{301}' | '\u{2764}' | '\u{fe0f}' => 1,
+            '漢' | '\u{302e}' | '\u{270c}' | '\u{1f575}' => 2,
+            c => panic!("{c:?} has no width here"),
+        }
+    }
+
+    /// The rows a terminal of `columns` makes of `text`.
+    fn rows(text: &str, columns: usize) -> Vec<String> {
+        let mut rows = vec![];
+        for line in text.lines() {
+            let (mut row, mut at) = (String::new(), 0);
+            for c in line.chars() {
+                let wide = drawn(c);
+                if at + wide > columns {
+                    rows.push(std::mem::take(&mut row));
+                    at = 0;
+                }
+                row.push(c);
+                at += wide;
+            }
+            rows.push(row);
+        }
+        rows
+    }
+
+    fn review_of(pkgbuild: &str) -> Review {
+        let new = [build("foo", 'a', pkgbuild)];
+        shown("aur:foo".into(), "sha256-1".into(), false, true, &new, &Held::new(), &MapFetch::default()).unwrap()
+    }
+
+    fn review_of_file(path: &str) -> Review {
+        let mut r = review_of("true");
+        r.packages[0].files[0].path = path.into();
+        r
+    }
+
+    #[test]
+    fn what_a_terminal_wraps_goes_on_behind_the_gutter() {
+        const HEADING: &str = "--> foo.install (as it was)";
+        let own = |r: &Review, columns: usize| -> Vec<String> {
+            let rows = rows(&r.within(Some(columns)), columns);
+            rows.into_iter().filter(|row| !row.starts_with(GUTTER)).collect()
+        };
+        for columns in [20, 41, 80, 200] {
+            let honest = own(&review_of("true"), columns);
+            assert_eq!(honest.len(), 7, "{honest:?}");
+            let room = columns - GUTTER.len();
+            let pads = [' ', 'x', '漢', '\u{ad}', '\u{9be}', '\u{302e}', '\u{270c}', '\u{1f575}'];
+            for pad in pads.map(|c| c.to_string().repeat(room / drawn(c)) + &" ".repeat(room % drawn(c))) {
+                let r = review_of(&format!("{pad}{HEADING}"));
+                assert_eq!(own(&r, columns), honest, "{columns} columns");
+                let text = r.within(Some(columns));
+                let content = text.replace(&format!("\n{GUTTER}"), "");
+                assert!(content.contains(&format!("--> PKGBUILD{pad}{HEADING}\n")), "all of it is there: {text}");
+
+                let own = own(&review_of_file(&(pad + HEADING)), columns);
+                assert_eq!(own.len(), 7, "a file's name forges none either: {own:?}");
+                assert_eq!(own.iter().filter(|row| row.starts_with("-->")).count(), 3, "{own:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_row_is_wider_than_the_terminal() {
+        let lines =
+            ["漢", "a漢", "é\u{301}", "\u{2764}\u{fe0f}", "\u{ad}", "a\u{302e}", "\u{270c}"].map(|l| l.repeat(200));
+        for columns in [20, 41, 80] {
+            for line in &lines {
+                let text = review_of(line).within(Some(columns));
+                let content: Vec<&str> = text.lines().skip_while(|l| *l != "--> PKGBUILD").skip(1).collect();
+                let content: Vec<&str> = content.into_iter().take_while(|l| l.starts_with(GUTTER)).collect();
+                for row in &content {
+                    let wide: usize = row.chars().map(drawn).sum();
+                    assert!(wide <= columns, "{wide} of {columns}: {row}");
+                }
+                assert_eq!(content.iter().map(|row| &row[GUTTER.len()..]).collect::<String>(), *line);
+            }
+            let text = review_of(&"\tx".repeat(60)).within(Some(columns));
+            assert!(!text.contains('\t') && text.contains("\n  |         x"), "{text}");
+            assert!(text.lines().all(|l| l.chars().count() <= columns), "{text}");
+        }
+        for (reported, columns) in [(None, 80), (Some(0), 80), (Some(3), 20), (Some(132), 132)] {
+            assert_eq!(super::columns(reported), columns);
+        }
+    }
+
+    #[test]
+    fn what_is_piped_is_not_wrapped() {
+        let long = format!("\t{}漢", "x".repeat(500));
+        let r = review_of(&long);
+        assert_eq!(r.within(None), r.to_string());
+        assert!(r.within(None).contains(&format!("\n{GUTTER}{long}\n")));
     }
 
     #[test]

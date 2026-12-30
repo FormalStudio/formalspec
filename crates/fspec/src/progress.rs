@@ -62,7 +62,7 @@ impl Bar {
             }
             return;
         }
-        let Some((rows, cols)) = size().filter(|(r, c)| *r >= MIN_SIZE.0 && *c >= MIN_SIZE.1) else {
+        let Some((rows, cols)) = size(libc::STDERR_FILENO).filter(|(r, c)| *r >= MIN_SIZE.0 && *c >= MIN_SIZE.1) else {
             return release();
         };
         if !self.hooked {
@@ -90,10 +90,11 @@ fn write(bytes: &[u8]) {
     let _ = err.flush();
 }
 
-fn size() -> Option<(u16, u16)> {
+/// The rows and columns of the terminal behind `fd`.
+pub fn size(fd: libc::c_int) -> Option<(u16, u16)> {
     // SAFETY: TIOCGWINSZ fills the winsize it is handed.
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    let ok = unsafe { libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
+    let ok = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0;
     ok.then_some((ws.ws_row, ws.ws_col))
 }
 

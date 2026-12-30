@@ -162,7 +162,8 @@ anyone can upload, so you read it before it runs:
 $ fspec update yay-bin
 ==> yay-bin 13.1.1-1 (https://aur.archlinux.org/pkgbase/yay-bin, commit 2bd1c421...)
 --> PKGBUILD
-...
+  | pkgname=yay-bin
+  ...
 This runs as you while it builds, and as root where a .install file says so. Build it? [y/N]
 ```
 
@@ -171,6 +172,10 @@ needs. `fspec apply` builds that commit on every machine without asking again, a
 differ. An update shows what changed since the commit you have. A plain `fspec update` leaves AUR
 packages alone; name one to move it. `release_age` does not apply to them.
 
+- **The PKGBUILD and install scripts must be UTF-8 without NUL bytes**, since you cannot read what they
+  would run otherwise. This holds for a commit `fspec.lock` already has too: an apply that has to build
+  it fails until you update to a revision that corrects the file. Any other file that is not text, such
+  as an icon, is listed with its size and sha256.
 - **The build runs as you**, never as root, so start the apply from your own account and let fspec
   ask for root. A root shell or a root timer can install a package that was built before, but not
   build one.

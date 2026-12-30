@@ -688,7 +688,7 @@ fn main() -> String {
 pub fn check_aur_name(name: &str) -> anyhow::Result<()> {
     let known = |c: char| c.is_ascii_alphanumeric() || "@._+-".contains(c);
     if name.is_empty() || name.starts_with(['-', '.']) || !name.chars().all(known) {
-        anyhow::bail!("`{name}` is not a package name");
+        anyhow::bail!("`{}` is not a package name", name.escape_debug());
     }
     Ok(())
 }

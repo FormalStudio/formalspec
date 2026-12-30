@@ -493,7 +493,10 @@ fspec app review aur:<name> [--host <h>] [--file <path>] [--for machine|user] [-
       "base": "foo-lib", "names": ["foo-lib"], "version": "1.2-1", "rev": "2bd1c421...", "was": null, "needed_by": ["foo"],
       "repo": ["cmake>=4"], "on": ["x86_64-linux", "cachyos"],
       "url": "https://aur.archlinux.org/pkgbase/foo-lib",
-      "files": [{"path": "PKGBUILD", "text": "pkgname=foo-lib\n...", "was": null}, {"path": "foo-lib.install", "text": "...", "was": null}]
+      "files": [
+        {"path": "PKGBUILD", "text": "pkgname=foo-lib\n...", "size": 912, "sha256": "41c0...", "was": null, "was_sha256": null},
+        {"path": "logo.png", "text": null, "size": 20480, "sha256": "9be2...", "was": null, "was_sha256": null}
+      ]
     },
     {"base": "foo", "names": ["foo"], "...": "..."}
   ],
@@ -509,7 +512,7 @@ fspec app review aur:<name> [--host <h>] [--file <path>] [--for machine|user] [-
 | `packages` | Everything the AUR is asked for, in build order: the packages it needs from the AUR, then its own. One `base` is there more than once when two kinds of host build it differently, as Arch and CachyOS do where only one of them has a dependency in its repos |
 | `on` | The kinds of host in the spec that build this package, by the keys `fspec.lock` has them under |
 | `rev`, `was` | The AUR git commit, and the one `fspec.lock` has, or `null` |
-| `files` | Every file of that commit, `PKGBUILD` first, then `.install` files, `.SRCINFO` last. `text` is `null` for a file that is not text; `was` is the text at the locked commit, for a diff. A link to another file of the commit is that file's text, and the build gets a copy; one that leads anywhere else fails the review |
+| `files` | Every file of that commit, `PKGBUILD` first, then `.install` files, `.SRCINFO` last. `text` is `null` for a file that is not text (it has a NUL or is not UTF-8): show its `size` in bytes and its `sha256` in hex instead, which every file has. `was` is the text at the locked commit, for a diff, and `was_sha256` the hash there, `null` for a file that is new. A link to another file of the commit is that file's text, and the build gets a copy; one that leads anywhere else fails the review |
 | `repo` | What the builds need from the distribution's own repos, as the PKGBUILD writes it (below). On a package it is what that build needs, beside `packages` it is all of it |
 
 A need in `repo` is `<name>` or `<name><op><version>`, with `=`, `==`, `>=`, `<=`, `>` or `<` for `<op>`, as
@@ -527,6 +530,11 @@ of host build it, or the entry `fspec.lock` has. The rest of the spec may have m
 that `fspec.lock` has already. The approval is checked once the package is resolved, so a change that fails
 before that, on the network, the declaration or the AUR's answer, has `code` `null`. In a terminal, `fspec app install aur:<name>` prints the files
 and asks.
+
+A PKGBUILD or install script that is not text fails the review, and so does a dependency or a version with
+characters pacman does not allow, since what someone is shown would not be what runs. The files are data from a
+stranger: a program that prints `text`, `path` or any other field to a terminal has to take the control characters
+out. The JSON itself has them as `\u` escapes.
 
 A review reads the newest commit the AUR has. When the AUR does not answer, it exits 1 with the
 reason; nothing is retried.

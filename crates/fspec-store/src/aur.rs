@@ -7,6 +7,7 @@ use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use fspec_core::alpm::Dep;
 use fspec_core::fetch::Fetch;
 use sha2::{Digest, Sha256};
 
@@ -21,6 +22,13 @@ pub struct File {
     pub executable: bool,
 }
 
+impl File {
+    /// In hex, as sha256sum prints it.
+    pub fn sha256(&self) -> String {
+        Sha256::digest(&self.bytes).iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
 /// Every file of the commit by its path.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tree(pub BTreeMap<String, File>);
@@ -32,7 +40,7 @@ pub fn snapshot_url(rev: &str) -> String {
 
 pub fn fetch(fetch: &dyn Fetch, rev: &str) -> Result<Tree> {
     if rev.len() != 40 || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("`{rev}` is not a commit");
+        bail!("`{}` is not a commit", rev.escape_debug());
     }
     let url = snapshot_url(rev);
     unpack(&fetch.get(&url)?).with_context(|| format!("reading {url}"))
@@ -50,9 +58,11 @@ fn unpack(archive: &[u8]) -> Result<Tree> {
             continue;
         }
         // The first part is the archive's own directory.
-        let Some((_, path)) = path.split_once('/') else { bail!("{path} is outside the archive's directory") };
+        let Some((_, path)) = path.split_once('/') else {
+            bail!("{} is outside the archive's directory", path.escape_debug())
+        };
         if path.split('/').any(|p| matches!(p, "" | "." | "..")) {
-            bail!("{path} is not a path inside the package");
+            bail!("{} is not a path inside the package", path.escape_debug());
         }
         if kind.is_symlink() {
             let to = entry.link_name_bytes().context("a link to nothing")?.into_owned();
@@ -60,7 +70,7 @@ fn unpack(archive: &[u8]) -> Result<Tree> {
             continue;
         }
         if !kind.is_file() {
-            bail!("{path} is not a regular file");
+            bail!("{} is not a regular file", path.escape_debug());
         }
         left = left.checked_sub(entry.size()).context("the package's files are too large")?;
         let executable = entry.header().mode()? & 0o111 != 0;
@@ -72,7 +82,9 @@ fn unpack(archive: &[u8]) -> Result<Tree> {
     // names stands in for it, as with the licence texts that link to the LICENSE beside the PKGBUILD.
     for (path, to) in links {
         let named = beside(&path, &to).and_then(|to| files.get(&to));
-        let file = named.cloned().with_context(|| format!("{path} links to {to}, which is no file of the package"))?;
+        let file = named.cloned().with_context(|| {
+            format!("{} links to {}, which is no file of the package", path.escape_debug(), to.escape_debug())
+        })?;
         left = left.checked_sub(file.bytes.len() as u64).context("the package's files are too large")?;
         files.insert(path, file);
     }
@@ -122,6 +134,23 @@ impl Tree {
         Srcinfo::parse(self.text(".SRCINFO").context(".SRCINFO is not text")?)
     }
 
+    /// Fails when a file that runs by itself, the PKGBUILD or an install script, is not text: bash runs it all the
+    /// same, and nobody can be shown what it does.
+    pub fn check_scripts(&self) -> Result<()> {
+        let info = self.srcinfo()?;
+        // An install script can have any name.
+        let runs = |path: &str| path == "PKGBUILD" || path.ends_with(".install") || info.installs(path);
+        let Some((path, file)) = self.0.iter().find(|(path, _)| runs(path) && self.text(path).is_none()) else {
+            return Ok(());
+        };
+        let why = if file.bytes.contains(&0) { "it has a NUL byte" } else { "it is not valid UTF-8" };
+        bail!(
+            "its {} is not text ({why}), so nobody can read what it would run; update to a revision that corrects it \
+             once the AUR has one",
+            path.escape_debug()
+        )
+    }
+
     /// The paths in the order to read them: the PKGBUILD, what runs at install, the rest, and the
     /// generated summary last.
     pub fn reading_order(&self) -> Vec<&str> {
@@ -166,8 +195,11 @@ impl Srcinfo {
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
             // `key = ` alone empties the base's value for one package.
             let Some((key, value)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else {
-                bail!(".SRCINFO has a line without `=`: {line}");
+                bail!(".SRCINFO has a line without `=`: {}", line.escape_debug());
             };
+            if matches!(key.split('_').next(), Some("depends" | "makedepends")) && !value.is_empty() {
+                check_need(value)?;
+            }
             match key {
                 "pkgbase" => info.base = value.into(),
                 "pkgname" => {
@@ -199,10 +231,19 @@ impl Srcinfo {
         let (Some(ver), Some(rel)) = (self.one("pkgver"), self.one("pkgrel")) else {
             bail!(".SRCINFO has no pkgver and pkgrel")
         };
-        Ok(match self.one("epoch") {
+        let version = match self.one("epoch") {
             Some(epoch) if epoch != "0" => format!("{epoch}:{ver}-{rel}"),
             _ => format!("{ver}-{rel}"),
-        })
+        };
+        if !is_version(&version) {
+            bail!("`{}` is not a version", version.escape_debug());
+        }
+        Ok(version)
+    }
+
+    fn installs(&self, path: &str) -> bool {
+        let all = self.global.iter().chain(self.packages.values().flatten());
+        all.into_iter().any(|(key, value)| key == "install" && value == path)
     }
 
     pub fn builds_for(&self, arch: &str) -> bool {
@@ -235,6 +276,22 @@ impl Srcinfo {
         let own = self.packages.get(name).map(Vec::as_slice).unwrap_or_default();
         [Self::listed(own, "provides", arch), Self::listed(&self.global, "provides", arch)].concat()
     }
+}
+
+/// A name, or a name with the version it is held to, in the characters pacman and makepkg allow.
+fn check_need(text: &str) -> Result<()> {
+    let dep = Dep::parse(text);
+    // The colon is of a library with the kind of directory it is in: `lib:libfoo.so.1`.
+    let known = |c: char| c.is_ascii_alphanumeric() || "@._+-:".contains(c);
+    let named = !dep.name.is_empty() && !dep.name.starts_with(['-', '.']) && dep.name.chars().all(known);
+    if !named || dep.wants.is_some_and(|(_, version)| !is_version(version)) {
+        bail!("`{}` is not a dependency", text.escape_debug());
+    }
+    Ok(())
+}
+
+fn is_version(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_ascii_graphic() && !"/<>=".contains(c))
 }
 
 #[cfg(test)]
@@ -319,5 +376,68 @@ mod tests {
         assert_eq!(info.provides("foo-docs", "x86_64"), ["docs=1.2"]);
         assert!(info.builds_for("x86_64") && !info.builds_for("aarch64"));
         assert!(Srcinfo::parse("pkgbase = a\npkgname = ../b\n").is_err());
+    }
+
+    #[test]
+    fn a_need_or_a_version_with_characters_pacman_does_not_know_is_refused() {
+        let needs = |key: &str, need: &str| Srcinfo::parse(&format!("pkgbase = a\n{key} = {need}\npkgname = a\n"));
+        for need in ["cmake", "cmake>=1:3.1~rc1-2", "libfoo.so=1-64", "lib:libfoo.so.1", "gtk+", "a<2", "a==2_b+c", ""]
+        {
+            needs("depends", need).unwrap_or_else(|e| panic!("{need}: {e}"));
+        }
+        for need in [
+            "cmake\u{1b}[2K",
+            "cmake>=3\u{1b}[2K",
+            "cmake>=3\u{9b}2K",
+            "cmake\rqt",
+            "cmake qt",
+            "cmake>= 3",
+            "cmake\u{202e}",
+            "cmake\u{a0}3",
+            "cmake>=",
+            ">=3",
+            "--overwrite=1",
+            "cmake=>3",
+        ] {
+            for key in ["depends", "makedepends", "depends_x86_64", "makedepends_x86_64"] {
+                let err = needs(key, need).expect_err(need).to_string();
+                assert!(err.contains("is not a dependency") && !err.contains(char::is_control), "{err:?}");
+            }
+        }
+        for (ver, epoch) in [("1\u{1b}[2K", "0"), ("1 2", "0"), ("1", "\u{1b}[2K")] {
+            let text = format!("pkgbase = a\npkgver = {ver}\npkgrel = 1\nepoch = {epoch}\npkgname = a\n");
+            let err = Srcinfo::parse(&text).unwrap().version().unwrap_err().to_string();
+            assert!(err.contains("is not a version") && !err.contains(char::is_control), "{err:?}");
+        }
+        for text in ["\u{1b}[2K", "pkgbase = a\npkgname = \u{1b}[2K"] {
+            assert!(!Srcinfo::parse(text).unwrap_err().to_string().contains(char::is_control));
+        }
+    }
+
+    #[test]
+    fn a_script_that_is_not_text_is_named_and_another_file_that_is_not_is_let_through() {
+        let info = "pkgbase = foo\npkgname = foo\ninstall = setup\n";
+        let check = |path: &str, bytes: &[u8]| {
+            let mut tree = Tree::default();
+            for (path, bytes) in
+                [("PKGBUILD", &b"a"[..]), (".SRCINFO", info.as_bytes()), ("setup", b"b"), (path, bytes)]
+            {
+                tree.0.insert(path.into(), File { bytes: bytes.to_vec(), executable: false });
+            }
+            tree.check_scripts()
+        };
+        for path in ["PKGBUILD", "foo.install", "sub/bar.install", "setup"] {
+            check(path, "caf\u{e9}".as_bytes()).unwrap();
+            for (bytes, why) in [
+                (&b"true\0"[..], "it has a NUL byte"),
+                (b"caf\xe9", "it is not valid UTF-8"),
+                (b"\xff\xfet\0", "it has a NUL byte"),
+            ] {
+                let err = check(path, bytes).unwrap_err().to_string();
+                assert!(err.contains(&format!("its {path} is not text ({why})")), "{err}");
+                assert!(err.contains("update to a revision that corrects it"), "{err}");
+            }
+        }
+        check("logo.png", b"\x89PNG\0").unwrap();
     }
 }

@@ -201,6 +201,11 @@ A PKGBUILD is a stranger's script that runs as the user while it builds, and its
 `.install` file runs as root. So the lock holds the approval: `fspec.lock` gets
 the git commit of the package and of every AUR package it needs, each with a hash
 over all its files, and nothing puts a commit there that a person has not read.
+What is shown has to be what runs, so a PKGBUILD or install script that is not
+text is refused, at the review and again before a build, control characters are
+spelled out, and every line of a file is behind a gutter that no line of the
+review itself has. In a terminal fspec wraps long lines itself, so the rest of
+one is behind the gutter too.
 `fspec update <name>` prints the files in a terminal and asks, and away from one
 it fails; `fspec app` takes the name of a review instead
 ([shell-install.md](shell-install.md#aur-packages)). A plain `fspec update` leaves

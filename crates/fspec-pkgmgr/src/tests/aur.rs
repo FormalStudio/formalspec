@@ -235,31 +235,30 @@ fn package(w: &mut World, base: &str, rev: char, version: &str, make: &str, need
         list("makedepends", make),
         list("depends", needs)
     );
-    let files = [("PKGBUILD", format!("pkgname={base} # {rev}")), (".SRCINFO", info)];
+    let files = [("PKGBUILD", format!("pkgname={base} # {rev}").into_bytes()), (".SRCINFO", info.into_bytes())];
     let rev = rev.to_string().repeat(40);
-    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
-    let mut tree = BTreeMap::new();
-    for (path, text) in files {
-        let mut h = tar::Header::new_gnu();
-        h.set_size(text.len() as u64);
-        h.set_mode(0o644);
-        tar.append_data(&mut h, format!("aur-{rev}/{path}"), text.as_bytes()).unwrap();
-        tree.insert(path.to_string(), File { bytes: text.into_bytes(), executable: false });
-    }
-    let mut gz = tar.into_inner().unwrap();
-    gz.flush().unwrap();
-    w.fetch.bodies.insert(snapshot_url(&rev), gz.finish().unwrap());
+    let hash = publish(w, &rev, files);
     let all = [make, needs].join(" ");
     let in_repos = |n: &&str| REPOS.iter().any(|(r, version, _)| Dep::parse(n).met_by(r, Some(version)));
     let needs = all.split_whitespace().filter(in_repos).map(Into::into).collect();
-    LockedAur {
-        base: base.into(),
-        names: vec![base.into()],
-        version: format!("{version}-1"),
-        rev,
-        hash: Tree(tree).hash(),
-        needs,
+    LockedAur { base: base.into(), names: vec![base.into()], version: format!("{version}-1"), rev, hash, needs }
+}
+
+/// Puts `files` in the AUR as the commit `rev`, and returns their hash.
+fn publish(w: &mut World, rev: &str, files: [(&str, Vec<u8>); 2]) -> String {
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+    let mut tree = BTreeMap::new();
+    for (path, bytes) in files {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(bytes.len() as u64);
+        h.set_mode(0o644);
+        tar.append_data(&mut h, format!("aur-{rev}/{path}"), bytes.as_slice()).unwrap();
+        tree.insert(path.to_string(), File { bytes, executable: false });
     }
+    let mut gz = tar.into_inner().unwrap();
+    gz.flush().unwrap();
+    w.fetch.bodies.insert(snapshot_url(rev), gz.finish().unwrap());
+    Tree(tree).hash()
 }
 
 fn lock(w: &mut World, name: &str, builds: Vec<LockedAur>) {
@@ -312,6 +311,19 @@ fn a_package_is_built_as_the_account_updated_and_removed_with_what_it_brought() 
     apply(&w, &m, &AS_ANA, &[]).unwrap();
     assert_eq!(m.names(), ["base-devel"]);
     assert!(w.state(Scope::System).entries.is_empty());
+}
+
+#[test]
+fn a_locked_script_that_is_not_text_is_not_built() {
+    let (mut w, m) = (World::on("arch", &[]), Machine::default());
+    m.add("base-devel", "1-1", &[]);
+    let mut foo = package(&mut w, "foo", 'a', "1.0", "", "");
+    let info = b"pkgbase = foo\npkgver = 1.0\npkgrel = 1\narch = x86_64\npkgname = foo\n";
+    foo.hash = publish(&mut w, &foo.rev, [("PKGBUILD", b"pkgname=foo\0".to_vec()), (".SRCINFO", info.to_vec())]);
+    lock(&mut w, "foo", vec![foo]);
+    let err = format!("{:#}", apply(&w, &m, &AS_ANA, &[from_aur("foo")]).unwrap_err());
+    assert!(err.contains("aur:foo: its PKGBUILD is not text"), "{err}");
+    assert!(m.take().is_empty());
 }
 
 #[test]

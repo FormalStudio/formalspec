@@ -554,6 +554,7 @@ impl Backend for AurBackend {
                 if got != build.hash {
                     bail!("aur:{} at {} hashes to {got}, the lock says {}", build.base, build.rev, build.hash);
                 }
+                tree.check_scripts().with_context(|| format!("aur:{}", build.base))?;
                 fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
                 tree.write(&dir)?;
             }
