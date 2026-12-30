@@ -2,113 +2,256 @@
 //! (docs/shell-install.md). An install is a commit to the spec's `apps.star`, applied for this
 //! host and then pushed; nothing is installed behind the spec's back.
 
-use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use clap::Subcommand;
-use fspec_core::activity::{self, Kind, Operation, Phase};
+use clap::{Args, Subcommand, ValueEnum};
+use fspec_core::activity::{self, Ended, Ending, Kind, Operation, Phase};
+use fspec_core::apply::lock_scope;
+use fspec_core::apps::{self, Apps, Entry, parse};
 use fspec_core::facts::local_hostname;
-use fspec_core::resource::{Pkg, Source};
+use fspec_core::journal::Journal;
+use fspec_core::marker::Marker;
+use fspec_core::resource::{Pkg, Source, System, check_aur_name};
 use fspec_core::runner::{Cmd, LiveRunner, Runner};
 use fspec_core::{Host, Lock, Paths, Resource, Scope, State};
+use fspec_eval::Spec;
 use serde::{Deserialize, Serialize};
 
-use crate::{Pinned, ScopeArg, account, apply_local, remote_alias, state_dir};
+use crate::{ScopeArg, account, state_dir};
+use land::{Landing, Made};
+
+mod ask;
+pub(crate) mod aur;
+mod land;
+mod results;
+mod upgrade;
 
 pub const APPS: &str = "apps.star";
-pub const MODULE: &str = "modules/apps.star";
+
+pub fn module(file: &str) -> String {
+    format!("modules/{file}")
+}
+
+/// `--file`: a Starlark file named from the spec's directory and inside it.
+fn list_file(given: &str) -> Result<String, String> {
+    let plain = given.split('/').all(|part| !matches!(part, "" | "." | ".."));
+    // It ends up in a `load("//...")`, so nothing that would need quoting there.
+    let quiet = given.chars().all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c));
+    match plain && quiet && given.ends_with(".star") {
+        true => Ok(given.to_string()),
+        false => Err("give a .star file by its path from the spec's directory, such as hosts/desk/apps.star".into()),
+    }
+}
+
+/// Which list an app goes in.
+#[derive(Args, Clone, Debug)]
+pub struct Place {
+    /// The file the lists are in, from the spec's directory. `fspec app init --file` writes one with
+    /// the module that reads it.
+    #[arg(long, value_name = "PATH", default_value = APPS, value_parser = list_file)]
+    file: String,
+    /// The machine's list or your own. Default: your own where the spec gives you modules, else the
+    /// machine's.
+    #[arg(long = "for", value_enum)]
+    whose: Option<Whose>,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Whose {
+    Machine,
+    User,
+}
+
+impl Place {
+    fn args(&self) -> Vec<&str> {
+        let whose = match self.whose {
+            None => None,
+            Some(Whose::Machine) => Some("machine"),
+            Some(Whose::User) => Some("user"),
+        };
+        ["--file", &self.file].into_iter().chain(whose.into_iter().flat_map(|w| ["--for", w])).collect()
+    }
+
+    fn key(&self, host: &Host, account: &str) -> Result<String> {
+        match self.whose {
+            None => Ok(list_key(host, account)),
+            Some(Whose::Machine) => Ok(host.name.clone()),
+            Some(Whose::User) if host.user(account).is_some_and(|u| u.modules) => {
+                Ok(format!("{}/{account}", host.name))
+            }
+            Some(Whose::User) => bail!(
+                "host {h} has no list for {account}: give it `user(\"{account}\", modules = [apps])`, or use \
+                 `--for machine`",
+                h = host.name
+            ),
+        }
+    }
+}
+
 /// Where an install's commit waits for the push a network failure stopped.
 fn pending_ref(host: &str) -> String {
     format!("refs/fspec/apps/{host}")
 }
 
+/// Where a commit is while it is being applied, before anyone knows whether the host will have it.
+fn applying_ref(host: &str) -> String {
+    format!("refs/fspec/applying/{host}")
+}
+
+/// Where a change goes and how it runs.
+#[derive(Args, Clone, Debug)]
+pub struct Go {
+    /// The host whose list it is, default this machine; another host is applied over ssh.
+    #[arg(long)]
+    host: Option<String>,
+    #[command(flatten)]
+    place: Place,
+    /// Start it in a process of its own, print its operation as JSON once it publishes on the
+    /// operation stream, and return.
+    #[arg(long)]
+    detach: bool,
+    #[arg(long, hide = true)]
+    op: Option<String>,
+}
+
+impl Go {
+    fn host(&self) -> String {
+        self.host.clone().unwrap_or_else(local_hostname)
+    }
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct Approve {
+    /// The files of an AUR package that may be built, as `fspec app review` names them.
+    #[arg(long, value_name = "REVIEW")]
+    approve: Option<String>,
+}
+
 #[derive(Subcommand)]
 pub enum AppCommand {
     /// Write apps.star and modules/apps.star next to the spec, for a host to load.
-    Init,
+    Init {
+        /// Another file for the lists, from the spec's directory; its module is modules/PATH.
+        #[arg(long, value_name = "PATH", default_value = APPS, value_parser = list_file)]
+        file: String,
+    },
     /// Add a package to this host's apps.star by its search id (`flatpak:org.mozilla.firefox`,
     /// `zypper:btop`), commit that, apply it for this host and push the commit.
     Install {
         id: String,
-        /// The host whose list it goes in, default this machine; another host is applied over ssh.
-        #[arg(long)]
-        host: Option<String>,
-        /// Start it in a process of its own, print `{"op":"<id>"}` once it publishes on the
-        /// operation stream, and return.
-        #[arg(long)]
-        detach: bool,
-        #[arg(long, hide = true)]
-        op: Option<String>,
+        /// The .flatpakrepo file that adds the remote of a Flatpak that is not Flathub's.
+        #[arg(long, value_name = "URL")]
+        repo: Option<String>,
+        #[command(flatten)]
+        approve: Approve,
+        #[command(flatten)]
+        go: Go,
     },
     /// Take a package out of apps.star the same way. One the spec declares anywhere else is
     /// refused.
     #[command(alias = "remove")]
     Uninstall {
         id: String,
-        #[arg(long)]
-        host: Option<String>,
-        #[arg(long)]
-        detach: bool,
-        #[arg(long, hide = true)]
-        op: Option<String>,
+        #[command(flatten)]
+        go: Go,
+    },
+    /// Resolve a listed package's newest version into fspec.lock, commit that, apply it for this host
+    /// and push the commit.
+    Update {
+        id: String,
+        #[command(flatten)]
+        approve: Approve,
+        #[command(flatten)]
+        go: Go,
     },
     /// Make the inverse of the last `fspec app` change on the host, or the last one of ID: an
     /// install is uninstalled, an uninstall installed again.
     Undo {
         id: Option<String>,
+        /// The change to undo, by its commit.
         #[arg(long)]
-        host: Option<String>,
+        commit: Option<String>,
+        #[command(flatten)]
+        go: Go,
+    },
+    /// Upgrade every package of this machine's distribution together: move its pin in fspec.lock,
+    /// commit that, apply it with the distribution's full upgrade and push the commit.
+    Upgrade {
+        /// Print what is newer and change nothing.
+        #[arg(long, conflicts_with = "detach")]
+        dry_run: bool,
+        #[arg(long, requires = "dry_run")]
+        json: bool,
         #[arg(long)]
         detach: bool,
         #[arg(long, hide = true)]
         op: Option<String>,
     },
+    /// The list an install goes in, and whether the host loads it.
+    Where {
+        #[arg(long)]
+        host: Option<String>,
+        #[command(flatten)]
+        place: Place,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Who manages each package on the host: this list, something else in the spec, or nothing.
+    Managed {
+        #[arg(required = true)]
+        ids: Vec<String>,
+        #[arg(long)]
+        host: Option<String>,
+        #[command(flatten)]
+        place: Place,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Every file an AUR package would be built from, and the name `--approve` takes for them.
+    Review {
+        id: String,
+        #[arg(long)]
+        host: Option<String>,
+        #[command(flatten)]
+        place: Place,
+        #[arg(long)]
+        json: bool,
+    },
+    /// How an operation of `fspec app` ended, or where it is.
+    Result {
+        op: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Which package put an installed file there (a path, or a desktop file id such as
     /// `org.mozilla.firefox`), and whether `fspec app uninstall` can take it out.
     Owner {
         target: String,
+        /// The file the lists are in, from the spec's directory.
+        #[arg(long, value_name = "PATH", default_value = APPS, value_parser = list_file)]
+        file: String,
         #[arg(long)]
         json: bool,
     },
-    /// Record COMMIT as the last `fspec app` change of this machine; run over ssh by an install
-    /// with `--host`.
+    /// Record COMMIT, or `none`, as the last `fspec app` change of this account; run over ssh by an
+    /// install with `--host`. `none` as root forgets the system's too.
     #[command(hide = true)]
     Mark { commit: String },
     /// This host's apps.star entries.
     List {
         #[arg(long)]
         host: Option<String>,
+        #[command(flatten)]
+        place: Place,
         #[arg(long)]
         json: bool,
     },
 }
 
-/// One app in `apps.star`.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct Entry {
-    /// The `pkg(...)` name, unique per host.
-    pub name: String,
-    /// `flatpak`, `zypper`, `aqua`, ...: the source builtin the module calls.
-    pub source: String,
-    /// What that builtin takes: the Flathub id, the distro package, the npm name.
-    #[serde(rename = "ref")]
-    pub reference: String,
-    /// The day it was installed, `YYYY-MM-DD`.
-    pub added: String,
-}
-
-impl Entry {
-    pub fn id(&self) -> String {
-        format!("{}:{}", self.source, self.reference)
-    }
-}
-
-pub type Apps = BTreeMap<String, Vec<Entry>>;
-
 /// Sources the module writes, per platform family.
-const LINUX: &[&str] = &["flatpak", "zypper", "pacman", "apt", "dnf", "aqua", "github", "npm", "cargo"];
+const LINUX: &[&str] = &["flatpak", "zypper", "pacman", "aur", "apt", "dnf", "aqua", "github", "npm", "cargo"];
 const MACOS: &[&str] = &["brew", "cask", "aqua", "github", "npm", "cargo"];
 
 /// Whether `fspec app install` can write `source` for a host of `platform` running `distro`.
@@ -118,11 +261,12 @@ pub fn installable(source: &str, platform: &str, distro: &str) -> bool {
     }
     match distro_manager(distro) {
         Some(m) if source == m => true,
+        Some("pacman") if source == "aur" => true,
         _ => LINUX.contains(&source) && !DISTROS.contains(&source),
     }
 }
 
-const DISTROS: &[&str] = &["zypper", "pacman", "apt", "dnf"];
+const DISTROS: &[&str] = &["zypper", "pacman", "aur", "apt", "dnf"];
 
 fn distro_manager(distro: &str) -> Option<&'static str> {
     if distro.contains("suse") {
@@ -138,6 +282,21 @@ fn distro_manager(distro: &str) -> Option<&'static str> {
     }
 }
 
+/// [`entry`] for an install, with the file that adds the Flatpak remote.
+fn wanted(id: &str, repo: Option<&str>, today: &str) -> Result<Entry> {
+    let mut e = entry(id, today)?;
+    if let Some(repo) = repo {
+        if e.remote.is_none() {
+            bail!("--repo is for a Flatpak from another remote than Flathub, `flatpak:<remote>:<app id>`");
+        }
+        if !repo.starts_with("https://") || repo.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            bail!("--repo takes the https:// address of a .flatpakrepo file, not {repo}");
+        }
+        e.repo = Some(repo.into());
+    }
+    Ok(e)
+}
+
 /// The entry a search id makes, `added` today.
 pub fn entry(id: &str, today: &str) -> Result<Entry> {
     let Some((source, reference)) = id.split_once(':') else {
@@ -149,53 +308,111 @@ pub fn entry(id: &str, today: &str) -> Result<Entry> {
     if !LINUX.contains(&source) && !MACOS.contains(&source) {
         bail!("fspec app installs {} packages, not {source}", [LINUX, MACOS].concat().join(", "));
     }
-    let last = reference.rsplit('/').next().unwrap_or(reference);
+    let (remote, reference) = match source {
+        "flatpak" => flatpak_ref(reference)?,
+        "aur" | "pacman" => (None, check_aur_name(reference).map(|()| reference)?),
+        _ if names_one(source, reference) => (None, reference),
+        _ => bail!("`{reference}` is not the name of a package of {source}"),
+    };
     let name = match source {
         // A tapped formula, `owner/repo/name`, is named by its last part.
-        "npm" | "github" | "aqua" | "brew" | "cask" => last,
+        "npm" | "github" | "aqua" | "brew" | "cask" => reference.rsplit('/').next().unwrap_or(reference),
+        "flatpak" => app_id(reference),
         _ => reference,
     };
-    if source == "flatpak" && !crate::run::flatpak::is_app_id(reference) {
-        bail!("`{reference}` is not a Flathub app id like org.mozilla.firefox");
+    Ok(Entry {
+        name: name.into(),
+        source: source.into(),
+        reference: reference.into(),
+        remote: remote.map(str::to_string),
+        repo: None,
+        added: today.into(),
+    })
+}
+
+/// Whether `reference` can only be a package of `source`. It becomes an argument of the package
+/// manager, and several read more there than a name: `foo-` removes foo to apt, as `!foo` and `-foo` do
+/// to zypper, and dnf and zypper take `foo>=2`, globs and groups.
+fn names_one(source: &str, reference: &str) -> bool {
+    let word = |w: &str, more: &str| {
+        w.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && w.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c) || more.contains(c))
+    };
+    let parts: Vec<&str> = reference.split('/').collect();
+    match source {
+        "apt" => word(reference, "+") && !reference.ends_with('-'),
+        "zypper" | "dnf" => word(reference, "+"),
+        "cargo" => word(reference, ""),
+        "npm" => match reference.strip_prefix('@').map(|scoped| scoped.split_once('/')) {
+            Some(scoped) => scoped.is_some_and(|(scope, name)| word(scope, "~") && word(name, "~")),
+            None => word(reference, "~"),
+        },
+        "brew" | "cask" => matches!(parts.len(), 1 | 3) && parts.iter().all(|p| word(p, "+@")),
+        _ => parts.iter().all(|p| word(p, "+")),
     }
-    Ok(Entry { name: name.into(), source: source.into(), reference: reference.into(), added: today.into() })
+}
+
+/// The app id of a Flatpak ref, `<id>` or `<id>/<arch>/<branch>`.
+fn app_id(reference: &str) -> &str {
+    reference.split('/').next().unwrap_or(reference)
+}
+
+/// The remote, unless it is Flathub, and the ref of `[<remote>:]<id>[/<arch>/<branch>]`.
+fn flatpak_ref(given: &str) -> Result<(Option<&str>, &str)> {
+    let (remote, reference) = match given.split_once(':') {
+        Some((remote, reference)) => (Some(remote), reference),
+        None => (None, given),
+    };
+    let word = |w: &str| {
+        !w.trim_matches('.').is_empty()
+            && !w.starts_with('-')
+            && w.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    };
+    let reference = reference.strip_prefix("app/").unwrap_or(reference);
+    let parts: Vec<&str> = reference.split('/').collect();
+    if !matches!(parts.len(), 1 | 3) || !crate::run::flatpak::is_app_id(parts[0]) || !parts.iter().all(|p| word(p)) {
+        bail!("`{reference}` is not a Flatpak app id like org.mozilla.firefox, or one with /<arch>/<branch>");
+    }
+    if remote.is_some_and(|r| !word(r)) {
+        bail!("`{}` is not the name of a Flatpak remote", remote.unwrap_or_default());
+    }
+    Ok((remote.filter(|r| *r != "flathub"), reference))
 }
 
 /// `apps.star` as `fspec app` writes it: one assignment of a JSON-shaped literal, which is valid
 /// Starlark and reads back without evaluating anything.
-pub fn render(apps: &Apps) -> Result<String> {
+pub fn render(apps: &Apps, file: &str) -> Result<String> {
     let mut buf = Vec::new();
     let mut ser =
         serde_json::Serializer::with_formatter(&mut buf, serde_json::ser::PrettyFormatter::with_indent(b"    "));
     apps.serialize(&mut ser)?;
     Ok(format!(
         "# Written by `fspec app install` and `uninstall`, whole, so edits here are not kept. \
-         {MODULE} turns it into packages.\nAPPS = {}\n",
+         {} turns it into packages.\nAPPS = {}\n",
+        module(file),
         String::from_utf8(buf)?
     ))
 }
 
-pub fn parse(text: &str) -> Result<Apps> {
-    let body = text
-        .find("APPS = ")
-        .map(|i| &text[i + "APPS = ".len()..])
-        .context("apps.star has no `APPS = ` line; it is written by `fspec app`, not by hand")?;
-    serde_json::from_str(body).context("apps.star is not in the shape `fspec app` writes")
+/// `modules/<file>`, written once by `fspec app init` and the spec author's from then on.
+pub fn module_text(file: &str) -> String {
+    MODULE_TEXT.replace("apps.star", file)
 }
 
-/// `modules/apps.star`, written once by `fspec app init` and the spec author's from then on.
-pub const MODULE_TEXT: &str = r#"# The apps installed from the shell. `fspec app` keeps the lists in //apps.star; a host gets
+const MODULE_TEXT: &str = r#"# The apps installed from the shell. `fspec app` keeps the lists in //apps.star; a host gets
 # its own entries by adding `apps` to its modules, and a user its own by adding it to theirs.
 load("//apps.star", "APPS")
 
 def _source(a):
     s, r = a["source"], a["ref"]
     if s == "flatpak":
-        return flatpak(r)
+        return flatpak(r, remote = a.get("remote", "flathub"), repo = a.get("repo"))
     if s == "zypper":
         return zypper(r)
     if s == "pacman":
         return pacman(r)
+    if s == "aur":
+        return aur(r)
     if s == "apt":
         return apt(r)
     if s == "dnf":
@@ -220,14 +437,19 @@ def apps(host):
     return [pkg(a["name"], source = _source(a)) for a in APPS.get(key, [])]
 "#;
 
-/// Whether `p` is the package `e` names, however the spec declared it.
+/// Whether `p` is the package that is called `reference` in `source`, however the spec declared it: a
+/// Flatpak app from any remote, and a name pacman has from the repos or built from the AUR, since
+/// only one of them can be installed.
 pub fn same(p: &Pkg, source: &str, reference: &str) -> bool {
     let own =
         |names: &[String]| if names.is_empty() { p.name == reference } else { names.iter().any(|n| n == reference) };
     match &p.source {
-        Source::Flatpak { id, .. } => source == "flatpak" && id.as_deref().unwrap_or(&p.name) == reference,
+        Source::Flatpak { id, .. } => {
+            source == "flatpak" && app_id(id.as_deref().unwrap_or(&p.name)) == app_id(reference)
+        }
         Source::Zypper(d) => source == "zypper" && own(&d.names),
-        Source::Pacman(d) => source == "pacman" && own(&d.names),
+        Source::Pacman(d) => matches!(source, "pacman" | "aur") && own(&d.names),
+        Source::Aur { name } => matches!(source, "pacman" | "aur") && name == reference,
         Source::Apt(d) => source == "apt" && own(&d.names),
         Source::Dnf(d) => source == "dnf" && own(&d.names),
         Source::Aqua { name } => source == "aqua" && (name == reference || p.name == reference),
@@ -256,10 +478,179 @@ pub fn list_key(host: &Host, account: &str) -> String {
     }
 }
 
-/// [`list_key`] by the spec as checked out.
-fn local_key(paths: &Paths, spec_path: &Path, host: &str) -> Result<String> {
-    let spec = crate::bootstrap::evaluate(spec_path)?;
-    Ok(list_key(spec.host(host)?, &account(paths)?))
+/// Whether `p` is what the module makes of `e`, to the remote and ref.
+fn exactly(p: &Pkg, e: &Entry) -> bool {
+    p.name == e.name
+        && match &p.source {
+            Source::Flatpak { id, remote, repo } => {
+                e.source == "flatpak"
+                    && id.as_deref().unwrap_or(&p.name) == e.reference
+                    && remote == e.remote.as_deref().unwrap_or("flathub")
+                    && *repo == e.repo
+            }
+            Source::Aur { .. } if e.source != "aur" => false,
+            Source::Pacman(_) if e.source != "pacman" => false,
+            _ => same(p, &e.source, &e.reference),
+        }
+}
+
+/// The id `p` has, for one that answers to `reference`.
+fn id_of(p: &Pkg, reference: &str) -> String {
+    match &p.source {
+        Source::Flatpak { id, remote, .. } => {
+            let id = id.as_deref().unwrap_or(&p.name);
+            match remote.as_str() {
+                "flathub" => format!("flatpak:{id}"),
+                remote => format!("flatpak:{remote}:{id}"),
+            }
+        }
+        Source::Zypper(_) => format!("zypper:{reference}"),
+        Source::Pacman(_) => format!("pacman:{reference}"),
+        Source::Apt(_) => format!("apt:{reference}"),
+        Source::Dnf(_) => format!("dnf:{reference}"),
+        Source::Brew { cask, .. } => format!("{}:{reference}", if *cask { "cask" } else { "brew" }),
+        other => other.to_string(),
+    }
+}
+
+pub struct Declaration<'a> {
+    /// Whose modules it is in, `None` for the host's.
+    user: Option<&'a str>,
+    name: &'a str,
+    /// `None` for a name in the `packages` of the distribution itself.
+    pkg: Option<&'a Pkg>,
+    /// The manager of a name without a [`Pkg`].
+    manager: &'static str,
+    /// Where it is written, from the spec's directory.
+    file: Option<&'a str>,
+    /// The file and the key of the list it comes from, where someone looked that up.
+    list: Option<(String, String)>,
+}
+
+impl Declaration<'_> {
+    fn is(&self, e: &Entry) -> bool {
+        match self.pkg {
+            Some(p) => same(p, &e.source, &e.reference),
+            None => {
+                self.name == e.reference
+                    && (self.manager == e.source || (self.manager, e.source.as_str()) == ("pacman", "aur"))
+            }
+        }
+    }
+
+    /// Whether it is also there for the owner of the list `key`: Homebrew keeps one user's packages
+    /// theirs, every other manager installs for the machine.
+    fn reaches(&self, key: &str) -> bool {
+        let owner = key.split_once('/').map(|(_, user)| user);
+        self.user.is_none()
+            || self.user == owner
+            || self.pkg.is_none_or(|p| Resource::Pkg(p.clone()).scope() == Scope::System)
+    }
+
+    fn id(&self, e: &Entry) -> String {
+        match self.pkg {
+            Some(p) => id_of(p, &e.reference),
+            None => format!("{}:{}", self.manager, self.name),
+        }
+    }
+
+    fn at(&self) -> String {
+        match (&self.list, self.file) {
+            (Some((file, key)), _) => format!(" in {key}'s {file}"),
+            (None, Some(file)) => format!(" in {file}"),
+            (None, None) => String::new(),
+        }
+    }
+}
+
+/// Every package `host` declares, its users' and the names of its distribution included.
+fn declarations<'a>(spec: &'a Spec, host: &str) -> Result<Vec<Declaration<'a>>> {
+    let h = spec.host(host)?;
+    let at = |user: Option<&str>, pkg: Option<&Pkg>| {
+        let pkg = pkg.map(|p| (p.name.clone(), p.source.to_string()));
+        let mut here = spec.declared.iter().filter(|d| d.host == h.name);
+        here.find(|d| d.user.as_deref() == user && d.pkg == pkg).and_then(|d| d.file.as_deref())
+    };
+    let lists =
+        std::iter::once((None, &h.resources)).chain(h.users.iter().map(|u| (Some(u.name.as_str()), &u.resources)));
+    let mut all: Vec<Declaration> = lists
+        .flat_map(|(user, resources)| resources.iter().map(move |r| (user, r)))
+        .filter_map(|(user, r)| match r {
+            Resource::Pkg(p) => Some(Declaration {
+                user,
+                name: &p.name,
+                pkg: Some(p),
+                manager: "",
+                file: at(user, Some(p)),
+                list: None,
+            }),
+            _ => None,
+        })
+        .collect();
+    if let Some(System::Distro(d)) = &h.system
+        && let Some(manager) = distro_manager(&d.distro)
+    {
+        let file = at(None, None);
+        let names = d.packages.iter().filter(|n| !n.starts_with('!'));
+        all.extend(names.map(|name| Declaration { user: None, name, pkg: None, manager, file, list: None }));
+    }
+    Ok(all)
+}
+
+/// The one package that `with` declares and `without` does not, when that is all they differ in on
+/// any host: what the entry `e` of the list `key` puts on `host`.
+fn contribution<'a>(without: &Spec, with: &'a Spec, host: &str, key: &str, e: &Entry, file: &str) -> Result<&'a Pkg> {
+    let bare = |h: &Host| {
+        let users = h.users.iter().map(|u| fspec_core::resource::User { resources: vec![], ..u.clone() }).collect();
+        Host { resources: vec![], users, ..h.clone() }
+    };
+    let owned = |spec: &'a Spec| {
+        let of = |h: &'a Host| {
+            let mine = h.resources.iter().map(|r| (None, r));
+            let theirs = h.users.iter().flat_map(|u| u.resources.iter().map(|r| (Some(u.name.as_str()), r)));
+            mine.chain(theirs).map(|(user, r)| (h.name.as_str(), user, r)).collect::<Vec<_>>()
+        };
+        spec.hosts.iter().flat_map(of).collect::<Vec<_>>()
+    };
+    let mut new = owned(with);
+    let mut other = without.hosts.iter().map(bare).ne(with.hosts.iter().map(bare));
+    for h in &without.hosts {
+        let mine = h.resources.iter().map(|r| (None, r));
+        let theirs = h.users.iter().flat_map(|u| u.resources.iter().map(|r| (Some(u.name.as_str()), r)));
+        for (user, r) in mine.chain(theirs) {
+            match new.iter().position(|n| *n == (h.name.as_str(), user, r)) {
+                Some(i) => drop(new.swap_remove(i)),
+                None => other = true,
+            }
+        }
+    }
+    let owner = key.split_once('/').map(|(_, user)| user);
+    match new.as_slice() {
+        [] if !other => {
+            let whose = match owner {
+                Some(user) => format!("user({user})"),
+                None => format!("host {host}"),
+            };
+            bail!("{whose} does not load {}; add `apps` to its modules so its {file} entries reach it", module(file))
+        }
+        [(on, user, Resource::Pkg(p))] if !other && *on == host && *user == owner => match exactly(p, e) {
+            true => Ok(p),
+            false => bail!(
+                "{} declares {} ({}) for {}, so it does not know this kind of entry; `fspec app init --file \
+                 <another path>` writes one that does, to take its `_source` from",
+                module(file),
+                p.name,
+                p.source,
+                e.id()
+            ),
+        },
+        _ => bail!(
+            "the entry {} of {key} in {file} changes more of the spec than that one package on {host}, so `fspec \
+             app` leaves it; {} has to make one pkg(...) of each entry and nothing else",
+            e.id(),
+            module(file)
+        ),
+    }
 }
 
 /// The packages the list `key` is checked against: the host's, and its user's for a user's list.
@@ -315,6 +706,8 @@ fn today() -> String {
 pub enum Edit {
     Install,
     Uninstall,
+    /// The list stays as it is and the package's lock entry moves.
+    Update,
 }
 
 impl Edit {
@@ -322,21 +715,25 @@ impl Edit {
         match self {
             Edit::Install => "install",
             Edit::Uninstall => "uninstall",
+            Edit::Update => "update",
         }
     }
 }
 
-/// The new list for `host`, or why the edit is refused. `declared` is every package the host's
-/// spec declares at the base commit, `apps.star`'s included.
-pub fn edited(apps: &Apps, host: &str, e: &Entry, edit: Edit, declared: &[&Pkg]) -> Result<Apps> {
+/// The new list for `key`, or why the edit is refused. `declared` is every package its host declares
+/// at the base commit, those of `file`, which holds the list, included.
+pub fn edited(apps: &Apps, file: &str, key: &str, e: &Entry, edit: Edit, declared: &[Declaration]) -> Result<Apps> {
     let mut apps = apps.clone();
-    let list = apps.entry(host.to_string()).or_default();
-    let listed = list.iter().position(|a| a.source == e.source && a.reference == e.reference);
+    let host = key.split('/').next().unwrap_or(key);
+    let list = apps.entry(key.to_string()).or_default();
+    let listed = list.iter().position(|a| a.id() == e.id());
+    let found = declared.iter().find(|d| d.reaches(key) && d.is(e));
     match (edit, listed) {
-        (Edit::Install, Some(_)) => bail!("{} is already in {host}'s apps.star", e.id()),
+        (Edit::Install, Some(_)) => bail!("{} is already in {key}'s {file}", e.id()),
         (Edit::Install, None) => {
-            if let Some(p) = declared.iter().find(|p| p.name == e.name || same(p, &e.source, &e.reference)) {
-                bail!("host {host} already declares {} ({}); it is installed by the spec", p.name, p.source);
+            let named = || declared.iter().find(|d| d.pkg.is_some() && d.name == e.name && d.reaches(key));
+            if let Some(d) = found.or_else(named) {
+                bail!("host {host} already declares {} ({}){}; it is installed by the spec", d.name, d.id(e), d.at());
             }
             list.push(e.clone());
             list.sort_by(|a, b| a.name.cmp(&b.name));
@@ -344,17 +741,24 @@ pub fn edited(apps: &Apps, host: &str, e: &Entry, edit: Edit, declared: &[&Pkg])
         (Edit::Uninstall, Some(i)) => {
             list.remove(i);
         }
-        (Edit::Uninstall, None) => match declared.iter().find(|p| same(p, &e.source, &e.reference)) {
-            Some(p) => bail!(
-                "{} ({}) is declared in host {host}'s spec outside apps.star; take it out there",
-                p.name,
-                p.source
-            ),
-            None => bail!("{} is not in host {host}'s apps.star", e.id()),
-        },
+        (Edit::Update, Some(_)) => {}
+        (Edit::Uninstall | Edit::Update, None) => {
+            if let Some(a) = list.iter().find(|a| a.source == e.source && a.name == e.name) {
+                bail!("{} is not in {key}'s {file}, which has it as {}; name that", e.id(), a.id());
+            }
+            let Some(d) = found else { bail!("{} is not in {key}'s {file}", e.id()) };
+            let there = match edit {
+                Edit::Update => format!("`fspec update {}` updates it there", d.name),
+                _ => "take it out there".into(),
+            };
+            if d.list.is_some() {
+                bail!("{} ({}) is not in {key}'s {file} but{}; {there}", d.name, d.id(e), d.at());
+            }
+            bail!("{} ({}) is declared in host {host}'s spec outside {file}{}; {there}", d.name, d.id(e), d.at())
+        }
     }
-    if apps.get(host).is_some_and(Vec::is_empty) {
-        apps.remove(host);
+    if apps.get(key).is_some_and(Vec::is_empty) {
+        apps.remove(key);
     }
     Ok(apps)
 }
@@ -368,8 +772,10 @@ struct Repo {
     branch: String,
 }
 
+/// The commit of a change is what gets it back after a power cut, so what git writes is on disk
+/// before it says so.
 fn git(top: &Path) -> Cmd {
-    Cmd::new("git").arg("-C").arg(top.display().to_string())
+    Cmd::new("git").args(["-c", "core.fsync=all", "-C"]).arg(top.display().to_string())
 }
 
 impl Repo {
@@ -410,6 +816,11 @@ impl Repo {
     /// The upstream tip after a fetch, or the last fetched one when the fetch fails, then a commit
     /// of this host's a push has not taken yet when it is built on that.
     fn base(&self, host: &str) -> Result<String> {
+        self.fetch()?;
+        self.known(host)
+    }
+
+    fn fetch(&self) -> Result<()> {
         let fetched = LiveRunner.run(&git(&self.top).args(["fetch", "--quiet", &self.remote, &self.branch]))?;
         if fetched.status != 0 {
             eprintln!(
@@ -418,9 +829,24 @@ impl Repo {
                 fetched.stderr.trim()
             );
         }
-        let tip = self
-            .rev(&format!("refs/remotes/{}/{}", self.remote, self.branch))
-            .with_context(|| format!("{}/{} has never been fetched", self.remote, self.branch))?;
+        Ok(())
+    }
+
+    /// The upstream branch as last fetched.
+    fn tip(&self) -> Result<String> {
+        self.rev(&format!("refs/remotes/{}/{}", self.remote, self.branch))
+            .with_context(|| format!("{}/{} has never been fetched", self.remote, self.branch))
+    }
+
+    fn tree_of(&self, commit: &str) -> Option<String> {
+        let out = LiveRunner
+            .run(&git(&self.top).args(["rev-parse", "--verify", "--quiet"]).arg(format!("{commit}^{{tree}}")));
+        out.ok().filter(|o| o.status == 0).map(|o| o.stdout.trim().to_string())
+    }
+
+    /// [`Repo::base`] without a fetch.
+    fn known(&self, host: &str) -> Result<String> {
+        let tip = self.tip()?;
         Ok(match self.rev(&pending_ref(host)) {
             Some(p) if self.contains(&tip, &p) => p,
             Some(p) if !self.contains(&p, &tip) => bail!(
@@ -471,7 +897,11 @@ impl Repo {
                 .arg(format!("100644,{sha},{path}"))))?;
         }
         let tree = LiveRunner.check(&ix(git(&self.top).arg("write-tree")))?.stdout.trim().to_string();
-        let mut cmd = git(&self.top).args(["commit-tree", &tree, "-p", base, "-m", message]);
+        self.commit_tree(&tree, base, message)
+    }
+
+    fn commit_tree(&self, tree: &str, parent: &str, message: &str) -> Result<String> {
+        let mut cmd = git(&self.top).args(["commit-tree", tree, "-p", parent, "-m", message]);
         for (k, v) in fallback_identity(&|| git(&self.top), &local_hostname()) {
             cmd = cmd.env(k, v);
         }
@@ -571,54 +1001,92 @@ impl Repo {
     }
 }
 
-/// What `fspec app` last pushed from this machine, read by `fspec facts` so an apply from another
-/// checkout can refuse a spec that does not have it.
-pub fn record(paths: &Paths, commit: &str) -> Result<()> {
-    let path = paths.user_state_dir().join("apps.json");
-    std::fs::create_dir_all(paths.user_state_dir())?;
-    fspec_core::flock::write_atomic(&path, &serde_json::to_vec(&serde_json::json!({ "commit": commit }))?)
-        .with_context(|| format!("writing {}", path.display()))
+/// Notes `commit` as what this account's machine has, `none` to forget it. Of the system only root can
+/// forget one. It has a commit from the apply that brought it, and by now perhaps a later one of someone
+/// else's, whose push is still to come.
+fn mark(paths: &Paths, commit: &str, root: bool) -> Result<()> {
+    let commit = (commit != "none").then_some(commit);
+    let own = Marker::hold(paths, true)?;
+    if root && commit.is_none() {
+        let dir = paths.system_state_dir();
+        let _held = lock_scope(&dir, true)?;
+        let state = dir.join("state.json");
+        // A state that is not there yet has nothing to forget.
+        if state.exists() {
+            State { app: None, ..State::load(&state)? }.save(&state)?;
+        }
+        Journal::forget_upgraded(&dir)?;
+    }
+    if own.is_some() {
+        Marker::put(paths, commit)?;
+    }
+    Ok(())
 }
 
 pub fn run(paths: &Paths, spec_path: &Path, cmd: &AppCommand) -> Result<()> {
     let spec_dir = spec_path.parent().context("spec has no parent directory")?;
     match cmd {
-        AppCommand::Init => init(spec_dir),
-        AppCommand::Install { id, host, detach, op } => {
-            change(paths, spec_path, id, host.as_deref(), Edit::Install, *detach, op.clone())
+        AppCommand::Init { file } => init(spec_dir, file),
+        AppCommand::Install { id, repo, approve, go } => {
+            let entry = wanted(id, repo.as_deref(), &today())?;
+            change(paths, spec_path, Change { entry, edit: Edit::Install, approval: Approval::of(approve) }, go)
         }
-        AppCommand::Uninstall { id, host, detach, op } => {
-            change(paths, spec_path, id, host.as_deref(), Edit::Uninstall, *detach, op.clone())
+        AppCommand::Uninstall { id, go } => {
+            let entry = entry(id, &today())?;
+            change(paths, spec_path, Change { entry, edit: Edit::Uninstall, approval: Approval::None }, go)
         }
-        AppCommand::Undo { id, host, detach, op } => {
-            let host = host.clone().unwrap_or_else(local_hostname);
+        AppCommand::Update { id, approve, go } => {
+            let entry = entry(id, &today())?;
+            change(paths, spec_path, Change { entry, edit: Edit::Update, approval: Approval::of(approve) }, go)
+        }
+        AppCommand::Undo { id, commit, go } => {
+            let host = go.host();
             // Detached before the inverse is looked up, since that fetches.
-            if *detach {
-                return self::detach(spec_path, &["undo"], id.as_deref(), &host);
+            if go.detach {
+                let mut words = vec!["undo"];
+                words.extend(id.as_deref());
+                words.extend(commit.iter().flat_map(|c| ["--commit", c]));
+                words.extend(["--host", &host]);
+                words.extend(go.place.args());
+                return self::detach(spec_path, &words);
             }
             // Published before the inverse is looked up, since that fetches; the change runs
             // inside this operation.
-            let mut undo = Operation::new(
-                Kind::Undo,
-                &format!("fspec:undo:{host}"),
-                format!("Undoing the last change on {host}"),
-                Some(&host),
-            );
-            if let Some(given) = op {
-                undo.id = given.clone();
-            }
+            let title = format!("Undoing the last change on {host}");
+            let undo = operation(paths, Kind::Undo, &host, title, &host, go.op.as_deref());
             let op_id = undo.id.clone();
-            activity::run(undo, || {
+            conclude(paths, undo, || {
                 activity::phase(Phase::Resolving, None);
-                let key = local_key(paths, spec_path, &host)?;
-                let (edit, id) = last_change(spec_dir, &host, &key, id.as_deref())?;
-                eprintln!("fspec: undoing with `fspec app {} {id}`", edit.verb());
-                activity::retitle(title(edit, &entry(&id, &today())?, paths));
-                change(paths, spec_path, &id, Some(&host), edit, false, Some(op_id))
+                let me = account(paths)?;
+                // A change that was cut off can be the last one, which only its recovery tells.
+                let (edit, entry) = land::recovered(paths, spec_path, &host, &op_id, &mut || {
+                    last_change(spec_path, &host, &me, &go.place, id.as_deref(), commit.as_deref())
+                })?;
+                eprintln!("fspec: undoing with `fspec app {} {}`", edit.verb(), entry.id());
+                activity::retitle(self::title(edit, &entry, paths));
+                let change = Change { entry, edit, approval: Approval::Locked };
+                make(paths, spec_path, &change, &host, &go.place, &op_id, go.op.is_some())
             })
         }
-        AppCommand::Owner { target, json } => {
-            let o = owner(paths, spec_path, target)?;
+        AppCommand::Upgrade { dry_run: true, json, .. } => upgrade::preview(spec_path, *json),
+        AppCommand::Upgrade { detach: true, .. } => detach(spec_path, &["upgrade"]),
+        AppCommand::Upgrade { op, .. } => upgrade::run(paths, spec_path, op.as_deref()),
+        AppCommand::Where { host, place, json } => ask::place(paths, spec_path, host.as_deref(), place, *json),
+        AppCommand::Managed { ids, host, place, json } => {
+            ask::managed(paths, spec_path, ids, host.as_deref(), place, *json)
+        }
+        AppCommand::Review { id, host, place, json } => {
+            let host = host.clone().unwrap_or_else(local_hostname);
+            let review = aur::review(paths, spec_path, &entry(id, &today())?, &host, place)?;
+            match json {
+                true => println!("{}", serde_json::to_string(&review)?),
+                false => print!("{review}"),
+            }
+            Ok(())
+        }
+        AppCommand::Result { op, json } => results::print(paths, op, *json),
+        AppCommand::Owner { target, file, json } => {
+            let o = owner(paths, spec_path, file, target)?;
             if *json {
                 println!("{}", serde_json::to_string(&o)?);
             } else {
@@ -633,13 +1101,14 @@ pub fn run(paths: &Paths, spec_path: &Path, cmd: &AppCommand) -> Result<()> {
             }
             Ok(())
         }
-        AppCommand::Mark { commit } => record(paths, commit),
-        AppCommand::List { host, json } => {
+        AppCommand::Mark { commit } => mark(paths, commit, crate::is_root(&LiveRunner)?),
+        AppCommand::List { host, place, json } => {
             let host = host.clone().unwrap_or_else(local_hostname);
-            let text = std::fs::read_to_string(spec_dir.join(APPS))
-                .with_context(|| format!("no {APPS} beside {}; run `fspec app init`", spec_path.display()))?;
-            let apps = parse(&text)?;
-            for e in apps.get(&local_key(paths, spec_path, &host)?).into_iter().flatten() {
+            let apps = read_list(spec_dir, &place.file)?.with_context(|| {
+                format!("no {} beside {}; run `{}`", place.file, spec_path.display(), init_command(&place.file))
+            })?;
+            let spec = crate::bootstrap::evaluate(spec_path)?;
+            for e in apps.get(&place.key(spec.host(&host)?, &account(paths)?)?).into_iter().flatten() {
                 match json {
                     true => println!("{}", serde_json::json!({"id": e.id(), "name": e.name, "added": e.added})),
                     false => println!("{}  {}  added {}", e.id(), e.name, e.added),
@@ -650,159 +1119,186 @@ pub fn run(paths: &Paths, spec_path: &Path, cmd: &AppCommand) -> Result<()> {
     }
 }
 
-fn init(spec_dir: &Path) -> Result<()> {
-    let apps = spec_dir.join(APPS);
-    if !apps.exists() {
-        std::fs::write(&apps, render(&Apps::new())?)?;
-        println!("wrote {}", apps.display());
+/// Where the lists called `file` and the module that reads them are in the spec in `dir`. Every
+/// command asks here, so none reads through a link that another refuses to write through.
+fn list_paths(dir: &Path, file: &str) -> Result<(PathBuf, PathBuf)> {
+    Ok((apps::inside(dir, file)?, apps::inside(dir, &module(file))?))
+}
+
+fn read_list(dir: &Path, file: &str) -> Result<Option<Apps>> {
+    let (list, _) = list_paths(dir, file)?;
+    match std::fs::read_to_string(&list) {
+        Ok(text) => parse(&text).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", list.display())),
     }
-    let module = spec_dir.join(MODULE);
-    if !module.exists() {
-        std::fs::create_dir_all(module.parent().context("module has a parent")?)?;
-        std::fs::write(&module, MODULE_TEXT)?;
-        println!("wrote {}", module.display());
+}
+
+fn init_command(file: &str) -> String {
+    match file {
+        APPS => "fspec app init".into(),
+        _ => format!("fspec app init --file {file}"),
+    }
+}
+
+fn init(spec_dir: &Path, file: &str) -> Result<()> {
+    let module = module(file);
+    let (list, reads) = list_paths(spec_dir, file)?;
+    if list.exists() && !apps::is_list(&std::fs::read_to_string(&list)?) {
+        bail!("{} is there and is no list of apps; give another file", list.display());
+    }
+    for (path, text) in [(list, render(&Apps::new(), file)?), (reads, module_text(file))] {
+        if !path.exists() {
+            std::fs::create_dir_all(path.parent().context("the file has a parent")?)?;
+            std::fs::write(&path, text)?;
+            println!("wrote {}", path.display());
+        }
     }
     println!(
         "Commit both, then give each host that installs from the shell its entries:\n  \
-         load(\"//{MODULE}\", \"apps\")\n  host(..., modules = [..., apps])"
+         load(\"//{module}\", \"apps\")\n  host(..., modules = [..., apps])"
     );
     Ok(())
 }
 
 fn title(edit: Edit, e: &Entry, paths: &Paths) -> String {
     let name = match e.source.as_str() {
-        "flatpak" => crate::search::flathub_title(paths, &e.reference)
-            .unwrap_or_else(|| e.reference.rsplit('.').next().unwrap_or(&e.reference).to_string()),
+        "flatpak" => crate::search::flathub_title(paths, &e.name)
+            .unwrap_or_else(|| e.name.rsplit('.').next().unwrap_or(&e.name).to_string()),
         _ => e.name.clone(),
     };
     match edit {
         Edit::Install => format!("Installing {name}"),
         Edit::Uninstall => format!("Uninstalling {name}"),
+        Edit::Update => format!("Updating {name}"),
     }
 }
 
-fn change(
-    paths: &Paths,
-    spec_path: &Path,
-    id: &str,
-    host: Option<&str>,
+struct Change {
+    entry: Entry,
     edit: Edit,
-    detach: bool,
-    op_id: Option<String>,
-) -> Result<()> {
-    let wanted = entry(id, &today())?;
-    let host = host.map(str::to_string).unwrap_or_else(local_hostname);
-    if detach {
-        return self::detach(spec_path, &[edit.verb()], Some(id), &host);
+    approval: Approval,
+}
+
+/// Which files of the AUR a change may put in the lock.
+enum Approval {
+    /// None the lock does not have.
+    None,
+    /// Those of the review of this name.
+    Review(String),
+    /// The ones the lock kept from the last time the package was installed.
+    Locked,
+}
+
+impl Approval {
+    fn of(given: &Approve) -> Approval {
+        given.approve.clone().map_or(Approval::None, Approval::Review)
     }
-    let kind = match edit {
+}
+
+impl Change {
+    fn args(&self) -> Vec<String> {
+        let mut args = vec![self.edit.verb().to_string(), self.entry.id()];
+        args.extend(self.entry.repo.iter().flat_map(|r| ["--repo".to_string(), r.clone()]));
+        if let Approval::Review(review) = &self.approval {
+            args.extend(["--approve".to_string(), review.clone()]);
+        }
+        args
+    }
+}
+
+/// An operation that can be cancelled until it changes the machine and whose end is kept.
+fn operation(paths: &Paths, kind: Kind, subject: &str, title: String, host: &str, id: Option<&str>) -> Operation {
+    let mut op = Operation::new(kind, subject, title, Some(host));
+    if let Some(id) = id {
+        op.id = id.into();
+    }
+    op.cancellable = true;
+    op.keep = results::path(paths, &op.id);
+    op
+}
+
+/// Runs `body` as `op`, which ends as `body` says, or as failed.
+fn conclude(paths: &Paths, op: Operation, body: impl FnOnce() -> Result<Ending>) -> Result<()> {
+    results::prune(paths);
+    activity::run(op, || match body() {
+        Ok(ending) => {
+            activity::ended(ending);
+            Ok(())
+        }
+        Err(e) => {
+            // One that failed with its commit already in said so itself.
+            if !activity::has_ended() {
+                let code = e.is::<aur::NeedsReview>().then(|| "review".to_string());
+                activity::ended(Ending { state: Ended::Failed, commit: None, pushed: false, code, packages: None });
+            }
+            Err(e)
+        }
+    })
+}
+
+/// From here on the machine changes. A detached operation then sees itself through: whoever ends
+/// its session has no terminal to say so in.
+fn no_way_back(detached: bool) {
+    extern "C" fn stay(_: libc::c_int) {}
+    if detached {
+        // A handler, since an ignored signal would stay ignored in every program the apply starts.
+        // SAFETY: `stay` does nothing, which is async-signal-safe.
+        unsafe { libc::signal(libc::SIGTERM, stay as *const () as libc::sighandler_t) };
+    }
+    activity::committed();
+}
+
+fn change(paths: &Paths, spec_path: &Path, mut change: Change, go: &Go) -> Result<()> {
+    let host = go.host();
+    let id = change.entry.id();
+    if go.detach {
+        let args = change.args();
+        let mut words: Vec<&str> = args.iter().map(String::as_str).collect();
+        words.extend(["--host", &host]);
+        words.extend(go.place.args());
+        return detach(spec_path, &words);
+    }
+    if change.entry.source == "aur"
+        && change.edit != Edit::Uninstall
+        && matches!(change.approval, Approval::None)
+        && std::io::stdin().is_terminal()
+    {
+        change.approval = Approval::Review(aur::ask(paths, spec_path, &change.entry, &host, &go.place)?);
+    }
+    let kind = match change.edit {
         Edit::Install => Kind::Install,
         Edit::Uninstall => Kind::Uninstall,
+        Edit::Update => Kind::Update,
     };
-    let mut op = Operation::new(kind, &wanted.id(), title(edit, &wanted, paths), Some(&host));
-    if let Some(given) = op_id {
-        op.id = given;
-    }
+    let op = operation(paths, kind, &id, title(change.edit, &change.entry, paths), &host, go.op.as_deref());
     let op_id = op.id.clone();
-    activity::run(op, || {
-        let spec_dir = spec_path.parent().context("spec has no parent directory")?;
-        let repo = Repo::find(spec_dir)?;
-        let me = account(paths)?;
-        let queue = paths.user_state_dir().join("queue");
-        // Unique, so another apply's run never counts as covering this one.
-        let request = fspec_core::queue::Request {
-            spec_dir: spec_dir.to_path_buf(),
-            rev: Some(format!("app:{op_id}")),
-            scope: None,
-        };
-        fspec_core::queue::run(&queue, &host, &request, true, |_| {
-            let mut tries = 0;
-            let mut applied: Option<String> = None;
-            let mut over_ssh: Option<String> = None;
-            // Set when the change needs the system scope this account cannot apply.
-            let mut deferred = false;
-            // The host the change landed on keeps the commit, so an apply from a checkout that
-            // lacks it is refused there.
-            let mark = |over_ssh: &Option<String>, deferred: bool, commit: &str| -> Result<()> {
-                if deferred {
-                    return Ok(());
-                }
-                let Some(alias) = over_ssh else { return record(paths, commit) };
-                let out = LiveRunner.run(&fspec_remote::cmd::mark_apps(alias, commit))?;
-                if out.status != 0 {
-                    bail!(
-                        "{host} has the change and {} is pushed, but recording it there failed, so an apply from \
-                         an older checkout would undo it: {}",
-                        &commit[..12],
-                        out.stderr.trim()
-                    );
-                }
-                Ok(())
-            };
-            loop {
-                tries += 1;
-                activity::phase(Phase::Resolving, None);
-                let base = repo.base(&host)?;
-                if tries == 1 {
-                    repo.sync(&base)?;
-                }
-                let scratch = tempfile::tempdir()?;
-                let spec_name = spec_path.file_name().context("spec has no file name")?;
-                let made = prepare(paths, &repo, spec_name, &base, &host, &me, &wanted, edit, scratch.path())?;
-                if applied.is_none() {
-                    activity::phase(Phase::Evaluating, None);
-                    let pinned = Pinned::new(spec_path, Some(&made.commit))?;
-                    let spec = crate::bootstrap::evaluate(&pinned.spec_path)?;
-                    let h = spec.host(&host)?;
-                    let this = local_hostname();
-                    match remote_alias(h, &this, paths, false) {
-                        Some(alias) => {
-                            same_login(&LiveRunner, &alias, &made.key)?;
-                            activity::phase(Phase::Remote, None);
-                            activity::step(|s| s.item = Some(format!("{host} over ssh")));
-                            pinned.remote(false, true)?.apply(h, &alias, Some(crate::scope_name(made.scope)))?;
-                            over_ssh = Some(alias);
-                        }
-                        None if matches!(made.scope, ScopeArg::System)
-                            && !can_change_system(&LiveRunner, std::io::stdin().is_terminal(), has_pkexec())? =>
-                        {
-                            deferred = true;
-                        }
-                        None => apply_local(paths, &pinned, h, Some(made.scope), true, false)?,
-                    }
-                    applied = Some(made.commit.clone());
-                }
-                activity::phase(Phase::Pushing, None);
-                activity::step(|s| s.item = Some(format!("{}/{}", repo.remote, repo.branch)));
-                match repo.push(&made.commit)? {
-                    Pushed::Done => {
-                        let _ = LiveRunner.run(&git(&repo.top).args(["update-ref", "-d", &pending_ref(&host)]));
-                        mark(&over_ssh, deferred, &made.commit)?;
-                        repo.catch_up(&made.commit);
-                        println!("{} {}", made.message, &made.commit[..12]);
-                        later(deferred, &wanted, &made.key);
-                        return Ok(());
-                    }
-                    Pushed::Rejected if tries < 4 => continue,
-                    Pushed::Rejected => {
-                        bail!("{}/{} kept moving; the change is applied but not pushed", repo.remote, repo.branch)
-                    }
-                    Pushed::Offline(why) => {
-                        LiveRunner.check(&git(&repo.top).args(["update-ref", &pending_ref(&host), &made.commit]))?;
-                        mark(&over_ssh, deferred, &made.commit)?;
-                        eprintln!(
-                            "fspec: pushing failed, so {} keeps the commit and the next `fspec app` pushes it: {why}",
-                            pending_ref(&host)
-                        );
-                        println!("{} {}", made.message, &made.commit[..12]);
-                        later(deferred, &wanted, &made.key);
-                        return Ok(());
-                    }
-                }
-            }
-        })
-        .map(drop)
-    })
+    conclude(paths, op, || make(paths, spec_path, &change, &host, &go.place, &op_id, go.op.is_some()))
+}
+
+fn make(
+    paths: &Paths,
+    spec_path: &Path,
+    change: &Change,
+    host: &str,
+    place: &Place,
+    op_id: &str,
+    detached: bool,
+) -> Result<Ending> {
+    let me = account(paths)?;
+    let landing = Landing { paths, spec_path, host, op_id, detached, upgrade: false };
+    let (made, ending) = landing.run(&mut |repo, base, scratch| {
+        let tree = Tree::unpack(repo, spec_path, base, scratch)?;
+        prepare(paths, repo, &tree, host, &me, place, change, scratch)
+    })?;
+    if ending.state == Ended::Recorded {
+        println!(
+            "{} is recorded in {}'s apps. It is machine-wide and this account cannot change the system, so it \
+             lands on the next system apply by an administrator.",
+            change.entry.name, made.key
+        );
+    }
+    Ok(ending)
 }
 
 /// Refuses a user's list over an ssh login of another account: the apply there would converge,
@@ -823,17 +1319,6 @@ fn has_pkexec() -> bool {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|d| d.join("pkexec").is_file())
 }
 
-/// Says that a change committed without applying it waits for the next system apply.
-fn later(deferred: bool, e: &Entry, key: &str) {
-    if deferred {
-        println!(
-            "{} is recorded in {key}'s apps. It is machine-wide and this account cannot change the system, so it \
-             lands on the next system apply by an administrator.",
-            e.name
-        );
-    }
-}
-
 /// What a `feat(apps): <verb> <name> on <list>` subject says, `<list>` a host or `host/user`.
 pub fn subject(s: &str) -> Option<(Edit, &str, &str)> {
     let rest = s.strip_prefix("feat(apps): ")?;
@@ -842,141 +1327,274 @@ pub fn subject(s: &str) -> Option<(Edit, &str, &str)> {
     let edit = match verb {
         "install" => Edit::Install,
         "uninstall" => Edit::Uninstall,
+        "update" => Edit::Update,
         _ => return None,
     };
     Some((edit, name, host))
 }
 
-/// The inverse of the newest `fspec app` commit to the list `key` of `host` on the upstream branch,
-/// of the package `id` names when given: the edit and the search id to run it with.
-fn last_change(spec_dir: &Path, host: &str, key: &str, id: Option<&str>) -> Result<(Edit, String)> {
+/// The inverse of the newest install or uninstall in the list `place` means for `account` on the
+/// upstream branch, of the package `id` names and the commit `commit` starts when given: the edit
+/// and the entry to run it with.
+/// An update has no inverse here and leaves the list alone, so the log does not have it.
+fn last_change(
+    spec_path: &Path,
+    host: &str,
+    account: &str,
+    place: &Place,
+    id: Option<&str>,
+    commit: Option<&str>,
+) -> Result<(Edit, Entry)> {
+    if let Some(c) = commit
+        && !((7..=64).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        bail!("`{c}` is not a commit; `fspec app result` and the change itself print one");
+    }
+    let spec_dir = spec_path.parent().context("spec has no parent directory")?;
+    list_paths(spec_dir, &place.file)?;
+    let key = place.key(crate::bootstrap::evaluate(spec_path)?.host(host)?, account)?;
+    let file = place.file.as_str();
     let repo = Repo::find(spec_dir)?;
     let base = repo.base(host)?;
     let want = id.map(|i| entry(i, "")).transpose()?;
     let log =
-        LiveRunner.check(&git(&repo.top).args(["log", "--format=%H %s", &base, "--"]).arg(repo.path(APPS)))?.stdout;
+        LiveRunner.check(&git(&repo.top).args(["log", "--format=%H %s", &base, "--"]).arg(repo.path(file)))?.stdout;
     for line in log.lines() {
-        let Some((commit, s)) = line.split_once(' ') else { continue };
+        let Some((made, s)) = line.split_once(' ') else { continue };
         let Some((edit, name, on)) = subject(s) else { continue };
-        if on != key || want.as_ref().is_some_and(|w| w.name != name) {
+        if on != key
+            || want.as_ref().is_some_and(|w| w.name != name)
+            || commit.is_some_and(|c| !made.starts_with(&c.to_ascii_lowercase()))
+        {
             continue;
         }
         // The entry as it stood where it was listed: after an install, before an uninstall.
-        let at = match edit {
-            Edit::Install => commit.to_string(),
-            Edit::Uninstall => format!("{commit}^"),
+        let (at, inverse) = match edit {
+            Edit::Install => (made.to_string(), Edit::Uninstall),
+            Edit::Uninstall => (format!("{made}^"), Edit::Install),
+            Edit::Update => continue,
         };
-        let text = repo.show(&at, APPS)?.with_context(|| format!("{} has no {APPS}", &commit[..12]))?;
+        let text = repo.show(&at, file)?.with_context(|| format!("{} has no {file}", &made[..12]))?;
         let e = parse(&text)?
-            .remove(key)
+            .remove(&key)
             .unwrap_or_default()
             .into_iter()
             .find(|e| e.name == name)
-            .with_context(|| format!("{} names {name}, which its {APPS} does not list", &commit[..12]))?;
+            .with_context(|| format!("{} names {name}, which its {file} does not list", &made[..12]))?;
         // A name can move between sources; an id given names one of them.
         if want.as_ref().is_some_and(|w| w.id() != e.id()) {
             continue;
         }
-        let inverse = match edit {
-            Edit::Install => Edit::Uninstall,
-            Edit::Uninstall => Edit::Install,
-        };
-        return Ok((inverse, e.id()));
+        return Ok((inverse, Entry { added: today(), ..e }));
     }
-    match id {
-        Some(id) => bail!("no `fspec app` change of {id} on {key} to undo"),
-        None => bail!("no `fspec app` change on {key} to undo"),
+    let of = id.map(|id| format!(" of {id}")).unwrap_or_default();
+    let by = commit.map(|c| format!(" in {c}")).unwrap_or_default();
+    bail!("no `fspec app` change{of}{by} on {key} to undo")
+}
+
+/// The spec as one commit has it, unpacked to try an edit on.
+struct Tree {
+    base: String,
+    dir: PathBuf,
+    spec_file: PathBuf,
+    spec: Spec,
+}
+
+impl Tree {
+    fn unpack(repo: &Repo, spec_path: &Path, base: &str, scratch: &Path) -> Result<Tree> {
+        repo.unpack(base, scratch)?;
+        let dir = scratch.join("tree").join(&repo.rel);
+        let spec_file = dir.join(spec_path.file_name().context("spec has no file name")?);
+        let spec = crate::bootstrap::evaluate(&spec_file)?;
+        Ok(Tree { base: base.into(), dir, spec_file, spec })
+    }
+
+    fn list(&self, host: &str, account: &str, place: &Place) -> Result<List<'_>> {
+        let file = place.file.as_str();
+        let (path, _) = list_paths(&self.dir, file)?;
+        if !path.exists() {
+            bail!(
+                "{} has no {file}; run `{}`, commit what it writes and add `apps` to host {host}'s modules",
+                &self.base[..12],
+                init_command(file)
+            );
+        }
+        let text = std::fs::read_to_string(&path).with_context(|| format!("reading {file}"))?;
+        let key = place.key(self.spec.host(host)?, account)?;
+        Ok(List { tree: self, file: file.into(), path, key, host: host.into(), apps: parse(&text)?, text })
     }
 }
 
-struct Made {
-    commit: String,
-    message: String,
-    scope: ScopeArg,
-    /// The list it changed.
+struct List<'t> {
+    tree: &'t Tree,
+    file: String,
+    path: PathBuf,
+    text: String,
+    apps: Apps,
     key: String,
+    host: String,
 }
 
-/// The commit on `base` that makes the edit: `apps.star` rewritten and, for an install, the new
-/// package resolved into `fspec.lock`. Evaluated before it is committed, so a host that does not
-/// load the module is refused here.
+impl List<'_> {
+    fn own(&self) -> &[Entry] {
+        self.apps.get(&self.key).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// The spec with `apps` in the list's place, which stays there.
+    fn with(&self, apps: &Apps) -> Result<Spec> {
+        std::fs::write(&self.path, render(apps, &self.file)?)?;
+        crate::bootstrap::evaluate(&self.tree.spec_file)
+    }
+
+    /// What `spec` declares on the host, with the lists that name what `e` could be.
+    fn declarations<'a>(&self, spec: &'a Spec, e: &Entry) -> Result<Vec<Declaration<'a>>> {
+        let mut all = declarations(spec, &self.host)?;
+        for d in all.iter_mut().filter(|d| d.name == e.name || d.is(e)) {
+            d.list = ask::listed(&self.tree.dir, &self.host, d)?.map(|(file, key, _)| (file, key));
+        }
+        Ok(all)
+    }
+
+    /// Makes `edit` of `e` in the tree, after making sure that it is one package that comes or goes,
+    /// and returns that package as the spec declares it.
+    fn edit(&self, e: &Entry, edit: Edit) -> Result<Pkg> {
+        let before = &self.tree.spec;
+        let new = edited(&self.apps, &self.file, &self.key, e, edit, &self.declarations(before, e)?)?;
+        let listed = |id: &str| self.own().iter().find(|a| a.id() == id).cloned();
+        let of = |without: &Spec, with: &Spec, e: &Entry| {
+            contribution(without, with, &self.host, &self.key, e, &self.file).cloned()
+        };
+        if edit == Edit::Install {
+            let after = self.with(&new).with_context(|| {
+                format!(
+                    "with {} in {} the spec does not evaluate; {} makes the package of it",
+                    e.id(),
+                    self.file,
+                    module(&self.file)
+                )
+            })?;
+            return of(before, &after, e);
+        }
+        let e = listed(&e.id()).context("the edit found it in the list")?;
+        let gone = edited(&self.apps, &self.file, &self.key, &e, Edit::Uninstall, &[])?;
+        let after = self.with(&gone)?;
+        let p = of(&after, before, &e)?;
+        if let Some(d) = self.declarations(&after, &e)?.iter().find(|d| d.reaches(&self.key) && d.is(&e)) {
+            bail!(
+                "{} is also declared as {} ({}){}, so what {} says does not decide it; take one of the two out",
+                e.id(),
+                d.name,
+                d.id(&e),
+                d.at(),
+                self.file
+            );
+        }
+        if edit == Edit::Update {
+            self.restore()?;
+        }
+        Ok(p)
+    }
+
+    fn restore(&self) -> Result<()> {
+        std::fs::write(&self.path, &self.text).with_context(|| format!("writing {}", self.file))
+    }
+}
+
+/// The commit on the tree's base that makes the change: the list rewritten and, for an install, the
+/// new package resolved into `fspec.lock`; for an update, that alone.
 #[allow(clippy::too_many_arguments)]
 fn prepare(
     paths: &Paths,
     repo: &Repo,
-    spec_name: &std::ffi::OsStr,
-    base: &str,
+    tree: &Tree,
     host: &str,
     account: &str,
-    e: &Entry,
-    edit: Edit,
+    place: &Place,
+    change: &Change,
     scratch: &Path,
 ) -> Result<Made> {
-    let text = repo.show(base, APPS)?.with_context(|| {
-        format!(
-            "{} has no {}; run `fspec app init`, commit what it writes and add `apps` to host {host}'s modules",
-            &base[..12],
-            repo.path(APPS)
-        )
-    })?;
-    let apps = parse(&text)?;
-    repo.unpack(base, scratch)?;
-    let dir = scratch.join("tree").join(&repo.rel);
-    let spec_file = dir.join(spec_name);
-    let before = crate::bootstrap::evaluate(&spec_file)?;
-    let key = list_key(before.host(host)?, account);
-    let declared: Vec<&Pkg> = pkgs(before.host(host)?, &key).collect();
-    let scope_of = |p: &Pkg| match Resource::Pkg(p.clone()).scope() {
+    let list = tree.list(host, account, place)?;
+    let (e, edit) = (&change.entry, change.edit);
+    let p = list.edit(e, edit)?;
+    if edit == Edit::Update {
+        moves_alone(&p, host)?;
+    }
+    let mut files: Vec<(&str, PathBuf)> = Vec::new();
+    if edit != Edit::Update {
+        files.push((&list.file, list.path.clone()));
+    }
+    if edit != Edit::Uninstall {
+        activity::step(|s| s.item = Some(format!("{} into fspec.lock", p.name)));
+        let id = (p.name.clone(), p.source.to_string());
+        let moved = resolve(paths, &tree.dir, &tree.spec_file, &[id], &change.approval)?;
+        if edit == Edit::Update && !moved {
+            bail!("fspec.lock already has the newest {} it can take; `fspec apply` brings this machine to it", p.name);
+        }
+        files.push(("fspec.lock", tree.dir.join("fspec.lock")));
+    }
+    activity::phase(Phase::Committing, None);
+    activity::step(|s| s.item = Some("spec".into()));
+    let message = format!("feat(apps): {} {} on {}", edit.verb(), e.name, list.key);
+    let refs: Vec<(&str, &Path)> = files.iter().map(|(f, p)| (*f, p.as_path())).collect();
+    let commit = repo.commit(&tree.base, &refs, &message, scratch)?;
+    let scope = match Resource::Pkg(p).scope() {
         Scope::System => ScopeArg::System,
         Scope::User => ScopeArg::User,
     };
-    let old_scope = declared.iter().find(|p| same(p, &e.source, &e.reference)).map(|p| scope_of(p));
-    let new = edited(&apps, &key, e, edit, &declared)?;
-    std::fs::write(dir.join(APPS), render(&new)?)?;
-    let mut files: Vec<(&str, PathBuf)> = vec![(APPS, dir.join(APPS))];
-    let scope = match edit {
-        Edit::Install => {
-            let after = crate::bootstrap::evaluate(&spec_file)?;
-            let p = pkgs(after.host(host)?, &key).find(|p| p.name == e.name).cloned().with_context(|| {
-                let whose = match key.split_once('/') {
-                    Some((_, user)) => format!("user({user})"),
-                    None => format!("host {host}"),
-                };
-                format!("{whose} does not load {MODULE}; add `apps` to its modules so its {APPS} entries reach it")
-            })?;
-            activity::step(|s| s.item = Some(format!("{} into fspec.lock", p.name)));
-            resolve(paths, &dir, &spec_file, std::slice::from_ref(&p.name))?;
-            files.push(("fspec.lock", dir.join("fspec.lock")));
-            scope_of(&p)
-        }
-        Edit::Uninstall => old_scope.unwrap_or(ScopeArg::System),
-    };
-    activity::phase(Phase::Committing, None);
-    activity::step(|s| s.item = Some("spec".into()));
-    let message = format!("feat(apps): {} {} on {key}", edit.verb(), e.name);
-    let refs: Vec<(&str, &Path)> = files.iter().map(|(f, p)| (*f, p.as_path())).collect();
-    let commit = repo.commit(base, &refs, &message, scratch)?;
-    Ok(Made { commit, message, scope, key })
+    Ok(Made { commit, message, scope, key: list.key, new: true })
 }
 
-/// `fspec update <names>` on the unpacked tree.
-fn resolve(paths: &Paths, dir: &Path, spec_file: &Path, names: &[String]) -> Result<()> {
+/// Refuses to move one package of a pacman distribution's repos: the new build is made against the
+/// libraries beside it there, which the machine then lacks.
+fn moves_alone(p: &Pkg, host: &str) -> Result<()> {
+    match &p.source {
+        Source::Pacman(d) if d.file.is_none() => bail!(
+            "{} moves with the rest of {host}'s distribution, which `fspec app upgrade` upgrades whole; pacman \
+             supports no upgrade of one package",
+            p.name
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Resolves the packages of `ids`, name and source, into the unpacked tree's lock, whose other
+/// entries stay, and returns whether it changed.
+fn resolve(paths: &Paths, dir: &Path, spec_file: &Path, ids: &[(String, String)], approval: &Approval) -> Result<bool> {
     let lock_path = dir.join("fspec.lock");
     let old = Lock::load(&lock_path)?;
-    let (fetch, runner) = (fspec_core::fetch::LiveFetch::new(), LiveRunner);
-    let spec = fspec_eval::evaluate_resolving(spec_file, &runner, &fetch, &old.loads, true)?;
-    let sources =
-        fspec_sources::Cx::new(&fetch, &runner).with_spec_dir(dir).with_catalog(crate::search::catalog(paths, true));
-    let result = fspec_sources::update::update(&spec.hosts, &old, names, &sources)?;
+    let kept = |(name, source): &(String, String)| old.pkg(name, source).is_some();
+    if matches!(approval, Approval::Locked) && ids.iter().all(|id| id.1.starts_with("aur:") && kept(id)) {
+        return Ok(false);
+    }
+    let result = aur::reviewed(paths, dir, spec_file, ids, approval, &old)?;
+    let names: Vec<&str> = ids.iter().map(|(name, _)| name.as_str()).collect();
     if !result.errors.is_empty() {
         bail!("resolving {}: {}", names.join(", "), result.errors.join("; "));
     }
-    let mut lock = result.lock;
-    lock.loads = old.loads.clone();
-    if lock != old {
-        lock.save_over(&old, &lock_path)?;
+    if result.lock != old {
+        result.lock.save_over(&old, &lock_path)?;
     }
-    Ok(())
+    Ok(ids.iter().any(|(name, source)| result.lock.pkg(name, source) != old.pkg(name, source)))
+}
+
+/// [`fspec_sources::update::exact`] on an unpacked tree, whose `gh:` loads stay at their commits.
+fn exact(
+    paths: &Paths,
+    dir: &Path,
+    spec_file: &Path,
+    ids: &[(String, String)],
+    old: &Lock,
+    pins: Option<std::collections::BTreeMap<String, String>>,
+    ask: fspec_sources::aur::Ask,
+) -> Result<fspec_sources::update::Update> {
+    let (fetch, runner) = (fspec_core::fetch::LiveFetch::new(), LiveRunner);
+    let spec = fspec_eval::evaluate_resolving(spec_file, &runner, &fetch, &old.loads, true)?;
+    let sources = fspec_sources::Cx::new(&fetch, &runner)
+        .with_spec_dir(dir)
+        .with_catalog(crate::search::catalog(paths, true))
+        .with_aur_pins(pins)
+        .with_aur_ask(ask);
+    fspec_sources::update::exact(&spec.hosts, old, ids, &sources)
 }
 
 /// What Homebrew holds because someone asked for it: every formula installed on request, which
@@ -1058,10 +1676,7 @@ pub fn capture(paths: &Paths, spec_path: &Path, dry_run: bool) -> Result<()> {
     let installed = brew_installed(&LiveRunner, &today())?;
     let spec_dir = spec_path.parent().context("spec has no parent directory")?;
     if dry_run {
-        let apps = match std::fs::read_to_string(spec_dir.join(APPS)) {
-            Ok(text) => parse(&text)?,
-            Err(_) => Apps::new(),
-        };
+        let apps = read_list(spec_dir, APPS)?.unwrap_or_default();
         let listed = apps.get(&key).map(Vec::as_slice).unwrap_or_default();
         let (new, clashes) = missing(installed, &host_pkgs(h), &taken(h, &key), listed);
         skipped(&clashes, &host);
@@ -1073,6 +1688,7 @@ pub fn capture(paths: &Paths, spec_path: &Path, dry_run: bool) -> Result<()> {
     }
     let repo = Repo::find(spec_dir)?;
     let spec_name = spec_path.file_name().context("spec has no file name")?;
+    land::recover(paths, spec_path, &host, &repo)?;
     for tries in 1..=4 {
         let base = repo.base(&host)?;
         if tries == 1 {
@@ -1085,6 +1701,7 @@ pub fn capture(paths: &Paths, spec_path: &Path, dry_run: bool) -> Result<()> {
         let mut apps = parse(&text)?;
         repo.unpack(&base, scratch.path())?;
         let dir = scratch.path().join("tree").join(&repo.rel);
+        list_paths(&dir, APPS)?;
         let spec_file = dir.join(spec_name);
         let before = crate::bootstrap::evaluate(&spec_file)?;
         let h = before.host(&host)?;
@@ -1098,13 +1715,16 @@ pub fn capture(paths: &Paths, spec_path: &Path, dry_run: bool) -> Result<()> {
         let names: Vec<String> = new.iter().map(|e| e.name.clone()).collect();
         list.extend(new);
         list.sort_by(|a, b| a.name.cmp(&b.name));
-        std::fs::write(dir.join(APPS), render(&apps)?)?;
+        std::fs::write(dir.join(APPS), render(&apps, APPS)?)?;
         let after = crate::bootstrap::evaluate(&spec_file)?;
-        let reached: Vec<&str> = pkgs(after.host(&host)?, &key).map(|p| p.name.as_str()).collect();
-        if names.iter().any(|n| !reached.contains(&n.as_str())) {
-            bail!("{key}'s modules do not load {MODULE}; add `apps` to them so its {APPS} entries reach it");
+        let ids: Vec<(String, String)> = pkgs(after.host(&host)?, &key)
+            .filter(|p| names.contains(&p.name))
+            .map(|p| (p.name.clone(), p.source.to_string()))
+            .collect();
+        if names.iter().any(|n| !ids.iter().any(|(name, _)| name == n)) {
+            bail!("{key}'s modules do not load {}; add `apps` to them so its {APPS} entries reach it", module(APPS));
         }
-        resolve(paths, &dir, &spec_file, &names)?;
+        resolve(paths, &dir, &spec_file, &ids, &Approval::None)?;
         let message = format!("feat(apps): capture {} apps on {key}", names.len());
         let files = [(APPS, dir.join(APPS)), ("fspec.lock", dir.join("fspec.lock"))];
         let refs: Vec<(&str, &Path)> = files.iter().map(|(f, p)| (*f, p.as_path())).collect();
@@ -1132,15 +1752,17 @@ pub fn capture(paths: &Paths, spec_path: &Path, dry_run: bool) -> Result<()> {
 /// Start the change in a session of its own and return once it is on the operation stream. The
 /// child stays in this process's cgroup, and so in its login session, which is where polkit
 /// looks for the agent that answers a pkexec prompt.
-fn detach(spec_path: &Path, verb: &[&str], id: Option<&str>, host: &str) -> Result<()> {
+fn detach(spec_path: &Path, words: &[&str]) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
     let op = format!("{started:x}-{}", std::process::id());
-    let log_dir = fspec_core::activity::dir();
+    let dir = fspec_core::activity::dir();
     let mut c = std::process::Command::new(std::env::current_exe()?);
-    c.arg("--spec").arg(spec_path).arg("app").args(verb).args(id).args(["--host", host, "--op", &op]);
-    let what = [verb, id.as_slice()].concat().join(" ");
-    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    c.arg("--spec").arg(spec_path).arg("app").args(words).args(["--op", &op]);
+    let what = words.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+    // A file rather than a pipe: the child outlives this process and must not write to a closed end.
+    let mut said = tempfile::tempfile()?;
+    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(said.try_clone()?);
     // SAFETY: setsid is async-signal-safe and touches no memory of the parent.
     unsafe {
         c.pre_exec(|| {
@@ -1149,19 +1771,31 @@ fn detach(spec_path: &Path, verb: &[&str], id: Option<&str>, host: &str) -> Resu
         });
     }
     let mut child = c.spawn().context("starting fspec app in the background")?;
-    let sock = log_dir.join(format!("{op}.sock"));
+    let sock = dir.join(format!("{op}.sock"));
     let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while std::time::Instant::now() < until {
         if sock.exists() {
-            println!("{}", serde_json::json!({ "op": op }));
+            println!("{}", serde_json::json!({ "op": op, "dir": dir, "socket": sock }));
             return Ok(());
         }
         if let Some(status) = child.try_wait()? {
-            bail!("fspec app {what} exited {status} before it published on the operation stream");
+            bail!("fspec app {what} ended before it published on the operation stream: {}", why(&mut said, status)?);
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     bail!("fspec app {what} did not publish on the operation stream within 20s")
+}
+
+/// The reason a child gave on stderr, or how it exited when it gave none.
+fn why(said: &mut std::fs::File, status: std::process::ExitStatus) -> Result<String> {
+    use std::io::{Read, Seek};
+    said.rewind()?;
+    let mut bytes = Vec::new();
+    said.read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.trim();
+    let text = text.strip_prefix("Error: ").unwrap_or(text);
+    Ok(if text.is_empty() { status.to_string() } else { text.to_owned() })
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -1174,8 +1808,12 @@ pub struct Owner {
     pub source: Option<String>,
     /// Who installed it: `spec`, `flatpak` or `distro`.
     pub owner: Option<&'static str>,
-    /// In this host's apps.star, so `fspec app uninstall` takes it out.
+    /// In a list of this host's, so `fspec app uninstall` takes it out.
     pub removable: bool,
+    /// The file the spec has it in: the list's, when it comes from one.
+    pub file: Option<String>,
+    /// The key of that list.
+    pub list: Option<String>,
 }
 
 /// The desktop file a bare id names, from the XDG data directories in order.
@@ -1235,23 +1873,24 @@ pub fn mac_owner<'a>(state: &'a State, path: &Path) -> Option<&'a Pkg> {
     })
 }
 
-pub fn owner(paths: &Paths, spec_path: &Path, target: &str) -> Result<Owner> {
+pub fn owner(paths: &Paths, spec_path: &Path, file: &str, target: &str) -> Result<Owner> {
     let path = match target.contains('/') {
         true => PathBuf::from(target),
         false => {
             desktop_file(paths, target).with_context(|| format!("no desktop file {target} in the data directories"))?
         }
     };
-    let host = local_hostname();
-    let mine = format!("{host}/{}", account(paths)?);
-    let entries: Vec<Entry> = spec_path
-        .parent()
-        .and_then(|d| std::fs::read_to_string(d.join(APPS)).ok())
-        .and_then(|t| parse(&t).ok())
-        .map(|mut apps| [apps.remove(&host), apps.remove(&mine)].into_iter().flatten().flatten().collect())
-        .unwrap_or_default();
-    let mut o =
-        Owner { path: path.display().to_string(), id: None, pkg: None, source: None, owner: None, removable: false };
+    list_paths(spec_path.parent().context("spec has no parent directory")?, file)?;
+    let mut o = Owner {
+        path: path.display().to_string(),
+        id: None,
+        pkg: None,
+        source: None,
+        owner: None,
+        removable: false,
+        file: None,
+        list: None,
+    };
     let states: Vec<(Scope, State)> = [Scope::System, Scope::User]
         .into_iter()
         .map(|scope| (scope, State::load(&state_dir(paths, scope).join("state.json")).unwrap_or_default()))
@@ -1259,10 +1898,15 @@ pub fn owner(paths: &Paths, spec_path: &Path, target: &str) -> Result<Owner> {
     let spec_pkg = |p: &Pkg, o: &mut Owner| {
         o.pkg = Some(p.name.clone());
         o.owner = Some("spec");
-        if let Some(e) = entries.iter().find(|e| e.name == p.name && same(p, &e.source, &e.reference)) {
-            o.id = Some(e.id());
-            o.source = Some(e.source.clone());
-            o.removable = true;
+        match ask::holder(paths, spec_path, file, p) {
+            Ok(held) => {
+                if let Some(e) = held.entry {
+                    o.id = Some(e.id());
+                    o.source = Some(e.source);
+                }
+                (o.removable, o.file, o.list) = (held.removable, held.file, held.list);
+            }
+            Err(e) => eprintln!("fspec: where the spec has {} is not known: {e:#}", p.name),
         }
     };
     let roots = [(Scope::System, paths.system("/opt/fspec")), (Scope::User, paths.home.join(".local/share/fspec"))];
@@ -1364,8 +2008,338 @@ mod tests {
 
     use super::*;
 
-    fn e(id: &str) -> Entry {
+    /// A spec in a directory of its own, with the module that reads `apps.star`.
+    pub(super) struct Sample(tempfile::TempDir);
+
+    impl Sample {
+        pub(super) fn new(files: &[(&str, &str)]) -> Sample {
+            let s = Sample(tempfile::tempdir().unwrap());
+            init(s.0.path(), APPS).unwrap();
+            files.iter().for_each(|(path, text)| s.write(path, text));
+            s
+        }
+
+        pub(super) fn dir(&self) -> &Path {
+            self.0.path()
+        }
+
+        pub(super) fn write(&self, path: &str, text: &str) {
+            let path = self.0.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        pub(super) fn list(&self, file: &str, lists: &[(&str, &[&str])]) {
+            let entries = |ids: &[&str]| ids.iter().map(|id| e(id)).collect();
+            let apps = lists.iter().map(|(key, ids)| (key.to_string(), entries(ids))).collect();
+            self.write(file, &render(&apps, file).unwrap());
+        }
+
+        pub(super) fn tree(&self) -> Tree {
+            let dir = self.0.path().to_path_buf();
+            let spec_file = dir.join("spec.star");
+            let spec = fspec_eval::evaluate(&spec_file).unwrap();
+            Tree { base: "0".repeat(40), dir, spec_file, spec }
+        }
+
+        /// Commits what is there and gives it an upstream in `root`.
+        pub(super) fn publish(&self, root: &Path) {
+            let sh = |args: &[&str]| {
+                let who = ["-c", "user.name=t", "-c", "user.email=t@t"];
+                LiveRunner.check(&git(self.dir()).args(who).args(args.iter().copied())).unwrap();
+            };
+            let (here, origin) = (self.dir().display().to_string(), root.display().to_string());
+            sh(&["init", "-q", "-b", "main"]);
+            sh(&["add", "-A"]);
+            sh(&["commit", "-q", "-m", "feat(apps): install btop on desk"]);
+            sh(&["clone", "-q", "--bare", &here, &origin]);
+            sh(&["remote", "add", "origin", &origin]);
+            sh(&["fetch", "-q"]);
+            sh(&["branch", "-q", "-u", "origin/main"]);
+        }
+
+        /// What `edit` of `id` in the machine's list of `desk` makes of it.
+        fn edit(&self, id: &str, edit: Edit) -> Result<Pkg> {
+            let tree = self.tree();
+            tree.list("desk", "ana", &place(&["--for", "machine"]).unwrap())?.edit(&e(id), edit)
+        }
+
+        fn refused(&self, id: &str, edit: Edit) -> String {
+            format!("{:#}", self.edit(id, edit).unwrap_err())
+        }
+    }
+
+    const LOADED: &str = r#"load("//modules/apps.star", "apps")
+hosts = [host("desk", platform = "x86_64-linux", system = arch(), modules = [apps],
+              users = [user("ana", admin = True, modules = [apps])]),
+         host("den", platform = "x86_64-linux", system = arch(), modules = [apps],
+              users = [user("ana", admin = True, modules = [apps])])]
+"#;
+
+    #[test]
+    fn an_edit_is_one_package_that_comes_or_goes_on_that_host() {
+        let s = Sample::new(&[("spec.star", LOADED)]);
+        s.list(APPS, &[("den", &["pacman:btop"]), ("desk", &["pacman:btop"])]);
+        let p = s.edit("aur:yay", Edit::Install).unwrap();
+        assert_eq!((p.name.as_str(), p.source.to_string().as_str()), ("yay", "aur:yay"));
+        s.list(APPS, &[("den", &["pacman:btop"]), ("desk", &["pacman:btop"])]);
+        let text = std::fs::read_to_string(s.0.path().join(APPS)).unwrap();
+        assert_eq!(s.edit("pacman:btop", Edit::Update).unwrap().name, "btop");
+        assert_eq!(std::fs::read_to_string(s.0.path().join(APPS)).unwrap(), text, "an update leaves the list");
+        assert_eq!(s.edit("pacman:btop", Edit::Uninstall).unwrap().name, "btop");
+        assert_eq!(s.tree().list("desk", "ana", &place(&["--for", "machine"]).unwrap()).unwrap().own().len(), 0);
+    }
+
+    #[test]
+    fn a_package_of_pacmans_repos_moves_only_with_the_whole_distribution() {
+        let of = |source: serde_json::Value| -> Pkg {
+            serde_json::from_value(serde_json::json!({"name": "btop", "source": source})).unwrap()
+        };
+        let err = moves_alone(&of(serde_json::json!({"kind": "pacman"})), "desk").unwrap_err().to_string();
+        assert!(err.contains("fspec app upgrade"), "{err}");
+        let file = serde_json::json!({"kind": "url", "url": "https://x/btop.pkg.tar.zst"});
+        for other in [
+            serde_json::json!({"kind": "pacman", "file": file}),
+            serde_json::json!({"kind": "aur", "name": "btop"}),
+            serde_json::json!({"kind": "zypper"}),
+        ] {
+            moves_alone(&of(other), "desk").unwrap();
+        }
+    }
+
+    #[test]
+    fn every_command_refuses_a_list_behind_a_link() {
+        let real = Sample::new(&[("spec.star", LOADED)]);
+        real.list("hosts/apps.star", &[("desk", &["pacman:btop"])]);
+        real.write("modules/hosts/apps.star", &module_text("hosts/apps.star"));
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::new(root.path().to_path_buf(), root.path().join("home/ana"));
+        let link = |from: &Path, to: &str, s: &Sample| {
+            let at = s.dir().join(to);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(from, at).unwrap();
+        };
+        // The directory the list is in, the list itself, and the module that reads it.
+        let parent = Sample::new(&[("spec.star", LOADED)]);
+        link(&real.dir().join("hosts"), "hosts", &parent);
+        let list = Sample::new(&[("spec.star", LOADED)]);
+        link(&real.dir().join("hosts/apps.star"), "hosts/apps.star", &list);
+        let reads = Sample::new(&[("spec.star", LOADED)]);
+        reads.list("hosts/apps.star", &[]);
+        link(&real.dir().join("modules/hosts/apps.star"), "modules/hosts/apps.star", &reads);
+        for (i, s) in [&parent, &list, &reads].into_iter().enumerate() {
+            s.publish(&root.path().join(format!("origin-{i}")));
+            let spec = s.dir().join("spec.star");
+            let there = ["--file", "hosts/apps.star", "--for", "machine", "--host", "desk"];
+            for args in [
+                &["list"][..],
+                &["install", "npm:cowsay"],
+                &["uninstall", "pacman:btop"],
+                &["update", "pacman:btop"],
+                &["undo"],
+                &["review", "aur:yay"],
+                &["owner", "/usr/bin/true"],
+                &["init"],
+            ] {
+                let of = match args[0] {
+                    "owner" | "init" => &there[..2],
+                    _ => &there,
+                };
+                let cmd = command(&[args, of].concat()).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+                let err = format!("{:#}", run(&paths, &spec, &cmd).expect_err(args[0]));
+                assert!(err.contains("is a symlink"), "{args:?}: {err}");
+            }
+            // These two answer with the reason instead.
+            let said = ask::refusal(&paths, &spec, "desk", &place(&there[..4]).unwrap());
+            assert!(said.iter().all(|why| why.contains("is a symlink")), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_the_host_does_not_load_or_reads_wrongly_keeps_its_entries() {
+        let loose = LOADED.replacen("modules = [apps],", "modules = [],", 1);
+        let s = Sample::new(&[("spec.star", &loose)]);
+        s.list(APPS, &[("desk", &["pacman:btop"])]);
+        for (id, edit) in
+            [("pacman:btop", Edit::Uninstall), ("pacman:btop", Edit::Update), ("pacman:jq", Edit::Install)]
+        {
+            s.list(APPS, &[("desk", &["pacman:btop"])]);
+            let err = s.refused(id, edit);
+            assert!(err.contains("does not load modules/apps.star"), "{edit:?}: {err}");
+        }
+        // One module that gives every host the entries of one.
+        let s = Sample::new(&[("spec.star", LOADED)]);
+        s.write(
+            "modules/apps.star",
+            &module_text(APPS).replace(
+                "key = host.name if host.user == None else host.name + \"/\" + host.user.name",
+                "key = \"desk\"",
+            ),
+        );
+        let err = s.refused("npm:cowsay", Edit::Install);
+        assert!(err.contains("changes more of the spec"), "{err}");
+    }
+
+    #[test]
+    fn a_module_that_knows_no_remote_does_not_get_one() {
+        let s = Sample::new(&[("spec.star", LOADED)]);
+        let p = s.edit("flatpak:lady:org.ladybird.Ladybird/x86_64/beta", Edit::Install).unwrap();
+        let Source::Flatpak { id, remote, .. } = &p.source else { panic!("{p:?}") };
+        assert_eq!((id.as_deref(), remote.as_str()), (Some("org.ladybird.Ladybird/x86_64/beta"), "lady"));
+
+        let s = Sample::new(&[("spec.star", LOADED)]);
+        let old = r#"flatpak(r, remote = a.get("remote", "flathub"), repo = a.get("repo"))"#;
+        assert!(module_text(APPS).contains(old));
+        s.write("modules/apps.star", &module_text(APPS).replace(old, "flatpak(r)"));
+        assert_eq!(s.edit("flatpak:org.mozilla.firefox", Edit::Install).unwrap().name, "org.mozilla.firefox");
+        s.list(APPS, &[]);
+        let err = s.refused("flatpak:lady:org.ladybird.Ladybird", Edit::Install);
+        assert!(err.contains("modules/apps.star declares") && err.contains("does not know this kind"), "{err}");
+    }
+
+    #[test]
+    fn a_package_someone_else_declares_too_is_not_this_lists_to_take() {
+        let s = Sample::new(&[("spec.star", LOADED)]);
+        s.list(APPS, &[("desk/ana", &["pacman:btop"])]);
+        let err = s.refused("pacman:btop", Edit::Install);
+        assert!(err.contains("already declares btop"), "pacman installs ana's for the machine: {err}");
+        assert!(s.refused("aur:btop", Edit::Install).contains("already declares btop"));
+
+        s.list(APPS, &[("desk", &["pacman:btop"]), ("desk/ana", &["pacman:btop"])]);
+        for edit in [Edit::Uninstall, Edit::Update] {
+            s.list(APPS, &[("desk", &["pacman:btop"]), ("desk/ana", &["pacman:btop"])]);
+            let err = s.refused("pacman:btop", edit);
+            assert!(err.contains("also declared as btop"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_list_behind_a_link_is_refused_and_init_overwrites_nothing() {
+        let s = Sample::new(&[("spec.star", LOADED)]);
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), s.0.path().join("hosts")).unwrap();
+        let err = init(s.0.path(), "hosts/desk.star").unwrap_err().to_string();
+        assert!(err.contains("is a symlink"), "{err}");
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+        std::fs::rename(s.0.path().join(APPS), outside.path().join(APPS)).unwrap();
+        std::os::unix::fs::symlink(outside.path().join(APPS), s.0.path().join(APPS)).unwrap();
+        assert!(s.refused("pacman:btop", Edit::Install).contains("is a symlink"));
+        std::fs::remove_file(s.0.path().join("modules/apps.star")).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", s.0.path().join("modules/apps.star")).unwrap();
+        assert!(init(s.0.path(), APPS).is_err());
+        s.write("mine.star", "x = 1\n");
+        assert!(init(s.0.path(), "mine.star").unwrap_err().to_string().contains("is no list of apps"));
+    }
+
+    /// What each manager reads in a package's place besides one name.
+    #[test]
+    fn an_id_is_one_package_and_nothing_else_its_manager_reads() {
+        for good in [
+            "apt:g++",
+            "apt:libstdc++6",
+            "zypper:libboost_1.75-devel",
+            "dnf:gtk4",
+            "pacman:libc++",
+            "aur:visual-studio-code-bin",
+            "npm:@anthropic-ai/claude-code",
+            "npm:cowsay",
+            "cargo:cargo-nextest",
+            "github:cli/cli",
+            "aqua:BurntSushi/ripgrep",
+            "brew:gcc@14",
+            "brew:owner/tap/name",
+            "cask:visual-studio-code",
+        ] {
+            assert_eq!(entry(good, "d").unwrap().id(), good);
+        }
+        for bad in [
+            "apt:foo-",
+            "apt:foo+all*",
+            "apt:foo=1",
+            "apt:foo/testing",
+            "apt:foo:i386",
+            "apt:~nfoo",
+            "zypper:!foo",
+            "zypper:-foo",
+            "zypper:foo>=2",
+            "zypper:lib*",
+            "zypper:pattern:kde",
+            "dnf:@kde-desktop",
+            "dnf:foo,bar",
+            "dnf:/usr/bin/foo",
+            "dnf:foo(x86-64)",
+            "pacman:core/foo",
+            "pacman:foo>1",
+            "pacman:^foo",
+            "aur:../foo",
+            "npm:foo@latest",
+            "npm:@foo",
+            "npm:a/b",
+            "npm:git+https://x.org/a",
+            "cargo:--git",
+            "brew:a/b",
+            "brew:./foo.rb",
+            "cask:https://x.org/a.rb",
+            "github:a/../b",
+        ] {
+            assert!(entry(bad, "d").is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_flatpak_id_names_its_remote_and_ref() {
+        for (id, remote, reference, back) in [
+            ("flatpak:org.mozilla.firefox", None, "org.mozilla.firefox", "flatpak:org.mozilla.firefox"),
+            ("flatpak:flathub:org.a.B", None, "org.a.B", "flatpak:org.a.B"),
+            ("flatpak:app/org.a.B/x86_64/stable", None, "org.a.B/x86_64/stable", "flatpak:org.a.B/x86_64/stable"),
+            ("flatpak:gnome-nightly:org.a.B", Some("gnome-nightly"), "org.a.B", "flatpak:gnome-nightly:org.a.B"),
+        ] {
+            let e = e(id);
+            assert_eq!((e.remote.as_deref(), e.reference.as_str(), e.id().as_str()), (remote, reference, back));
+            assert!(e.name.starts_with("org.") && !e.name.contains('/'), "{}", e.name);
+        }
+        for bad in ["flatpak:org.a.B/x86_64", "flatpak:-x:org.a.B", "flatpak:org.a.B/../stable", "aur:-S", "aur:a/b"] {
+            assert!(entry(bad, "d").is_err(), "{bad}");
+        }
+        let repo = Some("https://x.org/a.flatpakrepo");
+        assert_eq!(wanted("flatpak:x:org.a.B", repo, "d").unwrap().repo.as_deref(), repo);
+        assert!(wanted("flatpak:org.a.B", repo, "d").is_err(), "Flathub's is known");
+        assert!(wanted("flatpak:x:org.a.B", Some("http://x.org/a"), "d").is_err());
+        assert!(wanted("npm:x", repo, "d").is_err());
+    }
+
+    /// Whose list it is decides who can change it, not where it installs.
+    #[test]
+    fn a_users_list_is_of_one_host_and_its_system_packages_reach_every_account_there() {
+        let s = Sample::new(&[("spec.star", LOADED)]);
+        s.list(APPS, &[("desk/ana", &["pacman:btop", "flatpak:org.a.B"]), ("den/ana", &["pacman:jq"])]);
+        let spec = s.tree().spec;
+        let names = |host: &str, account: &str| {
+            let desired = spec.host(host).unwrap().desired_for(account);
+            let names = desired.into_iter().filter_map(|d| match d.resource {
+                Resource::Pkg(p) if p.name != "fspec" => Some(p.name),
+                _ => None,
+            });
+            names.collect::<Vec<_>>()
+        };
+        assert_eq!(names("desk", "ana"), ["btop", "org.a.B"]);
+        assert_eq!(names("desk", "ben"), ["btop", "org.a.B"], "pacman and Flatpak install for the machine");
+        assert_eq!(names("den", "ana"), ["jq"], "ana's list on another host is another list");
+    }
+
+    pub(super) fn e(id: &str) -> Entry {
         entry(id, "2026-10-30").unwrap()
+    }
+
+    #[test]
+    fn a_child_that_ends_early_says_why() {
+        use std::io::Write;
+        use std::os::unix::process::ExitStatusExt;
+        let failed = std::process::ExitStatus::from_raw(1 << 8);
+        let mut said = tempfile::tempfile().unwrap();
+        assert_eq!(why(&mut said, failed).unwrap(), "exit status: 1");
+        said.write_all(b"Error: the branch has no upstream\n").unwrap();
+        assert_eq!(why(&mut said, failed).unwrap(), "the branch has no upstream");
     }
 
     fn flatpak_pkg(name: &str, id: Option<&str>) -> Pkg {
@@ -1391,7 +2365,7 @@ mod tests {
     fn apps_star_reads_back_what_it_writes_and_is_valid_starlark() {
         let mut apps = Apps::new();
         apps.insert("e1504g".into(), vec![e("flatpak:org.mozilla.firefox"), e("zypper:btop")]);
-        let text = render(&apps).unwrap();
+        let text = render(&apps, APPS).unwrap();
         assert!(text.starts_with("# Written by `fspec app install`"));
         assert_eq!(parse(&text).unwrap(), apps);
         assert!(parse("APPS = {}\n").unwrap().is_empty());
@@ -1404,9 +2378,9 @@ mod tests {
         let mut apps = Apps::new();
         apps.insert("a".into(), vec![e("flatpak:org.mozilla.firefox"), e("zypper:btop"), e("npm:cowsay")]);
         apps.insert("b".into(), vec![e("cargo:xh")]);
-        std::fs::write(dir.path().join(APPS), render(&apps).unwrap()).unwrap();
+        std::fs::write(dir.path().join(APPS), render(&apps, APPS).unwrap()).unwrap();
         std::fs::create_dir(dir.path().join("modules")).unwrap();
-        std::fs::write(dir.path().join(MODULE), MODULE_TEXT).unwrap();
+        std::fs::write(dir.path().join(module(APPS)), module_text(APPS)).unwrap();
         std::fs::write(
             dir.path().join("spec.star"),
             "load(\"//modules/apps.star\", \"apps\")\n\
@@ -1439,9 +2413,9 @@ mod tests {
         let mut apps = Apps::new();
         apps.insert("mac".into(), vec![e("brew:git")]);
         apps.insert("mac/ana".into(), vec![e("cask:figma"), e("brew:lizardbyte/homebrew/sunshine")]);
-        std::fs::write(dir.path().join(APPS), render(&apps).unwrap()).unwrap();
+        std::fs::write(dir.path().join(APPS), render(&apps, APPS).unwrap()).unwrap();
         std::fs::create_dir(dir.path().join("modules")).unwrap();
-        std::fs::write(dir.path().join(MODULE), MODULE_TEXT).unwrap();
+        std::fs::write(dir.path().join(module(APPS)), module_text(APPS)).unwrap();
         std::fs::write(
             dir.path().join("spec.star"),
             "load(\"//modules/apps.star\", \"apps\")\n\
@@ -1560,19 +2534,106 @@ mod tests {
     #[test]
     fn an_install_is_refused_where_the_spec_already_has_it_and_an_uninstall_outside_apps_star() {
         let parsec = flatpak_pkg("parsec", Some("com.parsecgaming.parsec"));
-        let declared = vec![&parsec];
+        let file = Some("modules/media.star");
+        let declared = [Declaration { user: None, name: "parsec", pkg: Some(&parsec), manager: "", file, list: None }];
         let apps = Apps::new();
-        let err = edited(&apps, "h", &e("flatpak:com.parsecgaming.parsec"), Edit::Install, &declared).unwrap_err();
+        let err =
+            edited(&apps, APPS, "h", &e("flatpak:com.parsecgaming.parsec"), Edit::Install, &declared).unwrap_err();
         assert!(err.to_string().contains("already declares parsec"), "{err}");
-        let err = edited(&apps, "h", &e("flatpak:com.parsecgaming.parsec"), Edit::Uninstall, &declared).unwrap_err();
+        assert!(err.to_string().contains("in modules/media.star"), "{err}");
+        let err =
+            edited(&apps, APPS, "h", &e("flatpak:com.parsecgaming.parsec"), Edit::Uninstall, &declared).unwrap_err();
         assert!(err.to_string().contains("outside apps.star"), "{err}");
-        let added = edited(&apps, "h", &e("zypper:btop"), Edit::Install, &declared).unwrap();
+        let added = edited(&apps, APPS, "h", &e("zypper:btop"), Edit::Install, &declared).unwrap();
         assert_eq!(added["h"].len(), 1);
-        let err = edited(&added, "h", &e("zypper:btop"), Edit::Install, &declared).unwrap_err();
+        let err = edited(&added, APPS, "h", &e("zypper:btop"), Edit::Install, &declared).unwrap_err();
         assert!(err.to_string().contains("already in h's apps.star"));
-        let removed = edited(&added, "h", &e("zypper:btop"), Edit::Uninstall, &declared).unwrap();
+        let removed = edited(&added, APPS, "h", &e("zypper:btop"), Edit::Uninstall, &declared).unwrap();
         assert!(removed.is_empty(), "an emptied host leaves no key: {removed:?}");
-        assert!(edited(&removed, "h", &e("zypper:btop"), Edit::Uninstall, &declared).is_err());
+        assert!(edited(&removed, APPS, "h", &e("zypper:btop"), Edit::Uninstall, &declared).is_err());
+    }
+
+    #[test]
+    fn an_update_is_of_a_listed_package_and_leaves_the_list() {
+        let btop: Pkg = serde_json::from_value(serde_json::json!({
+            "name": "btop", "source": {"kind": "zypper"}
+        }))
+        .unwrap();
+        let btop = Declaration { user: None, name: "btop", pkg: Some(&btop), manager: "", file: None, list: None };
+        let btop = std::slice::from_ref(&btop);
+        let mut apps = Apps::new();
+        let refused = |apps: &Apps, declared: &[Declaration]| {
+            edited(apps, "hosts/h.star", "h", &e("zypper:btop"), Edit::Update, declared).unwrap_err().to_string()
+        };
+        assert!(refused(&apps, &[]).contains("is not in h's hosts/h.star"));
+        assert!(refused(&apps, btop).contains("outside hosts/h.star; `fspec update btop`"));
+        apps.insert("h".into(), vec![e("zypper:btop")]);
+        assert_eq!(edited(&apps, "hosts/h.star", "h", &e("zypper:btop"), Edit::Update, btop).unwrap(), apps);
+    }
+
+    #[derive(clap::Parser)]
+    struct Line {
+        #[command(subcommand)]
+        cmd: AppCommand,
+    }
+
+    fn command(args: &[&str]) -> Result<AppCommand, clap::Error> {
+        use clap::Parser;
+        Ok(Line::try_parse_from([&["app"], args].concat())?.cmd)
+    }
+
+    pub(super) fn place(args: &[&str]) -> Result<Place, clap::Error> {
+        match command(&[&["list"], args].concat())? {
+            AppCommand::List { place, .. } => Ok(place),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn a_list_can_be_kept_in_another_file_for_the_machine_or_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = "hosts/desk/apps.star";
+        init(dir.path(), file).unwrap();
+        assert_eq!(parse(&std::fs::read_to_string(dir.path().join(file)).unwrap()).unwrap(), Apps::new());
+        let mut apps = Apps::new();
+        apps.insert("desk".into(), vec![e("pacman:btop")]);
+        apps.insert("desk/ana".into(), vec![e("flatpak:org.mozilla.firefox")]);
+        std::fs::write(dir.path().join(file), render(&apps, file).unwrap()).unwrap();
+        init(dir.path(), file).unwrap();
+        assert_eq!(parse(&std::fs::read_to_string(dir.path().join(file)).unwrap()).unwrap(), apps, "init keeps it");
+        assert!(!dir.path().join(APPS).exists());
+        std::fs::write(
+            dir.path().join("spec.star"),
+            "load(\"//modules/hosts/desk/apps.star\", \"apps\")\n\
+             hosts = [host(\"desk\", platform = \"x86_64-linux\", system = arch(), modules = [apps], users = [\
+             user(\"ana\", admin = True, modules = [apps]), user(\"ben\")])]\n",
+        )
+        .unwrap();
+        let spec = fspec_eval::evaluate(&dir.path().join("spec.star")).unwrap();
+        let desk = spec.host("desk").unwrap();
+        let has = |key: &str, name: &str| pkgs(desk, key).any(|p| p.name == name);
+        assert!(has("desk", "btop") && !has("desk", "org.mozilla.firefox"));
+        assert!(has("desk/ana", "org.mozilla.firefox"));
+
+        let default = place(&[]).unwrap();
+        assert_eq!((default.file.as_str(), default.key(desk, "ana").unwrap().as_str()), (APPS, "desk/ana"));
+        assert_eq!(default.key(desk, "ben").unwrap(), "desk");
+        let machine = place(&["--file", file, "--for", "machine"]).unwrap();
+        assert_eq!(machine.key(desk, "ana").unwrap(), "desk");
+        assert_eq!(machine.args(), ["--file", file, "--for", "machine"], "a detached run is given the same place");
+        let user = place(&["--for", "user"]).unwrap();
+        assert_eq!(user.key(desk, "ana").unwrap(), "desk/ana");
+        assert!(user.key(desk, "ben").unwrap_err().to_string().contains("--for machine"));
+    }
+
+    #[test]
+    fn a_list_stays_inside_the_spec() {
+        for bad in
+            ["../apps.star", "/etc/apps.star", "apps.txt", "a/../b.star", "a\"b.star", "", "a//b.star", "./a.star"]
+        {
+            assert!(place(&["--file", bad]).is_err(), "{bad}");
+        }
+        assert!(place(&["--file", "hosts/g815/apps.star"]).is_ok());
     }
 
     #[test]
@@ -1582,6 +2643,7 @@ mod tests {
             Some((Edit::Install, "org.mozilla.firefox", "e1504g"))
         );
         assert_eq!(subject("feat(apps): uninstall figlet on g815"), Some((Edit::Uninstall, "figlet", "g815")));
+        assert_eq!(subject("feat(apps): update btop on g815"), Some((Edit::Update, "btop", "g815")));
         assert_eq!(subject("feat(apps): the apps module installs from the shell write"), None);
         assert_eq!(subject("fix(hypr): on g815"), None);
     }
@@ -1673,7 +2735,7 @@ mod tests {
         }
         sh(&work, &["config", "commit.gpgsign", "false"]);
         std::fs::create_dir(work.join("spec")).unwrap();
-        std::fs::write(work.join("spec/apps.star"), render(&Apps::new()).unwrap()).unwrap();
+        std::fs::write(work.join("spec/apps.star"), render(&Apps::new(), APPS).unwrap()).unwrap();
         std::fs::write(work.join("spec/spec.star"), "hosts = []\n").unwrap();
         sh(&work, &["add", "."]);
         sh(&work, &["commit", "-q", "-m", "init"]);
@@ -1687,7 +2749,7 @@ mod tests {
         let new = scratch.path().join("apps.star");
         let mut apps = Apps::new();
         apps.insert("h".into(), vec![e("zypper:btop")]);
-        std::fs::write(&new, render(&apps).unwrap()).unwrap();
+        std::fs::write(&new, render(&apps, APPS).unwrap()).unwrap();
         let commit = repo.commit(&base, &[(APPS, &new)], "feat(apps): install btop on h", scratch.path()).unwrap();
         assert_eq!(sh(&work, &["rev-parse", "HEAD"]), base, "no ref moved");
         assert_eq!(parse(&repo.show(&commit, APPS).unwrap().unwrap()).unwrap(), apps);

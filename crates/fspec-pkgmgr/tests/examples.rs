@@ -39,6 +39,8 @@ fn run(spec: &str, host: &str, scope: Scope) -> (Vec<String>, usize) {
         builders: &[],
         build_cache: None,
         checkout: None,
+        upgrade: false,
+        undo_installs: false,
     };
     apply_scope(&cx(1), &backends, &want).unwrap();
     let state = State::load(&state_dir(&paths, scope).join("state.json")).unwrap();

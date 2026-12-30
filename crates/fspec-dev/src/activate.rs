@@ -205,6 +205,8 @@ pub(crate) fn with_store<R>(
         builders: &[],
         build_cache: None,
         checkout: None,
+        upgrade: false,
+        undo_installs: false,
     };
     f(&cx, &paths.fspec_root().join("store"), &user_store(&paths.home))
 }

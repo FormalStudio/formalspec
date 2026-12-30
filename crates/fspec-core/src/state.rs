@@ -34,6 +34,19 @@ pub struct State {
     /// made from; this file the newest, which an apply that changed nothing still moves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rev: Option<String>,
+    /// The last change of `fspec app` this scope has, whichever account made it. The system's alone:
+    /// an account keeps its own in `apps.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+}
+
+/// The commits a state file names.
+#[derive(Deserialize, Default, Debug, PartialEq)]
+pub struct Commits {
+    /// [`State::rev`]
+    pub rev: Option<String>,
+    /// [`State::app`]
+    pub app: Option<String>,
 }
 
 impl Default for State {
@@ -45,6 +58,7 @@ impl Default for State {
             data: BTreeMap::new(),
             seen: None,
             rev: None,
+            app: None,
         }
     }
 }
@@ -76,18 +90,18 @@ impl State {
         Ok(state)
     }
 
-    /// The `rev` of the state file at `path` alone, `None` for a missing or unreadable one.
-    pub fn rev_at(path: &Path) -> Option<String> {
-        #[derive(Deserialize)]
-        struct Rev {
-            rev: Option<String>,
+    /// The commits of the state file at `path` alone, none for a missing one.
+    pub fn commits_at(path: &Path) -> Result<Commits> {
+        match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display())),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Commits::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
-        serde_json::from_slice::<Rev>(&fs::read(path).ok()?).ok()?.rev
     }
 
-    /// Write-then-rename, so a crash never leaves a torn state file.
+    /// On disk when it returns: the journal goes right after it, and one of the two has to be there.
     pub fn save(&self, path: &Path) -> Result<()> {
-        crate::flock::write_atomic(path, (serde_json::to_string_pretty(self)? + "\n").as_bytes())
+        crate::flock::write_synced(path, (serde_json::to_string_pretty(self)? + "\n").as_bytes())
     }
 }
 

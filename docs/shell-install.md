@@ -10,7 +10,10 @@ once without landing anywhere. This is fspec's half of the launcher's Install mo
 3. the operation stream ([activity.md](activity.md));
 4. an owner query: which fspec package, if any, put a given desktop file there (`fspec app owner`).
 
-On top of those, `fspec run` runs a package once, the way `nix run` did.
+On top of those, `fspec run` runs a package once, the way `nix run` did. An app store that installs
+through the spec (Dwerg's) uses the same calls and five more, all under [For an app
+store](#for-an-app-store): who manages a package, where an install would go, what an AUR package
+builds, how an operation ended, and an upgrade of the distribution.
 
 Status: built.
 
@@ -43,26 +46,51 @@ APPS = {
 }
 ```
 
-`name` is the `pkg(...)` name, `source` the builtin (`flatpak`, `zypper`, `pacman`, `apt`, `dnf`,
-`aqua`, `github`, `npm`, `cargo`, and on macOS `brew` and `cask`), `ref` what that builtin takes.
-A host with no entries has no key.
+`name` is the `pkg(...)` name, `source` the builtin (`flatpak`, `zypper`, `pacman`, `aur`, `apt`,
+`dnf`, `aqua`, `github`, `npm`, `cargo`, and on macOS `brew` and `cask`), `ref` what that builtin
+takes. A host with no entries has no key. A Flatpak from another remote than Flathub also has
+`remote`, and `repo` when the install named the `.flatpakrepo` that adds it; its `ref` is
+`<app id>/<arch>/<branch>` when the install named those.
 
 `modules/apps.star`, plain Starlark written once, which the spec's author owns from then on: it
 loads `APPS` and defines `apps(host)`, returning `pkg(a["name"], source = <builtin>(a["ref"]))` for
 each entry of the list it is called for: the host's own, or `<host>/<user>` while a user's modules
-expand (`host.user` is set). Each host that installs from the shell adds it once:
+expand (`host.user` is set). It hands a Flatpak's `remote` and `repo` on to `flatpak(...)`. A module
+written before there were those, or `aur`, passes `a["ref"]` alone; an install that needs more is
+refused, naming the module, because what the spec then declares is not what was asked for. Each host
+that installs from the shell adds it once:
 
 ```python
 load("//modules/apps.star", "apps")
 host(..., modules = [..., apps])
 ```
 
-No builtin, field or lock key is new, so `ENGINE` does not move.
+`aur(...)` and the lock keys it writes are what engine 30 added.
 
 Entries are per host: an app installed on e1504g lands on e1504g. `--host h` writes another
 host's list and applies that host over ssh. An install whose package does not reach the host
 once the edited spec is evaluated is refused before anything is committed (`host e1504g does not
 load modules/apps.star; add apps to its modules ...`).
+
+Every change is checked that way. The spec is evaluated before and after the edit, for all its
+hosts, and the difference has to be the one package and nothing else: an install adds it, a removal
+takes it away and leaves no other declaration of it, and an update is of a package that goes when
+its entry does. So an entry in a list no host loads, or in the list of another account, is refused
+rather than edited while the package stays installed, and so is a package two places declare.
+
+### Lists in another file
+
+`--file <path>` keeps the lists somewhere else in the spec, named from the spec's directory: with
+`fspec app init --file hosts/g815/apps.star` the data is in that file and the module that reads it
+in `modules/hosts/g815/apps.star`. Every `fspec app` command that reads or changes a list takes the
+same option. The path has to end in `.star` and stay inside the spec: `..` is refused, and so is a
+symlink at any step of the way to the list or its module below the spec's directory, wherever it
+leads. That holds for every command that takes `--file`, `list` and `owner` among them. A spec can keep
+several such files; a package in one of them counts as declared for the
+others. `fspec capture` writes `apps.star`.
+
+A file is a list by what it holds, not by its name: the assignment above, with or without the
+comment line. `fspec app` and a remote apply use that one rule, on the files the apply ships.
 
 ### One list per person
 
@@ -79,14 +107,24 @@ def apps(host):
     return [pkg(a["name"], source = _source(a)) for a in APPS.get(key, [])]
 ```
 
+`--for machine` uses the host's list whoever runs it, `--for user` the caller's own, which is
+refused where the spec gives the caller no modules.
+
 A list with no user part reads as before, so an `apps.star` from a single-user spec needs no
 change. The commit subject names the list (`feat(apps): install figma on studio/ana`), and undo
 looks only at commits to the caller's list. An entry of a user's list is refused when the host or
-that user already declares the package. A package that would run as root (anything but Homebrew)
+that user already declares the package, and a machine-wide one also when another user's list has it. A package that would run as root (anything but Homebrew)
 is refused in the list of a user who is not `admin = True`, with the eval error that says to ask an
 admin. `--host` with a user's list requires the ssh alias to log in as that user.
 
-Most of what a person installs lands in their own account. A Homebrew package on a host with
+**Whose list is not whose machine.** The key says whose decision an app is, `<host>` for everyone's and
+`<host>/<user>` for one person's, and it holds on that host alone: `g815/ana` reaches nobody on
+`studio`, and nobody but Ana on g815. It does not say where the package lands. Packages of a distro's
+manager, the AUR and Flatpak are installed for the whole machine whoever's list names them, so on
+g815 everyone can start what is in `g815/ana`, only an admin's list may have them, and their changes
+need the system scope. A Homebrew package of a user's list is the one that is that user's alone.
+
+Most of what a person installs on a shared Mac lands in their own account. A Homebrew package on a host with
 `brew_user` is machine-wide and needs the system scope. When the caller cannot apply the system
 scope (not root, `sudo -n` asks for a password, no polkit, and either no terminal or an account
 outside `admin`, `wheel` and `sudo`), fspec commits and pushes the change without applying it
@@ -126,21 +164,47 @@ two installs and an apply take turns, the second showing `queued`:
    identity: subject `feat(apps): install org.mozilla.firefox on e1504g`. No ref moves, and
    uncommitted edits in the checkout are never read, staged or swept in.
 4. That commit applied for the host and the package's scope, as `fspec apply --rev <commit>
-   --scope <scope>` would.
+   --scope <scope>` would, except that a failure also takes back what it installed (below). From
+   just before it until its end is known, `refs/fspec/applying/<host>` has the commit. Once it is
+   applied, `refs/fspec/apps/<host>` keeps it, before anything else is tried.
 5. A push of the commit to the upstream branch. A rejected push means the branch moved: steps 1
-   to 3 run again on the new tip (the edit is data, so it is regenerated, never rebased; the
-   machine is not applied twice) and that commit is pushed, up to four tries. Any other push
-   failure keeps the commit under `refs/fspec/apps/<host>`, says so, and the next `fspec app` call
-   builds on it and pushes it. When the upstream branch has moved on without it by then, that
-   call refuses, naming the `git merge` that puts it on the tip (a merge, since the host records
-   that commit), rather than build on the
-   tip and lose the unpushed change.
+   to 3 run again on the new tip (the edit is data, so it is regenerated, never rebased) and that
+   commit is pushed, up to four tries. Its message ends in `Fspec-Replaces: <commit>`, one line for each
+   commit it stands for, so a host that has any of them accepts a checkout with this one. It replaces the applied one only when the machine has it too:
+   when the two mean the same for this host (its evaluated resources, its part of `fspec.lock`, and
+   no other file of the spec that differs), or else after it has been applied as well. When it cannot
+   be made or applied, because the new tip has a conflicting edit or a package does not resolve, the
+   commit that was applied stays under the ref and the change ends as `pending-push`. So does any other
+   push failure. The next `fspec app` call builds on that commit and pushes it. When the upstream
+   branch has moved on without it by then, that call refuses, naming the `git merge` that puts it on
+   the tip (a merge, since the host records that commit), rather than build on the tip and lose the
+   unpushed change.
 6. The checked-out branch fast-forwarded to the commit when it is the upstream branch and has
    nothing of its own; git refuses where an uncommitted edit would be overwritten, and fspec then
    says it left the branch as it was.
 
-When step 4 fails the journal has rolled the machine back and no ref ever pointed at the
-commit, so the spec and the machine both stay as they were.
+When step 4 fails the journal has rolled the machine back and the commit is dropped, so the spec and
+the machine both stay as they were. A plain `fspec apply` leaves what it
+installed in place when it fails, for the next one to find; a change of `fspec app` removes it: the
+packages it added and what came in with them, of the distribution, the AUR and Homebrew alike, and a
+Flatpak with its runtime, the graphics driver flatpak needed for it and its remote. What the machine had
+before the change is never removed, nor is the remote a distribution sets up by itself. Only the
+upgrade of a distribution cannot be taken back (see [Upgrading the
+distribution](#upgrading-the-distribution)).
+
+What to remove is written down before the package manager starts, from the manager's own answer to what
+it is about to add. So software that somebody else installs meanwhile, or between a power cut and the
+repair, stays; only a package that was on that list itself and is installed by hand in that time counts
+as the change's. Only atoll does not tell ahead what an install adds. It is not guessed at: when its apps
+are different after a cut, the repair names what to run and stops.
+
+A change that is cut off, by a power failure or a lost ssh connection, is looked into by the next
+`fspec app install`, `uninstall`, `update`, `undo` or `upgrade` for that host, or `fspec capture`, before
+anything else (`undo` picks what it takes back only after that). The commands that only answer, `upgrade
+--dry-run` among them, leave it as it is. The commit under `refs/fspec/applying/<host>` is kept
+and pushed when the host has it, and dropped when it has not. A host that cannot be asked then fails
+that call (`refs/fspec/applying/desk is a change whose apply was cut off, and desk does not say whether
+it has it`), and the ref waits.
 
 An install applies the spec as of its commit, which is what `fspec apply` would do: changes pushed
 from another machine but not yet applied here go in with it.
@@ -148,14 +212,31 @@ from another machine but not yet applied here go in with it.
 ### Another machine must not undo it
 
 `fspec apply --host e1504g` from the macbook converges e1504g to whatever the macbook's checkout
-says, so a checkout that has not pulled would uninstall Firefox. After each push, `fspec app`
-writes the commit to `~/.local/state/fspec/apps.json` on the host it changed (over ssh, as
+says, so a checkout that has not pulled would uninstall Firefox. After each apply that made a commit,
+pushed yet or not, `fspec app` writes the commit to `~/.local/state/fspec/apps.json` on the host it changed (over ssh, as
 `fspec app mark <commit>`, for `--host`), `fspec facts
 --json` reports it as `apps`, and an apply refuses a spec that does not contain it (`git
 merge-base --is-ancestor`), from another machine and from this one alike: `e1504g was last
 changed by fspec app at 1a2b3c4d5e6f, which this checkout does not have; pull first`. A
 `--dirty` apply is checked against its `HEAD`. A host whose fspec predates the field reports
 none and is not checked.
+
+`fspec app` itself is held to it as well, on this machine and over ssh, upgrades included: with a change
+on the machine that was applied from elsewhere and never pushed, an install from a checkout that lacks
+it is refused with that message before anything changes. The file also names the commit an apply is
+about to bring and its scope (`{"commit":"1a2b...","applying":{"commit":"3c4d...","scope":"system"}}`);
+that one counts from the moment the scope's `state.json` has it as `rev`, so an apply cut off right after
+it is not lost.
+
+`apps.json` is one account's. What the accounts of a machine share is its system, so
+`/var/lib/fspec/state.json` keeps the last change of the system by `fspec app`, whoever made it, as `app`,
+and a plain apply leaves that as it is. A change or an apply of the system from a checkout without that
+commit is refused, for every administrator: `this machine's system was last changed by fspec app at
+1a2b3c4d5e6f, which this checkout does not have; pull first`. That is read again under the lock of the
+system's apply, so of two changes at once the second is refused (`another change of `fspec app` reached
+this machine's system just now`) and can be run again. The administrator who made the unpushed change
+pushes it with their next `fspec app` change. Where the commit is gone for good, `sudo fspec app mark none`
+forgets it. `mark <commit>` is about the account alone, also as root.
 
 ## Search
 
@@ -220,25 +301,68 @@ source. Reading the catalog whole costs about 1.5s, so the launcher asks once pe
 ## Install and uninstall
 
 ```
-fspec app install <id> [--host <h>] [--detach]
-fspec app uninstall <id> [--host <h>] [--detach]
+fspec app install <id> [--repo <url>] [--approve <review>] [--host <h>] [--file <path>] [--for machine|user] [--detach]
+fspec app uninstall <id> [--host <h>] [--file <path>] [--for machine|user] [--detach]
+fspec app update <id> [--approve <review>] [--host <h>] [--file <path>] [--for machine|user] [--detach]
 ```
+
+### Ids
+
+An id is what `fspec search`, `fspec app list` and `fspec app managed` print, and every command
+takes it in that form:
+
+| Id | Package |
+| --- | --- |
+| `pacman:btop` | `<source>:<ref>`, for every source |
+| `flatpak:org.mozilla.firefox` | The app's stable branch on Flathub, for this machine's architecture |
+| `flatpak:org.mozilla.firefox/x86_64/beta` | One arch and branch of it; both have to be there |
+| `flatpak:fedora:org.gnome.Maps` | From the remote `fedora`; `flatpak:fedora:org.gnome.Maps/x86_64/stable` with a ref |
+| `aur:visual-studio-code-bin` | A package of the AUR, by its package name, not its package base |
+
+`flatpak:app/<id>/<arch>/<branch>`, flatpak's own full ref, is taken too and read as the third form.
+`uninstall`, `update` and `undo` need the id the entry has: `flatpak:org.gnome.Maps` does not name
+an entry from `fedora`, and the refusal gives the id that does.
+
+The part after the source is one package's plain name, checked per source before it reaches a package
+manager, since several read more in its place: a version (`foo>=2`), a glob, a group, a file, or an
+order to remove (`foo-` to apt, `!foo` to zypper). Those are refused (`` `foo-` is not the name of a
+package of apt ``). A name is letters, digits, `.`, `_` and `-`, starting with a letter or a digit, and
+
+| Source | Also |
+| --- | --- |
+| `pacman`, `aur` | `+` and `@`, and `_`, `+` or `@` in front |
+| `apt`, `zypper`, `dnf` | `+` |
+| `npm` | `~`, and a scope: `@scope/name` |
+| `brew`, `cask` | `+` and `@`, and a tap: `owner/repo/name` |
+| `github`, `aqua` | `+`, and `/` between parts |
+
+`--repo <url>` is the `.flatpakrepo` file that adds the remote, kept with the entry, so another
+machine or a reinstall can add it. Without it the remote has to be one the machine already has.
+Only a Flatpak from another remote than Flathub takes it.
+
+### Detached
 
 Without `--detach` they run in the foreground like `apply` and print the commit (`feat(apps):
 install org.mozilla.firefox on g815 1a2b3c4d5e6f`). With it, fspec starts the same command in a
 session of its own (`setsid`, stdio closed, the operation id passed down), waits until that
-operation is listening on the stream, prints `{"op":"<id>"}` and exits. That is the launcher's
-"returns an operation id at once": the shell follows `<id>.sock`, and a shell restart does not
-stop the install. The child stays in the caller's cgroup and so in its login session, which is
-where polkit looks for the agent that answers a prompt. A command that fails before it publishes
-fails the parent with its exit status.
+operation is listening on the stream, prints one line and exits:
+
+```json
+{"op":"1a1886361f4-71100","dir":"/run/user/1000/fspec/activity","socket":"/run/user/1000/fspec/activity/1a1886361f4-71100.sock"}
+```
+
+That is the launcher's "returns an operation id at once": the shell follows `<id>.sock`, and a shell
+restart does not stop the install. `fspec activity --dir` prints `dir` on its own, made if it was not
+there, for a caller that wants to watch it before it starts anything. The child stays in the caller's
+cgroup and so in its login session, which is where polkit looks for the agent that answers a prompt.
+A command that fails before it publishes fails the parent with its exit status.
 
 On the stream an install is kind `install` (`uninstall` for an uninstall), source
 `fspec:install:<id>`, title `Installing Firefox` (Flathub's name where its catalog is here, else
 the package name), host the host it changes. Its phases are `resolving`, `committing` with item
 `spec`, `evaluating`, the apply's own phases (`planning`, `preparing`, `committing`, per scope),
-then `pushing`; the result is the apply's change count. These are additions within version 1 of
-the protocol ([activity.md](activity.md)).
+then `pushing`; the result is the apply's change count, and `outcome` says how it ended (below).
+These are additions within version 1 of the protocol ([activity.md](activity.md)).
 
 `fspec app uninstall` takes the entry out of `apps.star` the same way and applies the scope the
 package was in. A package declared anywhere but `apps.star` is refused (`parsec (flatpak:...) is
@@ -247,11 +371,266 @@ query's `removable` tells the launcher before it offers the action. Removal tras
 data as any removal does; installing it again before `fspec gc` restores it. The lock entry stays
 until the next `fspec update`.
 
+A package that something else declared on this host needs is not removed: `jq needs libjq1; jq stays
+declared, so nothing was removed`, with `(pkg:<name>)` after a package that is declared under another
+name. It makes no difference which source, list or account declares it. The package manager is asked
+before anything changes, and the entry stays in `apps.star`. dnf, apt, zypper and moss take a
+package that nobody declares along, and fspec prints which (`fspec: apt takes jq along with libjq1`).
+pacman and xbps refuse that too: `jq needs libjq1; pacman removes nothing that another package needs,
+so nothing was removed`. A package manager that gives no usable answer, about what goes along or about
+whether the package is installed at all, stops the removal too: `apt does not say whether libjq1 is
+installed, so nothing was removed: ...`, with what it did say at the end.
+
+`fspec app update` moves one listed package to its newest version: it resolves that package alone,
+by its name and source, into `fspec.lock`, where every other entry stays as it was, a package of
+the same name from another source on another host included. It commits that as `feat(apps): update
+btop on g815`, applies the package's scope and pushes. The list does not change, so `undo` passes over
+it, and an update is not something `fspec app` takes back. It is refused when the lock already has the
+newest version the spec's age rule allows. An AUR package has no such rule: its review stands in for
+the wait. An AUR package's update is also there when only a package it needs from the AUR moved. On the
+stream it is kind `update`, source `fspec:update:<id>`, with an install's phases.
+
+A package from the repos of a pacman distribution has no update of its own: they are built against each
+other, and a newer one beside older libraries does not have to work. `fspec app update pacman:btop`
+fails and names `fspec app upgrade`.
+
+An install resolves the package the same way, alone. On a pacman distro the machine and a newer
+package have to move together, so a package from a newer repo state than the machine's comes in
+with `pacman`'s own rules; `fspec app upgrade` is what moves the rest. A Flatpak that `fspec.lock` has
+under the key of before the remote was part of it keeps its commit, and that key gets the remote the
+next time the lock is written; where the spec has the app from two remotes, `fspec update` has to
+lock it again.
+
 `fspec app list [--json]` prints the host's entries (`id`, `name`, `added`), what the sidebar's
 updates and rollback rows (Plan 5.3) read. The updates row counts the upstream commits the
 machine has not applied: `fspec facts --json`'s `applied` (the spec commit each scope's last
 apply converged to, see design.md's State), not the checkout's `HEAD`, which an apply over ssh
 from another machine never moves.
+
+## For an app store
+
+Everything here answers in JSON on stdout with `--json`, prints errors on stderr, and changes
+nothing unless it says so. Fields may be added to any of these objects; none is taken away or
+changes meaning.
+
+### Where an install goes
+
+```
+fspec app where [--host <h>] [--file <path>] [--for machine|user] [--json]
+```
+
+```json
+{"host":"g815","account":"ana","file":"apps.star","module":"modules/apps.star","exists":true,"for":"user","list":"g815/ana","can_user":true,"loaded":true,"reason":null}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `for` | `machine` or `user`: the list these options mean for this account, which without `--for` is the account's own where the spec gives it modules |
+| `list` | That list's key |
+| `can_user` | Whether `--for user` is possible: the spec has a `user(...)` with modules for `account` |
+| `exists` | Whether `file` is there and is a list |
+| `loaded` | Whether an entry in `list` reaches the host, tried out by evaluating the spec with one more entry in it. `null` when `exists` is false |
+| `reason` | Why `exists` or `loaded` is not true, else `null` |
+
+It reads the spec as `managed` does. A spec that does not evaluate or has no such host exits 1.
+
+### Who manages a package
+
+```
+fspec app managed <id>... [--host <h>] [--file <path>] [--for machine|user] [--json]
+```
+
+One line per id, in their order, from one reading of the spec:
+
+```json
+{"id":"pacman:btop","state":"here","name":"btop","declared":"pacman:btop","file":"hosts/g815/apps.star","list":"g815","reason":null}
+{"id":"flatpak:com.parsecgaming.parsec","state":"elsewhere","name":"parsec","declared":"flatpak:com.parsecgaming.parsec","file":"modules/media.star","list":null,"reason":null}
+{"id":"pacman:vlc","state":"unmanaged","name":null,"declared":null,"file":null,"list":null,"reason":null}
+{"id":"aur:yay","state":"unknown","name":null,"declared":null,"file":null,"list":null,"reason":"the spec does not evaluate: ..."}
+```
+
+| State | Meaning |
+| --- | --- |
+| `here` | In the list these options name, and that entry is what declares it. `fspec app uninstall` with the same options takes it out. `update` takes it too, except a package of a pacman distro's repos, which only `fspec app upgrade` moves, and one the lock already has the newest of |
+| `elsewhere` | The host declares it, but not (or not only) there. `file` is the file with the `pkg(...)`, from the spec's directory, a `gh:` load by its own name, or the list file with `list` its key when it is another list. `fspec app` refuses to change it, and that refusal names the same place |
+| `unmanaged` | Nothing on the host declares it, and no apply of this machine put it there, as a package or as what one of the AUR needs. Whether it is installed is the package manager's to say |
+| `unknown` | It cannot be said, and `reason` tells why. Treat it as managed: do not remove it |
+
+- The spec read is the one the next `fspec app` change builds on: this host's commit that no push has
+  taken yet when there is one, else the upstream tip as last fetched. Nothing is fetched.
+- `declared` is the id of what the spec has. A Flatpak is matched by its app id, so asking for
+  Flathub's build finds the declaration of another remote's, with the id that names it. A name inside
+  the `packages` of `arch(...)` and the like counts, with `elsewhere`; a pacman and an AUR package of
+  one name are the same package to pacman, so each answers for the other.
+- `unknown` is also the answer when what the spec says and what is there differ: the checkout has
+  uncommitted or unpushed edits that declare the package, or take it out, and when the last apply
+  of this machine installed a package that spec no longer has.
+- A package an apply installed because one of the AUR needs it is `unknown` too, from the AUR and from
+  the repos alike: fspec removes it with the last package that needs it.
+- With `--host` for another machine, what the spec does not declare is `unknown`: only that machine
+  knows what its applies left there.
+- Give `uninstall` and `update` the id in `declared`. It has the remote and the branch of a Flatpak
+  where the entry has them.
+- It exits 0 whatever the states are.
+
+### AUR packages
+
+A PKGBUILD is a stranger's script, so nothing of it runs, and nothing is committed, before the
+caller has said yes to the exact files.
+
+```
+fspec app review aur:<name> [--host <h>] [--file <path>] [--for machine|user] [--json]
+```
+
+```json
+{
+  "id": "aur:foo",
+  "review": "sha256-9f2c...",
+  "listed": true,
+  "changed": true,
+  "packages": [
+    {
+      "base": "foo-lib", "names": ["foo-lib"], "version": "1.2-1", "rev": "2bd1c421...", "was": null, "needed_by": ["foo"],
+      "repo": ["cmake>=4"], "on": ["x86_64-linux", "cachyos"],
+      "url": "https://aur.archlinux.org/pkgbase/foo-lib",
+      "files": [{"path": "PKGBUILD", "text": "pkgname=foo-lib\n...", "was": null}, {"path": "foo-lib.install", "text": "...", "was": null}]
+    },
+    {"base": "foo", "names": ["foo"], "...": "..."}
+  ],
+  "repo": ["cmake>=4", "qt6-base"]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `review` | Names what was shown: the package as declared, its files and commits, the hosts each is built for and what `fspec.lock` had before. What `--approve` takes |
+| `listed` | Whether the package is in the list already, so this reviews an update |
+| `changed` | Whether this is something else than `fspec.lock` has, in any of its packages. `false` for a listed package: there is no update |
+| `packages` | Everything the AUR is asked for, in build order: the packages it needs from the AUR, then its own. One `base` is there more than once when two kinds of host build it differently, as Arch and CachyOS do where only one of them has a dependency in its repos |
+| `on` | The kinds of host in the spec that build this package, by the keys `fspec.lock` has them under |
+| `rev`, `was` | The AUR git commit, and the one `fspec.lock` has, or `null` |
+| `files` | Every file of that commit, `PKGBUILD` first, then `.install` files, `.SRCINFO` last. `text` is `null` for a file that is not text; `was` is the text at the locked commit, for a diff. A link to another file of the commit is that file's text, and the build gets a copy; one that leads anywhere else fails the review |
+| `repo` | What the builds need from the distribution's own repos, as the PKGBUILD writes it (below). On a package it is what that build needs, beside `packages` it is all of it |
+
+A need in `repo` is `<name>` or `<name><op><version>`, with `=`, `==`, `>=`, `<=`, `>` or `<` for `<op>`, as
+makepkg and pacman read it; `==` means `=`. `<version>` is `[epoch:]version[-release]`, compared as
+`vercmp` does, and a release counts only when both sides have one. `<name>` is a package or something
+one provides, a library (`libfoo.so`) included, and what provides it without a version answers only a need
+without one. A need can be there more than once with different bounds, and all of them hold.
+
+Then `fspec app install aur:<name> --approve <review>`, or `update`, does what was shown: it takes
+the commits of that review, not whatever the AUR has by then, reads their files again and refuses
+when anything the review names is different: the files, how the spec declares the package, which kinds
+of host build it, or the entry `fspec.lock` has. The rest of the spec may have moved. A review is kept in
+`~/.cache/fspec/aur/reviews`, and one that is gone or does not match fails with outcome `failed` and
+`code` `review`: ask for a review again. So does an install or update without `--approve`, also of files
+that `fspec.lock` has already. The approval is checked once the package is resolved, so a change that fails
+before that, on the network, the declaration or the AUR's answer, has `code` `null`. In a terminal, `fspec app install aur:<name>` prints the files
+and asks.
+
+A review reads the newest commit the AUR has. When the AUR does not answer, it exits 1 with the
+reason; nothing is retried.
+
+`fspec.lock` gets the commits and a hash of their files, so the commit to the spec holds the approval:
+another machine's apply, a reinstall after `fspec app undo` or a rebuild builds those files and no
+others, without asking again. The build runs in the system scope of the apply as the account that
+started it, never as root, with `makepkg`; what it needs is installed first, and what only the build
+needed is removed after it. `base-devel` stays once a build needed it, since every build does. pacman
+installs the result. An uninstall takes along what was installed for the package and nothing needs any
+more, from the AUR or not. What two packages need goes with the last of them, in whatever order they
+are removed. On Aurora Silicon what a build needs is resolved against the publication the host is
+pinned to, and passes the same checks as every other package there.
+
+### Upgrading the distribution
+
+```
+fspec app upgrade [--detach]
+fspec app upgrade --dry-run [--json]
+```
+
+The one way to update the distribution's own packages while the spec manages the machine: this
+machine, all of its packages together, never a few. It
+
+1. moves the pin of this host alone in `fspec.lock` to what is newest: the publication on Aurora Silicon,
+   the snapshot on Tumbleweed, and the version of every distro package it locks by file, which on a
+   pacman distro is read from the repos as they are now, never from pacman's own last refresh;
+2. commits that (`feat(apps): upgrade g815`), when anything moved;
+3. applies the system scope, with the distribution's own full upgrade (`pacman -Syu`, `zypper dup`)
+   in it, under the apply's rules: the btrfs snapshot first, and on Aurora the previous boot entry kept
+   and the boot chain checked;
+4. pushes, when there is a commit.
+
+On a pacman distro step 3 fetches the package lists beside pacman's own, fails before anything changed
+when they have another version of a package than `fspec.lock` (`btop is at 2-1 in the repos, fspec.lock
+pins 1-1; nothing was upgraded`), and upgrades from those same lists. `fspec app upgrade` then starts
+again at step 1, up to twice. A locked package that the repos do not have any more, or only one that provides
+it, fails there as well (`btop is not in the repos any more, fspec.lock pins 1-1`). After the upgrade every
+locked package has to be installed at its locked version, or the apply fails.
+
+AUR packages, Flatpaks and other packages of the lists stay where the lock has them; each has
+its own `update`. It is for pacman distros and Tumbleweed, whose `system` the host declares; any
+other fails at once. An upgrade that fails before the packages moved commits nothing to the spec. pacman
+upgrades all of its packages or none, and does not go back once it has: when a later step of the apply
+fails, the new packages stay, none of them is put back on its own, and the btrfs snapshot is what holds
+the old ones. The spec then keeps the commit, pushed as after any change, since its pins are what the
+machine has: the outcome is `failed` with that `commit`, and the next `fspec apply` finishes what did not
+work. On Tumbleweed a failure goes back: the old snapshot's repositories first, then `zypper dup` to them.
+An upgrade that a power cut stopped between two packages is neither in nor out, so the next apply or change
+is refused and names what finishes it (`pacman -Su`, or `zypper dist-upgrade`), and works again after that.
+The same goes for an upgrade that moved nothing in the lock, and for one that ran on newer package lists than
+it was planned on.
+`--dry-run` changes nothing and prints what is
+newer:
+
+```json
+{"pin":{"from":"testing-20261221.8","to":"testing-20261228.1"},"packages":[{"name":"linux-aurora","from":"6.19.1-1","to":"6.19.2-1"}]}
+```
+
+`pin` is `null` for a distribution without one. `packages` is pacman's own answer on the lists the upgrade
+would use, so a package that comes in new has `from` `null` and one that is replaced has `to` `null`. It
+is `null` where only the upgrade itself can tell: on Tumbleweed, and when pacman has no answer, which
+stderr then gives the reason for. On the stream it is kind `upgrade`, source `fspec:upgrade:<host>`, title `Upgrading g815`, with
+an install's phases. `result.summary` is `48 packages upgraded`, and `outcome.packages` names them, read
+from the package manager before and after. When that last reading fails `packages` is `null` and the summary
+`upgraded`, which does not change the outcome. `outcome.commit` is `null` when nothing moved in the lock, as
+on Arch with no package locked by file. Such an upgrade pushes nothing, `pushed` is `true`, and the
+commit of an earlier change that still waits for its push goes on waiting.
+
+### How it ended
+
+The operation carries `outcome`, `null` while it runs and for every kind but `install`, `uninstall`,
+`undo`, `upgrade` and `fspec app update`:
+
+```json
+"outcome": {"state":"applied","commit":"1a2b3c4d5e6f...","pushed":true,"code":null,"packages":null}
+```
+
+| `state` | The machine | The spec |
+| --- | --- | --- |
+| `applied` | Has the change | Has it, pushed |
+| `pending-push` | Has the change | Has it in a commit kept on this machine. The next `fspec app` change pushes it, or names the merge it needs when the branch has moved on, which can be the case at once: then the change could not be made again on the new tip, and stderr says why |
+| `recorded` | **Does not have it**: this account cannot change the system | Has it; the next system apply by an administrator installs or removes it. `pushed` says whether the upstream has the commit yet |
+| `failed` | With `commit` `null`: is as it was, put back by the apply's journal, what it had installed by then included, with two exceptions that `error` tells of: a step back that failed too, which the next apply tries again, and an `upgrade` that moved nothing in `fspec.lock`, whose packages can be in. With a `commit`: has the change, or for an `upgrade` its packages; what failed is something else, and `error` says what | Is as it was when `commit` is `null`, else has that commit, and `pushed` says whether the upstream does |
+| `unknown` | Only from `fspec app result`: fspec was killed while it changed the machine. The next apply repairs it first | |
+
+Only `applied` and `pending-push` mean installed (or removed). `code` is `review` when a package of
+the AUR needs its files approved, else `null`; `packages` is an upgrade's list.
+
+```
+fspec app result <op> [--json]
+```
+
+prints the operation as the stream's last line has it, `{"v":1,"type":"result","op":{...}}`, or as it is
+now while it runs. It is kept in `~/.local/state/fspec/apps/results` for the last 100 operations and
+is written before the socket closes. An id it does not have exits 1.
+
+### Stopping one
+
+`cancellable` on the operation is `true` from its start until just before the machine changes: while it
+evaluates, waits in the queue, resolves and writes the commit. A `SIGTERM` to the process group of `pid`
+(a detached operation leads its own) then ends it with machine and spec as they were, and
+`fspec app result` says `failed`. Once `cancellable` is `false` a detached operation ignores
+`SIGTERM`: it finishes, or fails and puts the machine back. A build from the AUR is part of that.
 
 ## Capture
 
@@ -277,7 +656,7 @@ fspec app owner <path or desktop id> [--json]
 ```
 
 ```json
-{"path":"/var/lib/flatpak/exports/share/applications/org.mozilla.firefox.desktop","id":"flatpak:org.mozilla.firefox","pkg":"org.mozilla.firefox","source":"flatpak","owner":"spec","removable":true}
+{"path":"/var/lib/flatpak/exports/share/applications/org.mozilla.firefox.desktop","id":"flatpak:org.mozilla.firefox","pkg":"org.mozilla.firefox","source":"flatpak","owner":"spec","removable":true,"file":"apps.star","list":"g815"}
 ```
 
 A target with no `/` is a desktop file id (`org.mozilla.firefox`, with or without `.desktop`),
@@ -294,8 +673,12 @@ The package behind the file is found from where it is:
 - anywhere else: the package manager's owner query (`rpm -qf`, `pacman -Qoq`, `dpkg -S`).
 
 `owner` is `spec` when a package in this machine's state installs that, else `flatpak` or
-`distro`; with no package behind the file every field but `path` is `null`. `removable` is true
-only for a `spec` package in this host's `apps.star`, and then `id` is that entry's.
+`distro`; with no package behind the file every field but `path` is `null`. For a `spec` package the
+rest is what `managed` says of it, asked for the machine's list in `--file` and for the caller's own:
+`removable` is true when either answers `here`, `file` is where the spec has it (the list's own file, not
+the module that reads it) and `list` that list's key, or `null` when it is in none. So another person's
+app is not `removable`, with `list` naming whose it is, and `uninstall --file <file>` with `--for
+machine` or `--for user`, by `list`, takes out what is. `id` is the entry's when a list has it.
 
 ## Privileges
 
@@ -309,6 +692,12 @@ only for a `spec` package in this host's `apps.star`, and then `id` is that entr
   agent's and fspec never holds a password. pkexec drops the environment, so `SSH_AUTH_SOCK`
   does not reach the system scope and a `git(...)` package with no CI build cannot use builders
   from a shell install; installs from a terminal still can.
+- On a pacman distro an install brings nothing else to another version. Where it can only go in after the
+  whole system is upgraded (`cachyos(...)` or a new Aurora publication that an apply has not brought in
+  yet), it is refused: `the whole system has to be upgraded first, which a failed change of one app
+  could not take back; run `fspec apply`, and then this again`. Tumbleweed is held to the same while the
+  spec pins another snapshot than the machine has: `the whole system has to move to snapshot 20261228
+  first, which is no change of one app; run `fspec apply`, and then this again`.
 - A refusal fails the operation before anything in the system scope changed: pkexec's 126 reads
   `system scope apply: authorisation cancelled; nothing in the system scope changed`, its 127
   `not authorised to change system software (no polkit agent answered, or the password was
@@ -334,11 +723,17 @@ only for a `spec` package in this host's `apps.star`, and then `id` is that entr
 
 ## Rollback
 
-- **Undo an install or removal**: `fspec app undo [<id>] [--host <h>] [--detach]` finds the
+- **Undo an install or removal**: `fspec app undo [<id>] [--commit <sha>] [--host <h>] [--file <path>]
+  [--for machine|user] [--detach]` finds the
   newest `feat(apps): install|uninstall <name> on <host>` commit touching `apps.star` on the
   upstream branch (of `<id>`'s package when given), reads the entry as that commit listed it, and
   runs the inverse (`fspec app uninstall` or `install` of that id) through the same steps. A
   reinstall before `fspec gc` brings the app's data back from the trash, as any reinstall does.
+  `--commit`, an `outcome.commit`, undoes that change instead of the newest one, and is refused when it
+  is not an install or removal in this list. An update has no undo. A reinstall takes the entry
+  whole, the Flatpak remote included, and builds an AUR package from the commit `fspec.lock` still has,
+  which was approved; where the lock has dropped it, it needs `--approve` like an install, and undo
+  then fails with `code` `review`.
 - **Roll the machine back**: `fspec rollback` repoints the previous generation as it always has.
   The spec still holds the app, so `plan` reports it as drift until the spec is reverted; the
   shell offers the inverse `fspec app` call instead of `rollback` for anything `fspec app` did.

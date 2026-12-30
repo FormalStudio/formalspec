@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use fspec_core::apply::{Backend, Cx, Op, Phase, Records};
 use fspec_core::facts::Os;
 use fspec_core::fex;
-use fspec_core::journal::{Journal, Undo};
+use fspec_core::journal::{Adds, Journal, Undo};
 use fspec_core::resource::{Pkg, PkgMode, Resource, Source};
 use fspec_core::runner::Cmd;
 use fspec_core::state::Entry;
@@ -102,12 +102,54 @@ fn live_commit(cx: &Cx, id: &str) -> Result<Option<String>> {
     query(cx, &Cmd::new("flatpak").args(["info", "--system", "--show-commit"]).arg(id))
 }
 
-/// No undo: a failed apply keeps what it installed (see `pkgs::install`).
-fn install(cx: &Cx, w: &Want) -> Result<Option<String>> {
-    if let Some(repo) = &w.app.repo {
-        cx.runner.check(&remote_add_cmd(&w.app.remote, repo))?;
+/// The refs flatpak names while it downloads them, as `flatpak list` prints them.
+fn downloaded(stdout: &str) -> Vec<String> {
+    let refs = stdout.lines().filter_map(|l| l.trim().strip_prefix("Installing "));
+    let refs = refs.filter_map(|r| r.split_whitespace().next());
+    refs.map(|r| r.strip_prefix("app/").or_else(|| r.strip_prefix("runtime/")).unwrap_or(r).to_string()).collect()
+}
+
+/// Installs `a`. When a failed apply has to take that away again ([`Cx::undo_installs`]), it is
+/// downloaded first: only then does flatpak say which runtimes and extensions it brings.
+fn install_app(cx: &Cx, journal: &mut Journal, a: &App) -> Result<()> {
+    let install = install_cmd(a);
+    if !cx.undo_installs {
+        return cx.runner.check(&install).map(drop);
     }
-    cx.runner.check(&install_cmd(&w.app))?;
+    let list = |columns: &str| Cmd::new("flatpak").args(["list", "--system", "--all", columns]);
+    let adds = Adds {
+        cmd: Cmd::new("flatpak").args(["uninstall", "-y", "--noninteractive", "--system"]),
+        present: list("--columns=ref"),
+        users: Some(list("--columns=ref,runtime")),
+    };
+    let planned = downloaded(&cx.runner.check(&install.clone().arg("--no-deploy").env("LC_ALL", "C"))?.stdout);
+    if planned.is_empty() && live_commit(cx, &a.id)?.is_none() {
+        bail!("flatpak does not say what {} brings along, so nothing was installed", a.id);
+    }
+    journal.adding(cx.runner, adds, planned, || cx.runner.check(&install).map(drop))
+}
+
+/// Journaled ahead of the refs and so undone after them: flatpak keeps a remote that has any.
+/// Other remotes can show up with this one and stay, since flatpak sets up the distribution's own
+/// the first time root changes something.
+fn add_remote(cx: &Cx, journal: &mut Journal, remote: &str, repo: &str) -> Result<()> {
+    if cx.undo_installs {
+        let adds = Adds {
+            cmd: Cmd::new("flatpak").args(["remote-delete", "--system"]),
+            present: Cmd::new("flatpak").args(["remotes", "--system", "--columns=name"]),
+            users: Some(Cmd::new("flatpak").args(["list", "--system", "--all", "--columns=ref,origin"])),
+        };
+        journal.adds(cx.runner, adds, vec![remote.to_string()])?;
+    }
+    cx.runner.check(&remote_add_cmd(remote, repo)).map(drop)
+}
+
+/// A failed apply keeps what it installed (see `pkgs::run_new`), unless [`Cx::undo_installs`].
+fn install(cx: &Cx, journal: &mut Journal, w: &Want) -> Result<Option<String>> {
+    if let Some(repo) = &w.app.repo {
+        add_remote(cx, journal, &w.app.remote, repo)?;
+    }
+    install_app(cx, journal, &w.app)?;
     match &w.pin {
         Some(c) => {
             cx.runner.check(&pin_cmd(&w.app.id, c))?;
@@ -185,9 +227,13 @@ impl Backend for FlatpakBackend {
 
     fn commit(&self, cx: &Cx, ops: &[Op], _staging: &Path, journal: &mut Journal) -> Result<Records> {
         let chrooted = in_chroot();
+        let driver = if chrooted { vec![] } else { missing_driver_gl(cx)? };
         // A driver newer than Flathub's extensions fails here and stays drift until they ship.
-        for id in if chrooted { vec![] } else { missing_driver_gl(cx)? } {
-            cx.runner.run(&install_cmd(&App { id, remote: "flathub".into(), repo: None }))?;
+        for id in driver {
+            let gl = App { id, remote: "flathub".into(), repo: None };
+            if let Err(e) = install_app(cx, journal, &gl) {
+                eprintln!("fspec: {} for the NVIDIA driver: {e:#}", gl.id);
+            }
         }
         let mut records = Records::new();
         for op in ops {
@@ -207,11 +253,11 @@ impl Backend for FlatpakBackend {
             }
             let w = want(cx, pkg(&d.resource)?)?;
             let commit = match had {
-                None => install(cx, &w)?,
+                None => install(cx, journal, &w)?,
                 Some((a, commit)) if a.id == w.app.id && a.remote == w.app.remote => adjust(cx, journal, &w, commit)?,
                 Some((a, commit)) => {
                     uninstall(cx, journal, &a, commit)?;
-                    install(cx, &w)?
+                    install(cx, journal, &w)?
                 }
             };
             let mut rec = Map::new();

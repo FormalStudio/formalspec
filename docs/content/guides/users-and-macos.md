@@ -286,7 +286,10 @@ feat(apps): install slack on studio/ben 1a2b3c4d5e6f
 Each person's list is their own (`studio/ben` in `apps.star`), so Ana's apps do not appear in
 Ben's list, and `fspec app list`, `uninstall` and `undo` work on the caller's list only. The change
 is committed, pushed and applied for Ben's account. With `--host`, the ssh alias must log in as
-Ben, or fspec refuses before applying, since the apply there would change the login's account. With `brew_user` set, a Homebrew package is
+Ben, or fspec refuses before applying, since the apply there would change the login's account. A list
+holds on its one host: what Ben installs on `studio` does not follow him to another machine. On Linux
+the list still says whose choice an app is, but distro packages, AUR packages and Flatpaks install for
+everyone on that machine, so only an admin's list may have them. With `brew_user` set, a Homebrew package is
 machine-wide; when Ben is a standard account without `sudo`, fspec commits and pushes it and says
 it lands on the next system apply, which an admin runs.
 

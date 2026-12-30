@@ -49,6 +49,7 @@ pub enum Kind {
     Install,
     Uninstall,
     Undo,
+    Upgrade,
     /// Never published: a plan changes nothing a shell would show. See [`run_local`].
     Plan,
 }
@@ -125,6 +126,38 @@ pub struct Outcome {
     pub summary: String,
 }
 
+/// Where a change that `fspec app` makes to the spec and the machine ended up.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Ended {
+    Applied,
+    /// Applied, in a commit this machine keeps until it can be pushed.
+    PendingPush,
+    /// In the spec alone: this account cannot change the system.
+    Recorded,
+    Failed,
+    /// The process was killed while it changed the machine.
+    Unknown,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Ending {
+    pub state: Ended,
+    pub commit: Option<String>,
+    pub pushed: bool,
+    /// Why it failed, for a caller that can do something about it.
+    pub code: Option<String>,
+    pub packages: Option<Vec<Moved>>,
+}
+
+/// A package at another version than before; `None` where it was not or is not installed.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Moved {
+    pub name: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Operation {
     pub id: String,
@@ -142,6 +175,14 @@ pub struct Operation {
     pub step: Step,
     pub result: Option<Outcome>,
     pub error: Option<String>,
+    /// Whether ending its process now leaves everything as it was.
+    #[serde(default)]
+    pub cancellable: bool,
+    #[serde(default)]
+    pub outcome: Option<Ending>,
+    /// A file that keeps the operation once its socket is gone, written before that closes.
+    #[serde(skip)]
+    pub keep: Option<PathBuf>,
 }
 
 impl Operation {
@@ -158,6 +199,7 @@ impl Operation {
             Kind::Install => "install",
             Kind::Uninstall => "uninstall",
             Kind::Undo => "undo",
+            Kind::Upgrade => "upgrade",
             Kind::Plan => "plan",
         };
         Operation {
@@ -173,6 +215,16 @@ impl Operation {
             step: Step::default(),
             result: None,
             error: None,
+            cancellable: false,
+            outcome: None,
+            keep: None,
+        }
+    }
+
+    fn store(&self) {
+        let Some(path) = &self.keep else { return };
+        if let Err(e) = crate::flock::write_atomic(path, &encode(Message::Result { op: self.clone() })) {
+            eprintln!("fspec: the end of this operation is not kept: {e:#}");
         }
     }
 }
@@ -193,6 +245,10 @@ pub enum Message {
         op: Operation,
     },
     Update {
+        op: Operation,
+    },
+    /// An operation read from the file that keeps it.
+    Result {
         op: Operation,
     },
     /// Sent by a `sudo fspec` child once, before its steps.
@@ -299,13 +355,15 @@ impl Shared {
         }
     }
 
-    fn retitle(&self, title: String) {
+    fn amend(&self, f: impl FnOnce(&mut Operation)) {
         let mut g = self.lock();
-        if g.closed || g.op.title == title {
+        let before = g.op.clone();
+        f(&mut g.op);
+        if g.closed || g.op == before {
             return;
         }
-        g.op.title = title;
         g.op.updated = now_ms();
+        g.op.store();
         g.seq += 1;
         self.changed.notify_all();
     }
@@ -381,6 +439,7 @@ impl Publisher {
             }
             None => None,
         };
+        op.store();
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner {
                 op,
@@ -451,10 +510,20 @@ impl Publisher {
             g.op.state = if error.is_some() { State::Failed } else { State::Succeeded };
             g.op.result = match error {
                 Some(_) => None,
-                None => Some(Outcome { changes: g.changes, summary: summary(g.op.kind, g.changes) }),
+                None => {
+                    let ended = g.op.outcome.as_ref();
+                    let upgraded = ended.and_then(|o| o.packages.as_ref()).map(|p| p.len() as u64);
+                    let changes = upgraded.unwrap_or(g.changes);
+                    // The changes are resources then, and the distribution is one of them.
+                    let uncounted = g.op.kind == Kind::Upgrade && upgraded.is_none();
+                    let summary = if uncounted { "upgraded".into() } else { summary(g.op.kind, changes) };
+                    Some(Outcome { changes, summary })
+                }
             };
             g.op.error = error;
+            g.op.cancellable = false;
             g.op.updated = now_ms();
+            g.op.store();
             g.seq += 1;
             g.closed = true;
             self.shared.changed.notify_all();
@@ -533,7 +602,7 @@ fn read(shared: &Shared, id: u64, mut stream: UnixStream) {
                 }
                 Message::Step { step } => shared.change(|s| *s = step),
                 Message::Changed { changes } => shared.lock().changes += changes,
-                Message::Relay | Message::Snapshot { .. } | Message::Update { .. } => {}
+                Message::Relay | Message::Snapshot { .. } | Message::Update { .. } | Message::Result { .. } => {}
             }
         }
     }
@@ -697,8 +766,26 @@ pub fn step(f: impl FnOnce(&mut Step)) {
 /// Give the operation this process publishes a new title, once it knows what it is doing.
 pub fn retitle(title: String) {
     if let Some(Sink::Publisher(p)) = &*sink() {
-        p.shared.retitle(title);
+        p.shared.amend(|op| op.title = title);
     }
+}
+
+/// From here on the operation of this process changes the machine.
+pub fn committed() {
+    if let Some(Sink::Publisher(p)) = &*sink() {
+        p.shared.amend(|op| op.cancellable = false);
+    }
+}
+
+/// Say how the operation of this process ended, ahead of its end.
+pub fn ended(ending: Ending) {
+    if let Some(Sink::Publisher(p)) = &*sink() {
+        p.shared.amend(|op| op.outcome = Some(ending));
+    }
+}
+
+pub fn has_ended() -> bool {
+    matches!(&*sink(), Some(Sink::Publisher(p)) if p.shared.lock().op.outcome.is_some())
 }
 
 /// Enter `phase`, which has no progress or item yet.
@@ -740,6 +827,9 @@ fn summary(kind: Kind, n: u64) -> String {
         (Kind::Update, 1) => "1 lock entry changed".into(),
         (Kind::Update, n) => format!("{n} lock entries changed"),
         (Kind::Run, _) => "started".into(),
+        (Kind::Upgrade, 0) => "nothing to upgrade".into(),
+        (Kind::Upgrade, 1) => "1 package upgraded".into(),
+        (Kind::Upgrade, n) => format!("{n} packages upgraded"),
         (_, 0) => "no changes".into(),
         (_, 1) => "1 change".into(),
         (_, n) => format!("{n} changes"),

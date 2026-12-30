@@ -627,6 +627,10 @@ pub enum Source {
     Xbps(DistroPkgs),
     Moss(DistroPkgs),
     Zypper(DistroPkgs),
+    /// A package of the AUR, by its package name, built on the host from the locked commit.
+    Aur {
+        name: String,
+    },
     Git {
         url: String,
         #[serde(default = "main")]
@@ -672,12 +676,21 @@ fn opt(name: &Option<String>) -> String {
     name.as_ref().map(|n| format!(":{n}")).unwrap_or_default()
 }
 
-fn flathub() -> String {
+pub(crate) fn flathub() -> String {
     "flathub".into()
 }
 
 fn main() -> String {
     "main".into()
+}
+
+/// Refuses what is no package name to pacman. It becomes part of a URL and an argument of a command.
+pub fn check_aur_name(name: &str) -> anyhow::Result<()> {
+    let known = |c: char| c.is_ascii_alphanumeric() || "@._+-".contains(c);
+    if name.is_empty() || name.starts_with(['-', '.']) || !name.chars().all(known) {
+        anyhow::bail!("`{name}` is not a package name");
+    }
+    Ok(())
 }
 
 impl Source {
@@ -695,6 +708,7 @@ impl Source {
             Source::Xbps(_) => "xbps",
             Source::Moss(_) => "moss",
             Source::Zypper(_) => "zypper",
+            Source::Aur { .. } => "aur",
             Source::Git { .. } => "git",
             Source::Url { .. } => "url",
             Source::Python => "python",
@@ -708,7 +722,11 @@ impl fmt::Display for Source {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let kind = self.kind();
         match self {
-            Source::Aqua { name } | Source::Npm { name } | Source::Cargo { name } | Source::Pypi { name } => {
+            Source::Aqua { name }
+            | Source::Npm { name }
+            | Source::Cargo { name }
+            | Source::Pypi { name }
+            | Source::Aur { name } => {
                 write!(f, "{kind}:{name}")
             }
             Source::Url { url } => write!(f, "{kind}:{url}"),
@@ -716,6 +734,8 @@ impl fmt::Display for Source {
             Source::Github { repo, prerelease, .. } => {
                 write!(f, "{kind}:{repo}{}", if *prerelease { ":prerelease" } else { "" })
             }
+            // Two remotes can have one app at different commits, so the lock keeps them apart.
+            Source::Flatpak { id, remote, .. } if *remote != flathub() => write!(f, "{kind}:{remote}{}", opt(id)),
             Source::Flatpak { id, .. } => write!(f, "{kind}{}", opt(id)),
             Source::Brew { name, cask, tap, .. } => {
                 let tap = tap.as_ref().map(|t| format!(":{t}")).unwrap_or_default();

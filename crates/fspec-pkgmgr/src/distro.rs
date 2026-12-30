@@ -2,16 +2,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use fspec_core::Desired;
 use fspec_core::apply::{Backend, Cx, Op, Phase, Records};
 use fspec_core::facts::Os;
 use fspec_core::journal::{Journal, Undo};
 use fspec_core::resource::{Distro, Repo, Resource};
 use fspec_core::runner::{Cmd, Output};
 use fspec_core::state::Entry;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::family::Family;
-use crate::pkgs::{drift_names, install, live_versions, live_wanted, record_names, recorded_names, remove};
+use crate::pkgs::{drift_names, install_new, live_wanted, present, record_names, recorded_names, remove};
+use crate::removal::{self, Stays};
 use crate::{aurora, pacman, text, zypper};
 
 /// The `packages` list of `fedora(...)`, `arch(...)`, `tumbleweed(...)` and the other classic
@@ -33,7 +35,7 @@ fn family(cx: &Cx) -> Result<Family> {
 }
 
 /// The declared packages, and on CachyOS the ones its repos need: the keyring and mirrorlists.
-fn wanted(d: &Distro) -> Vec<String> {
+pub(crate) fn wanted(d: &Distro) -> Vec<String> {
     let mut names = d.packages.clone();
     if d.distro == "cachyos" {
         let base = fspec_core::cachyos::packages(d.march.as_deref());
@@ -200,6 +202,31 @@ fn distro_adds(ops: &[Op]) -> Result<Vec<String>> {
     Ok(adds)
 }
 
+/// The names a distro change takes out, apart from what [`zypper::held`] keeps.
+fn dropped(fam: Family, op: &Op, stays: &Stays) -> Result<Vec<String>> {
+    let (Some(d), Some(e)) = (&op.desired, &op.current) else { return Ok(vec![]) };
+    let want = wanted(distro(&d.resource)?);
+    // One that is now `!name` goes as that.
+    let negated = |n: &String| fam == Family::Pacman && want.contains(&format!("!{n}"));
+    let gone = recorded(e).into_iter().filter(|n| !want.contains(n) && !n.starts_with('!') && !negated(n)).collect();
+    Ok(stays.leaving(e, gone))
+}
+
+/// What the package manager is to be asked about before `op` takes it out. pacman refuses by itself, and
+/// only [`pacman::replace`] can tell what the names that come in answer for.
+pub(crate) fn leaving(cx: &Cx, fam: Family, op: &Op, stays: &Stays) -> Result<Vec<String>> {
+    let mut gone = dropped(fam, op, stays)?;
+    let Some(d) = op.desired.as_ref().filter(|_| !gone.is_empty()) else { return Ok(gone) };
+    if fam == Family::Pacman && !distro_adds(std::slice::from_ref(op))?.is_empty() {
+        return Ok(vec![]);
+    }
+    if fam == Family::Zypper {
+        let held = zypper::held(cx, &gone, &wanted(distro(&d.resource)?))?;
+        gone.retain(|n| !held.iter().any(|(name, _)| name == n));
+    }
+    Ok(gone)
+}
+
 /// Whether a distro change drops names it had.
 fn drops_names(ops: &[Op]) -> Result<bool> {
     for op in ops.iter().filter(|o| repo(o).is_none()) {
@@ -232,6 +259,12 @@ impl DistroBackend {
             (None, None) => Ok(None),
         }
     }
+}
+
+/// The snapshot the lock pins, when the system has to move to it.
+fn snapshot_ahead<'a>(cx: &'a Cx, rec: &Map<String, Value>) -> Result<Option<&'a str>> {
+    let there = |s: &str| text(rec, REPO_SNAPSHOT).as_deref() == Some(s) && zypper::snapshot_drift(cx, s).is_empty();
+    Ok(zypper::pin(cx)?.filter(|s| !there(s)))
 }
 
 impl Backend for DistroBackend {
@@ -297,6 +330,9 @@ impl Backend for DistroBackend {
         }
         let fam = family(cx)?;
         let mut notes = Vec::new();
+        if cx.upgrade {
+            notes.push("its packages are upgraded".to_string());
+        }
         if fam == Family::Zypper
             && let Some(s) = zypper::pin(cx)?
         {
@@ -338,10 +374,31 @@ impl Backend for DistroBackend {
         aurora::guards(cx)
     }
 
+    /// For the `pkg` packages too, since one transaction of the package manager reaches them all.
+    fn check_removals(&self, cx: &Cx, ops: &[Op], desired: &[Desired], staging: &Path) -> Result<()> {
+        let (Os::Linux, false, Some(fam)) = (cx.facts.os, cx.facts.image, Family::of_distro(&cx.facts.distro)) else {
+            return Ok(());
+        };
+        if let Some(note) = removal::check(cx, fam, ops, desired, staging)? {
+            eprintln!("fspec: {note}");
+        }
+        Ok(())
+    }
+
     /// Takes the btrfs snapshot here because every backend prepares before any commits, so the
     /// snapshot holds the system from before the `pkg` packages and the new kernel. Repo keys
     /// are fetched and checked here too, before anything changes.
     fn prepare(&self, cx: &Cx, ops: &[Op], staging: &Path) -> Result<()> {
+        if cx.undo_installs && family(cx)? == Family::Zypper {
+            for op in ops.iter().filter(|o| o.desired.is_some() && repo(o).is_none()) {
+                if let Some(s) = snapshot_ahead(cx, &op.record())? {
+                    bail!(
+                        "the whole system has to move to snapshot {s} first, which is no change of one app; run \
+                         `fspec apply`, and then this again"
+                    );
+                }
+            }
+        }
         for op in ops.iter().filter(|o| o.desired.is_some()) {
             if let Some(r) = repo(op) {
                 zypper::fetch_key(cx, r)?;
@@ -349,9 +406,27 @@ impl Backend for DistroBackend {
         }
         if aurora::here(cx) {
             aurora::prepare(cx, staging)?;
+        } else if cx.upgrade && family(cx)? == Family::Pacman {
+            pacman::stage(cx)?;
         }
         if ops.iter().all(Op::is_removal) {
             return Ok(());
+        }
+        if cx.undo_installs && family(cx)? == Family::Pacman {
+            for d in ops.iter().filter_map(|o| o.desired.as_ref()).filter(|d| matches!(d.resource, Resource::Distro(_)))
+            {
+                let march = distro(&d.resource)?.march.as_deref();
+                let whole = match aurora::here(cx) {
+                    true => aurora::behind(cx)?,
+                    false => cx.facts.distro == "cachyos" && !pacman::configured(cx, march)?,
+                };
+                if whole {
+                    bail!(
+                        "the whole system has to be upgraded first, which a failed change of one app could not take \
+                         back; run `fspec apply`, and then this again"
+                    );
+                }
+            }
         }
         // A dropped name can be what an add conflicts with (rust-src under rustup), and its removal
         // commits before the adds, which one dry run cannot model. The install reports it then.
@@ -389,8 +464,9 @@ impl Backend for DistroBackend {
     }
 
     /// Repos first, then the snapshot, then the base packages, which may come from either.
-    fn commit(&self, cx: &Cx, ops: &[Op], _staging: &Path, journal: &mut Journal) -> Result<Records> {
+    fn commit(&self, cx: &Cx, ops: &[Op], staging: &Path, journal: &mut Journal) -> Result<Records> {
         let fam = family(cx)?;
+        let stays = Stays::load(staging)?;
         let mut records = Records::new();
         for op in ops.iter().filter(|o| repo(o).is_some()) {
             if let Some(why) = self.commit_repo(cx, op, journal)? {
@@ -406,23 +482,30 @@ impl Backend for DistroBackend {
             let want = &wanted(declared);
             let had = op.current.as_ref().map(recorded).unwrap_or_default();
             let rec = op.record();
+            if cx.upgrade && aurora::here(cx) {
+                pacman::announce(cx, journal)?;
+            }
             let refresh = match aurora::here(cx) {
-                true => aurora::behind(cx)?,
+                true => aurora::behind(cx)? || cx.upgrade,
                 false => declared.distro == "cachyos" && pacman::configure(cx, journal, declared.march.as_deref())?,
             };
             let pinned = match fam {
                 Family::Zypper => zypper::pin(cx)?,
                 _ => None,
             };
-            if let Some(s) = pinned
-                && (text(&rec, REPO_SNAPSHOT).as_deref() != Some(s) || !zypper::snapshot_drift(cx, s).is_empty())
+            if fam == Family::Zypper
+                && let Some(s) = snapshot_ahead(cx, &rec)?
             {
                 zypper::move_to(cx, journal, s, want)?;
+            } else if cx.upgrade && fam == Family::Zypper {
+                zypper::upgrade(cx, journal)?;
             }
-            // One that is now `!name` goes as that.
-            let negated = |n: &String| fam == Family::Pacman && want.contains(&format!("!{n}"));
-            let mut dropped: Vec<String> =
-                had.iter().filter(|n| !want.contains(n) && !n.starts_with('!') && !negated(n)).cloned().collect();
+            // Before any name installs: Arch supports no partial upgrade.
+            let refresh = match cx.upgrade && fam == Family::Pacman && !aurora::here(cx) {
+                true => pacman::upgrade(cx, journal, refresh).map(|()| false)?,
+                false => refresh,
+            };
+            let mut dropped = dropped(fam, op, &stays)?;
             if fam == Family::Zypper && !dropped.is_empty() {
                 for (name, by) in zypper::held(cx, &dropped, want)? {
                     eprintln!("fspec: keeping {name}: removing it would take {by}, which the packages declare");
@@ -431,10 +514,10 @@ impl Backend for DistroBackend {
             }
             // pacman's go with what may replace them, below.
             if fam != Family::Pacman && !dropped.is_empty() {
-                remove(cx, journal, fam, &dropped, &rec)?;
+                remove(cx, journal, fam, &dropped, &rec, &stays)?;
             }
-            // Every declared name not installed, not only the new ones: a removal on another
-            // manager can still take a dependent, and drift on a declared package lands here.
+            // Every declared name not installed, not only the new ones: drift on a declared package
+            // lands here.
             let kept: Vec<String> = want.iter().filter(|n| had.contains(n) && !n.starts_with('!')).cloned().collect();
             let live = if kept.is_empty() { Default::default() } else { live_wanted(cx, fam, &kept)? };
             let mut added: Vec<String> = want
@@ -449,14 +532,14 @@ impl Backend for DistroBackend {
             if fam == Family::Pacman {
                 added.retain(|n| !n.starts_with('!'));
                 let negated: Vec<String> = negative.iter().map(|n| n[1..].to_string()).collect();
-                pacman::replace(cx, journal, &dropped, &negated, &added)?;
+                pacman::replace(cx, journal, &dropped, &negated, &added, &stays)?;
                 // A name Aurora's packages already provide starts no transaction to upgrade with.
                 if refresh && aurora::here(cx) && aurora::targets(cx, &added)?.is_empty() {
                     cx.runner.check(&Family::sync_install(&[]))?;
                 }
             } else if added.is_empty() && !negative.is_empty() {
-                let live = live_versions(cx, fam, &negative.iter().map(|n| n[1..].to_string()).collect::<Vec<_>>())?;
-                added.extend(negative.into_iter().filter(|n| live.contains_key(&n[1..])));
+                let negated: Vec<String> = negative.iter().map(|n| n[1..].to_string()).collect();
+                added.extend(present(cx, fam, &negated)?.iter().map(|n| format!("!{n}")));
             } else {
                 let gone: Vec<String> = negative.into_iter().filter(|n| !added.contains(n)).collect();
                 added.extend(gone);
@@ -464,10 +547,13 @@ impl Backend for DistroBackend {
             if !added.is_empty() {
                 // pacman's went in with its removals.
                 if fam != Family::Pacman {
-                    install(cx, fam, &added, None)?;
+                    install_new(cx, journal, fam, &added)?;
                 }
             } else if refresh && !aurora::here(cx) {
                 cx.runner.check(&Family::sync_install(&[]))?;
+            }
+            if cx.upgrade && aurora::here(cx) {
+                journal.moved()?;
             }
             refresh_esp_sync(cx, journal)?;
             let args = &distro(&d.resource)?.kernel_args;

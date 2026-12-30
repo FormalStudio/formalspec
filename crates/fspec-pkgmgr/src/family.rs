@@ -1,7 +1,10 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use fspec_core::journal::Adds;
 use fspec_core::resource::Source;
-use fspec_core::runner::Cmd;
+use fspec_core::runner::{Cmd, Output};
+
+use crate::removal::Taken;
 
 /// The distro package managers FormalSpec drives. Everything that differs between them is
 /// a command line, so the install, cache and journal logic is shared.
@@ -68,14 +71,22 @@ impl Family {
         pacman(&["-Syu"]).args(names)
     }
 
+    /// pacman's full upgrade from the sync databases as they are.
+    pub fn upgrade() -> Cmd {
+        pacman(&["-Su"])
+    }
+
+    /// zypper installs `names` from `repo`, or updates the ones that are from there.
+    pub fn install_from(repo: &str, names: &[String]) -> Cmd {
+        zypper_install().args(["--from", repo]).args(names)
+    }
+
     /// zypper keeps an installed package's vendor unless the install names the repo, so
     /// `--from` is what moves a package the distro already installed (its ffmpeg, say) over to
-    /// the third-party build.
-    pub fn install_names_from(self, names: &[String], repo: Option<&str>) -> Vec<Cmd> {
-        match (self, repo) {
-            (Family::Zypper, Some(r)) => vec![zypper_install().args(["--from", r]).args(names)],
-            _ => self.install_names(names),
-        }
+    /// the third-party build, and `--oldpackage` what does so when that one is not newer. It would also
+    /// take a package that is from there back to an older build.
+    pub fn move_to(repo: &str, names: &[String]) -> Cmd {
+        zypper_install().args(["--oldpackage", "--from", repo]).args(names)
     }
 
     /// Installs a package file with pacman also over another build of the same version.
@@ -116,6 +127,107 @@ impl Family {
         }
     }
 
+    /// [`Family::remove`] without the packages that nothing needs any more, for the managers that
+    /// take those along by default.
+    pub fn remove_only(self, names: &[String]) -> Option<Cmd> {
+        match self {
+            Family::Dnf => {
+                Some(Cmd::new("dnf").args(["remove", "-y", "--setopt=clean_requirements_on_remove=False"]).args(names))
+            }
+            Family::Zypper => Some(zypper(["remove"]).args(names)),
+            // Only where the machine's configuration asks for it.
+            Family::Apt => Some(apt("remove").args(["-o", "APT::Get::AutomaticRemove=false"]).args(names)),
+            _ => None,
+        }
+    }
+
+    /// `remove`, one of this family's removals, as a run that only says what it would take out.
+    pub fn preview_removal(self, remove: &Cmd) -> Cmd {
+        let mut cmd = remove.clone().env("LC_ALL", "C");
+        match self {
+            Family::Dnf => cmd.args.iter_mut().filter(|a| *a == "-y").for_each(|a| *a = "--assumeno".into()),
+            Family::Pacman => {
+                cmd.args[0].push('p');
+                cmd.args.splice(1..1, ["--print-format".to_string(), "%n".into()]);
+            }
+            Family::Apt => cmd.args.insert(1, "-s".into()),
+            Family::Xbps => cmd.args.insert(0, "-n".into()),
+            // Past the shell that keeps the boot default, which this does not touch.
+            Family::Moss => {
+                let at = cmd.args.iter().position(|a| a == LOADER_CONF).map_or(0, |i| i + 1);
+                cmd = Cmd::new("moss").args(cmd.args.split_off(at)).arg("--dry-run").env("LC_ALL", "C");
+            }
+            Family::Zypper => {
+                let at = cmd.args.iter().position(|a| a == "remove").map_or(0, |i| i + 1);
+                cmd.args.insert(at, "--dry-run".into());
+            }
+        }
+        cmd
+    }
+
+    /// What a [`Family::preview_removal`] says.
+    pub fn previewed_removal(self, out: &Output) -> Taken {
+        let first = |line: &str| line.split_whitespace().next().map(str::to_string);
+        let name = |pkgver: &str| pkgver.rsplit_once('-').map_or(pkgver, |(name, _)| name).to_string();
+        let mut taken = Taken::default();
+        match self {
+            // A table with a heading per reason, and the packages indented by one space. The summary
+            // counts them, so a table cut short is no answer.
+            Family::Dnf => {
+                let rows = out.stdout.lines().skip_while(|l| !l.starts_with("Removing")).take_while(|l| !l.is_empty());
+                let rows = rows.filter_map(|l| l.strip_prefix(' ')).filter(|row| !row.starts_with(' '));
+                taken.gone = rows.filter_map(first).collect();
+                let summary = out.stdout.lines().skip_while(|l| !l.starts_with("Transaction Summary"));
+                let count = summary.filter(|l| l.trim_start().starts_with("Remov"));
+                let count: Option<usize> = count.flat_map(str::split_whitespace).find_map(|w| w.parse().ok());
+                if count != Some(taken.gone.len()) {
+                    taken.gone.clear();
+                }
+            }
+            // `:: removing libjq1 breaks dependency 'libjq.so=1-64' required by jq`
+            Family::Pacman => {
+                let broken = |line: &str| {
+                    let (what, rest) = line.strip_prefix(":: removing ")?.split_once(" breaks dependency ")?;
+                    Some((rest.rsplit_once(" required by ")?.1.trim().to_string(), what.to_string()))
+                };
+                taken.needed = out.stdout.lines().chain(out.stderr.lines()).filter_map(broken).collect();
+                if out.status == 0 {
+                    let names = out.stdout.lines().filter(|l| l.split_whitespace().count() == 1);
+                    taken.gone = names.filter_map(first).collect();
+                }
+            }
+            // `0 upgraded, 0 newly installed, 2 to remove and 0 not upgraded.`, then a line for each.
+            Family::Apt => {
+                taken.gone = out.stdout.lines().filter_map(|l| first(l.strip_prefix("Remv ")?)).collect();
+                let count = out.stdout.lines().find_map(|l| l.split_once(" to remove and ")?.0.rsplit(' ').next());
+                if count.is_some_and(|n| n.parse() != Ok(taken.gone.len())) {
+                    taken.gone.clear();
+                }
+            }
+            // ``libjq1-1.8_1 in transaction breaks installed pkg `jq-1.8_1'``
+            Family::Xbps => {
+                let broken = |line: &str| {
+                    let (what, by) = line.split_once(" in transaction breaks installed pkg ")?;
+                    Some((name(by.trim_matches(['`', '\''])), name(what)))
+                };
+                taken.needed = out.stderr.lines().chain(out.stdout.lines()).filter_map(broken).collect();
+                let gone = out.stdout.lines().filter(|l| l.split_whitespace().nth(1) == Some("remove"));
+                taken.gone = gone.filter_map(|l| Some(first(l)?.rsplit_once('-')?.0.to_string())).collect();
+            }
+            // Columns of a name and its version.
+            Family::Moss => {
+                let list = out.stdout.lines().skip_while(|l| !l.contains("will be removed:")).skip(1);
+                let list = list.skip_while(|l| l.trim().is_empty()).take_while(|l| !l.trim().is_empty());
+                taken.gone = list.flat_map(|l| l.split_whitespace().step_by(2)).map(str::to_string).collect();
+            }
+            Family::Zypper => taken.gone = crate::zypper::removed_by(&out.stdout),
+        }
+        // One package can need another for several reasons.
+        taken.needed.sort();
+        taken.needed.dedup();
+        taken
+    }
+
     pub fn version(self, name: &str) -> Cmd {
         match self {
             // A package provides its own name, so this also answers a capability (`pkgconfig(pam)`,
@@ -127,13 +239,48 @@ impl Family {
             Family::Apt => Cmd::new("dpkg-query").args(["-W", "-f=${Version}"]).arg(name),
             Family::Xbps => Cmd::new("xbps-query").args(["-p", "pkgver"]).arg(name),
             // `moss list installed` prints `name  version-release - summary`, and has no query for
-            // one package. Plain sh, since AerynOS's base has no awk or grep.
+            // one package. Plain sh, since AerynOS's base has no awk or grep. It exits 1 for a
+            // package that is not in the list, and 2 without a list.
             Family::Moss => Cmd::new("sh").args([
                 "-c",
-                r#"moss list installed | { while read -r n v _; do if [ "$n" = "$1" ]; then echo "$v"; exit 0; fi; done; exit 1; }"#,
+                r#"all=$(moss list installed) && [ -n "$all" ] || exit 2; printf '%s\n' "$all" | { while read -r n v _; do if [ "$n" = "$1" ]; then echo "$v"; exit 0; fi; done; exit 1; }"#,
                 "sh",
                 name,
             ]),
+        }
+    }
+
+    /// [`Family::version`] as [`Family::looked_up`] reads it. dpkg still has a version for a removed
+    /// package that left its configuration behind.
+    pub fn lookup(self, name: &str) -> Cmd {
+        let query = match self {
+            Family::Apt => Cmd::new("dpkg-query").args(["-W", r"-f=${Version}\t${db:Status-Status}\n"]).arg(name),
+            _ => self.version(name),
+        };
+        query.env("LC_ALL", "C")
+    }
+
+    /// Whether `name` is installed, by the answer to [`Family::lookup`], or `None` when that says
+    /// neither. rpm says that no package provides a name also when it cannot open its database, and
+    /// `pacman -Q` answers for the package that provides one, which `pacman -R` then does not find.
+    pub fn looked_up(self, name: &str, out: &Output) -> Option<bool> {
+        let said = |what: &str| out.stdout.lines().chain(out.stderr.lines()).any(|l| l.contains(what));
+        let no_file = format!("error: file {name}: No such file");
+        let failed = || out.stderr.lines().any(|l| l.starts_with("error:") && !l.starts_with(&no_file));
+        match (self, out.status) {
+            (_, 0) if out.stdout.trim().is_empty() => None,
+            (Family::Pacman, 0) => Some(out.stdout.split_whitespace().next() == Some(name)),
+            (Family::Apt, 0) => {
+                Some(out.stdout.lines().any(|l| !l.ends_with("\tconfig-files") && !l.ends_with("\tnot-installed")))
+            }
+            (_, 0) => Some(true),
+            (Family::Dnf | Family::Zypper, 1) if !failed() => {
+                (said("no package provides") || said(&no_file)).then_some(false)
+            }
+            (Family::Pacman, 1) => said(&format!("package '{name}' was not found")).then_some(false),
+            (Family::Apt, 1) => said("no packages found matching").then_some(false),
+            (Family::Xbps, 2) | (Family::Moss, 1) => out.stderr.trim().is_empty().then_some(false),
+            _ => None,
         }
     }
 
@@ -178,23 +325,138 @@ impl Family {
     }
 }
 
+impl Family {
+    /// What installing with this family adds and what takes it away again, by the names
+    /// [`Family::previewed`] reads. No removal takes more than it is told to: it fails, or with pacman
+    /// leaves the package, where something else needs it.
+    pub fn adds(self) -> Adds {
+        let (present, cmd) = match self {
+            Family::Dnf | Family::Zypper => {
+                (Cmd::new("rpm").args(["-qa", "--qf", r"%{NAME}.%{ARCH}\n"]), Cmd::new("rpm").arg("-e"))
+            }
+            Family::Pacman => {
+                (Cmd::new("pacman").arg("-Qq"), Cmd::new("pacman").args(["-R", "--unneeded", "--noconfirm"]))
+            }
+            // A removed package that left its configuration behind is listed too, with another status.
+            // apt names one of this architecture without it, dpkg some of them with it.
+            Family::Apt => (
+                Cmd::new("sh").args([
+                    "-c",
+                    r#"arch=$(dpkg --print-architecture)
+dpkg-query -W -f='${binary:Package} ${db:Status-Status}\n' | sed -n "s/ installed$//;T;s/:$arch$//;p""#,
+                ]),
+                Cmd::new("dpkg").arg("--remove"),
+            ),
+            Family::Xbps => (
+                Cmd::new("sh")
+                    .args(["-c", r#"xbps-query -l | while read -r _ pkgver _; do echo "${pkgver%-*}"; done"#]),
+                Cmd::new("xbps-remove").arg("-y"),
+            ),
+            Family::Moss => (
+                Cmd::new("sh").args(["-c", r#"moss list installed | while read -r name _; do echo "$name"; done"#]),
+                self.remove(&[]),
+            ),
+        };
+        Adds { cmd, present, users: None }
+    }
+
+    /// `install`, one of the commands this family installs with, as a run that only says what it would
+    /// do. `None` for one that installs nothing, and for moss, which goes back to a whole state.
+    pub fn preview(self, install: &Cmd) -> Option<Cmd> {
+        let mut cmd = install.clone().env("LC_ALL", "C");
+        let at = |args: &[String], word: &str| args.iter().position(|a| a == word);
+        match self {
+            Family::Dnf => {
+                let yes = at(&cmd.args, "-y")?;
+                cmd.args[yes] = "--assumeno".into();
+            }
+            Family::Pacman => {
+                cmd.args[0].push('p');
+                cmd.args.splice(1..1, ["--print-format".to_string(), "%n".into()]);
+            }
+            Family::Apt => cmd.args.insert(at(&cmd.args, "install")? + 1, "-s".into()),
+            Family::Xbps if install.program == "xbps-install" => cmd.args.insert(0, "-n".into()),
+            Family::Zypper => {
+                cmd.args.insert(at(&cmd.args, "install")? + 1, "--dry-run".into());
+                cmd.args.insert(0, "--xmlout".into());
+            }
+            Family::Xbps | Family::Moss => return None,
+        }
+        Some(cmd)
+    }
+
+    /// The names a [`Family::preview`] says would come in.
+    pub fn previewed(self, stdout: &str) -> Vec<String> {
+        let words = |line: &str, n: usize| line.split_whitespace().nth(n).map(str::to_string);
+        match self {
+            Family::Pacman => stdout.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
+            Family::Apt => stdout.lines().filter_map(|l| l.strip_prefix("Inst ")).filter_map(|l| words(l, 0)).collect(),
+            Family::Xbps => stdout
+                .lines()
+                .filter(|l| words(l, 1).as_deref() == Some("install"))
+                .filter_map(|l| Some(words(l, 0)?.rsplit_once('-')?.0.to_string()))
+                .collect(),
+            // A table with a heading per kind of change, and the packages indented by one space.
+            Family::Dnf => {
+                let mut incoming = false;
+                let mut names = vec![];
+                for line in stdout.lines() {
+                    match line.strip_prefix(' ') {
+                        None => incoming = line.starts_with("Installing"),
+                        Some(row) if incoming && !row.starts_with(' ') => {
+                            names.extend(words(row, 0).zip(words(row, 1)).map(|(name, arch)| format!("{name}.{arch}")));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                names
+            }
+            Family::Zypper => {
+                let section = stdout.split_once("<to-install>").and_then(|(_, rest)| rest.split_once("</to-install>"));
+                solvables(section.map(|(s, _)| s).unwrap_or_default())
+                    .filter_map(|tag| Some(format!("{}.{}", attribute(tag, "name")?, attribute(tag, "arch")?)))
+                    .collect()
+            }
+            Family::Moss => vec![],
+        }
+    }
+}
+
+/// The attributes of each package in what zypper prints with `--xmlout`.
+pub(crate) fn solvables(xml: &str) -> impl Iterator<Item = &str> {
+    let tags = xml.split("<solvable").skip(1).filter_map(|s| s.split_once('>')).map(|(tag, _)| tag);
+    tags.filter(|tag| attribute(tag, "type") == Some("package"))
+}
+
+pub(crate) fn attribute<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
+    let (_, rest) = tag.split_once(&format!(" {key}=\""))?;
+    Some(rest.split_once('"')?.0)
+}
+
 /// Where moss's boot sync rewrites the default entry on the shared layout.
 pub(crate) const LOADER_CONF: &str = "/efi/loader/loader.conf";
+
+pub(crate) struct RestorePoint {
+    pub cmd: Cmd,
+    pub current: PathBuf,
+    pub id: String,
+}
 
 fn moss(args: impl IntoIterator<Item = String>) -> Cmd {
     fspec_core::moss::moss(LOADER_CONF, args)
 }
 
 impl Family {
-    /// The command that puts the packages back as they were before the next change, when the
-    /// manager keeps whole-system states: moss records one per transaction in `/usr/.stateID`.
-    pub fn restore_point(self, root: &Path) -> Option<Cmd> {
+    /// Where the manager keeps whole-system states, what goes back to the present one: moss records
+    /// one per transaction in `/usr/.stateID`.
+    pub fn restore_point(self, root: &Path) -> Option<RestorePoint> {
         if self != Family::Moss {
             return None;
         }
-        let id = std::fs::read_to_string(root.join("usr/.stateID")).ok()?;
-        let id: u64 = id.trim().parse().ok()?;
-        Some(moss(["-y".into(), "state".into(), "activate".into(), id.to_string()]))
+        let current = root.join("usr/.stateID");
+        let id: u64 = std::fs::read_to_string(&current).ok()?.trim().parse().ok()?;
+        let cmd = moss(["-y".into(), "state".into(), "activate".into(), id.to_string()]);
+        Some(RestorePoint { cmd, current, id: id.to_string() })
     }
 }
 

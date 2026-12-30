@@ -1,7 +1,7 @@
 //! Install, cache, journal and drift logic shared by the four distro package backends and
 //! the base packages of a classic distro.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -18,7 +18,9 @@ use fspec_core::state::Entry;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::family::Family;
+use crate::family::{Family, RestorePoint};
+use crate::publication::Publication;
+use crate::removal::{self, Stays};
 use crate::{aurora, locked, pkg, text};
 
 /// A locked package file: where it comes from and the file name it is cached under.
@@ -37,17 +39,19 @@ struct Want {
     cached: Option<Cached>,
     /// The `repo(...)` alias the names install from.
     repo: Option<String>,
+    /// Those of the names that are to come from [`Want::repo`] whatever build is installed.
+    moves: Vec<String>,
 }
 
 /// In the record of a package that is installed from a published file.
-const PUBLISHED: &str = "published";
+pub(crate) const PUBLISHED: &str = "published";
 
 /// Whether the package file comes from `pacman(file = ...)`, not from a repo of the distro.
-fn is_published(p: &Pkg) -> bool {
+pub(crate) fn is_published(p: &Pkg) -> bool {
     matches!(&p.source, Source::Pacman(DistroPkgs { file: Some(_), .. }))
 }
 
-fn names(fam: Family, p: &Pkg) -> Result<Vec<String>> {
+pub(crate) fn names(fam: Family, p: &Pkg) -> Result<Vec<String>> {
     let (Source::Dnf(d) | Source::Pacman(d) | Source::Apt(d) | Source::Xbps(d) | Source::Moss(d) | Source::Zypper(d)) =
         &p.source
     else {
@@ -93,11 +97,12 @@ fn want(fam: Family, cx: &Cx, p: &Pkg) -> Result<Want> {
             cx.facts.platform()
         );
     }
-    Ok(Want { names, cached, repo: from_repo(p).map(str::to_string) })
+    let repo = from_repo(p).map(str::to_string);
+    Ok(Want { moves: vec![], names, cached, repo })
 }
 
 /// The start of a hash, as part of a file name.
-fn hash_id(hash: &str) -> String {
+pub(crate) fn hash_id(hash: &str) -> String {
     hash.trim_start_matches("sha256-").chars().filter(char::is_ascii_alphanumeric).take(16).collect()
 }
 
@@ -169,7 +174,7 @@ pub(crate) fn record_names(cx: &Cx, fam: Family, names: &[String]) -> Result<Map
     Ok(names_record(names, &live_wanted(cx, fam, names)?))
 }
 
-fn names_record(names: &[String], live: &BTreeMap<String, String>) -> Map<String, Value> {
+pub(crate) fn names_record(names: &[String], live: &BTreeMap<String, String>) -> Map<String, Value> {
     let versions: Map<String, Value> = names
         .iter()
         .filter_map(|n| live.get(n).filter(|v| !v.is_empty()).map(|v| (n.clone(), v.clone().into())))
@@ -193,7 +198,7 @@ fn queried(names: &[String]) -> Vec<String> {
     names.iter().map(|n| n.strip_prefix('!').unwrap_or(n).to_string()).collect()
 }
 
-fn names_drift(names: &[String], rec: &Map<String, Value>, live: &BTreeMap<String, String>) -> Vec<String> {
+pub(crate) fn names_drift(names: &[String], rec: &Map<String, Value>, live: &BTreeMap<String, String>) -> Vec<String> {
     let mut notes = Vec::new();
     let versions = rec.get("versions").and_then(Value::as_object);
     for n in names {
@@ -275,29 +280,22 @@ fn journal_all(journal: &mut Journal, cmds: Vec<Cmd>) -> Result<()> {
     cmds.into_iter().rev().try_for_each(|cmd| journal.record(Undo::Run { cmd }))
 }
 
-/// Journal what undoes the next change: the manager's own state from before it when it keeps
-/// one, `cmds` otherwise.
-fn journal_undo(cx: &Cx, journal: &mut Journal, fam: Family, cmds: impl FnOnce() -> Vec<Cmd>) -> Result<()> {
-    match fam.restore_point(&cx.paths.system("/")) {
-        Some(cmd) => journal.record(Undo::Run { cmd }),
-        None => journal_all(journal, cmds()),
-    }
+/// Runs `cmds` on a manager that keeps whole-system states, with the present one journaled as the way
+/// back. `None` on every other manager.
+fn on_state(cx: &Cx, journal: &mut Journal, fam: Family, cmds: &[Cmd]) -> Option<Result<()>> {
+    let RestorePoint { cmd, current, id } = fam.restore_point(&cx.paths.system("/"))?;
+    Some(journal.activating(cmd, &current, id, || run_all(cx, cmds)))
 }
 
 /// Whether installs by name refresh the package databases first: on CachyOS, whose repos move
 /// daily and whose `pacman.conf` fspec writes, and on Aurora, whose kernel, boot chain and Mesa
-/// only work at the versions its repo ships together.
+/// only work at the versions its repo ships together. That upgrades the whole system, which nothing
+/// takes back, so a change that has to be undone when it fails installs from the databases as they are.
 pub(crate) fn syncs(cx: &Cx, fam: Family) -> bool {
-    fam == Family::Pacman && (cx.facts.distro == "cachyos" || aurora::here(cx))
+    fam == Family::Pacman && !cx.undo_installs && (cx.facts.distro == "cachyos" || aurora::here(cx))
 }
 
-pub(crate) fn install_cmds(
-    cx: &Cx,
-    fam: Family,
-    names: &[String],
-    cached: Option<&Cached>,
-    repo: Option<&str>,
-) -> Result<Vec<Cmd>> {
+pub(crate) fn install_cmds(cx: &Cx, fam: Family, names: &[String], cached: Option<&Cached>) -> Result<Vec<Cmd>> {
     Ok(match cached {
         Some(c) if c.published => {
             // What the file depends on comes from the repos, by databases that have to be fresh.
@@ -307,78 +305,230 @@ pub(crate) fn install_cmds(
         Some(c) => fam.install_file(&cache_dir(cx).join(&c.file), names),
         None if aurora::here(cx) && fam == Family::Pacman => match aurora::targets(cx, names)? {
             none if none.is_empty() => vec![],
-            names => vec![Family::sync_install(&names)],
+            names if syncs(cx, fam) => vec![Family::sync_install(&names)],
+            names => fam.install_names(&names),
         },
         None if syncs(cx, fam) => vec![Family::sync_install(names)],
-        None => fam.install_names_from(names, repo),
+        None => fam.install_names(names),
     })
 }
 
 /// What puts removed packages back by name.
 pub(crate) fn reinstall_cmds(cx: &Cx, fam: Family, names: &[String]) -> Vec<Cmd> {
-    match aurora::here(cx) && fam == Family::Pacman {
+    match aurora::here(cx) && syncs(cx, fam) {
         true => vec![Family::sync_install(names)],
         false => fam.install_names(names),
     }
 }
 
-/// Install `names` (from `cached` when set). A `!name`, zypper's syntax, removes that package in
-/// the same transaction, for one that conflicts with a wanted one. No undo is journaled: a failed
-/// apply keeps what it installed, writes no state, and the next apply finds those packages already
-/// there. Undoing would mean removing every new package, which for a first apply is thousands, and
-/// reinstalling a `!name` the wanted set conflicts with fails anyway.
-pub(crate) fn install(cx: &Cx, fam: Family, names: &[String], cached: Option<&Cached>) -> Result<()> {
-    run_all(cx, &install_cmds(cx, fam, names, cached, None)?)
+/// Runs the installs `cmds`. When a failed apply has to take away again what they add
+/// ([`Cx::undo_installs`]), the manager is asked for that first, and the answer journaled.
+///
+/// Any other failed apply keeps what it installed, writes no state, and the next one finds those
+/// packages already there: taking them away would mean every new package, thousands for a first apply.
+pub(crate) fn run_new(cx: &Cx, journal: &mut Journal, fam: Family, cmds: &[Cmd]) -> Result<()> {
+    if !cx.undo_installs {
+        return run_all(cx, cmds);
+    }
+    if let Some(done) = on_state(cx, journal, fam, cmds) {
+        return done;
+    }
+    run_announced(cx, journal, fam, cmds, &mut BTreeSet::new())
 }
 
-fn install_want(cx: &Cx, fam: Family, w: &Want) -> Result<()> {
-    run_all(cx, &install_cmds(cx, fam, &w.names, w.cached.as_ref(), w.repo.as_deref())?)
+/// [`run_new`] that asks in either case, and puts the names that were not there before in
+/// `announced` ahead of the install they come with.
+pub(crate) fn run_announced(
+    cx: &Cx,
+    journal: &mut Journal,
+    fam: Family,
+    cmds: &[Cmd],
+    announced: &mut BTreeSet<String>,
+) -> Result<()> {
+    for cmd in cmds {
+        let run = || run_all(cx, std::slice::from_ref(cmd));
+        let Some(preview) = fam.preview(cmd) else {
+            if fam == Family::Moss {
+                bail!("moss names no state of the system to go back to, so nothing was installed");
+            }
+            run()?;
+            continue;
+        };
+        // dnf exits 1 for having been told no.
+        let ok: &[i32] = if fam == Family::Dnf { &[0, 1] } else { &[0] };
+        let mut planned = fam.previewed(&cx.runner.check_ok(&preview, ok)?.stdout);
+        let present = cx.runner.check(&fam.adds().present)?.stdout;
+        planned.retain(|n| !present.lines().any(|l| l == n));
+        announced.extend(planned.iter().cloned());
+        if !cx.undo_installs {
+            run()?;
+            continue;
+        }
+        if aurora::here(cx) {
+            // See `aurora::removable`.
+            let ours = Publication::load(cx)?;
+            planned.retain(|n| !ours.has(n));
+        }
+        journal.adding(cx.runner, fam.adds(), planned, run)?;
+    }
+    Ok(())
 }
 
-/// Installing over an existing package can only be reversed when the previous file is cached.
-fn upgrade(cx: &Cx, journal: &mut Journal, fam: Family, w: &Want, rec: &Map<String, Value>) -> Result<()> {
-    journal_undo(cx, journal, fam, || match cached_file(cx, rec) {
-        Some(prev) if w.cached.as_ref().is_some_and(|c| c.published) => vec![Family::replace_file(&prev)],
-        Some(prev) => fam.install_file(&prev, &w.names),
-        None => Vec::new(),
-    })?;
-    install_want(cx, fam, w)
+/// Installs `names`. A `!name`, zypper's syntax, removes that package in the same transaction, for one
+/// that conflicts with a wanted one.
+pub(crate) fn install_new(cx: &Cx, journal: &mut Journal, fam: Family, names: &[String]) -> Result<()> {
+    if cx.undo_installs && fam == Family::Zypper {
+        let mut gone: Vec<String> = Vec::new();
+        for name in names.iter().filter_map(|n| n.strip_prefix('!')) {
+            let ask = Cmd::new("rpm").args(["-q", "--whatprovides", "--qf", r"%{NAME}\n", name]);
+            let out = cx.runner.run(&ask)?;
+            gone.extend(out.stdout.lines().filter(|_| out.status == 0).map(str::to_string));
+        }
+        if !gone.is_empty() {
+            let present = Cmd::new("rpm").args(["-qa", "--qf", r"%{NAME}\n"]);
+            for cmd in fam.install_names(&[]) {
+                journal.record(Undo::RunMissing {
+                    cmd,
+                    names: gone.clone(),
+                    present: present.clone(),
+                    unless: vec![],
+                })?;
+            }
+        }
+    }
+    run_new(cx, journal, fam, &install_cmds(cx, fam, names, None)?)
 }
 
-/// Remove `names`, journaling the install that puts them back: the cached file when the record
-/// names one that is still around, the names otherwise, and nothing for a published file that left
-/// the cache, whose name no repo has. A name no longer installed (uninstalled
-/// by hand, or taken as a dependency by an earlier removal in this apply) is skipped: the
-/// package manager would fail the apply on it, and the journaled install would bring it back on
-/// rollback.
+fn want_cmds(cx: &Cx, fam: Family, w: &Want) -> Result<Vec<Cmd>> {
+    let Some(repo) = w.repo.as_deref().filter(|_| w.cached.is_none()) else {
+        return install_cmds(cx, fam, &w.names, w.cached.as_ref());
+    };
+    let (moves, rest): (Vec<String>, Vec<String>) = w.names.iter().cloned().partition(|n| w.moves.contains(n));
+    let moves = (!moves.is_empty()).then(|| Family::move_to(repo, &moves));
+    Ok(moves.into_iter().chain((!rest.is_empty()).then(|| Family::install_from(repo, &rest))).collect())
+}
+
+/// Those of `names` that `repo` has not installed for `entry` before, or that another repo's build
+/// replaced since. The others stay at the build they have when the repo went back to an older one.
+fn moves(cx: &Cx, repo: &str, names: &[String], entry: Option<&Entry>) -> Result<Vec<String>> {
+    let had = match entry {
+        Some(e) if from_repo(pkg(&e.resource)?) == Some(repo) => entry_names(Family::Zypper, e)?,
+        _ => vec![],
+    };
+    let (mut had, mut moves): (Vec<String>, Vec<String>) = names.iter().cloned().partition(|n| had.contains(n));
+    had.retain(|n| !n.starts_with('!'));
+    if !had.is_empty() {
+        moves.extend(crate::zypper::from_another_repo(cx, repo, &had)?);
+    }
+    Ok(moves)
+}
+
+fn install_want(cx: &Cx, journal: &mut Journal, fam: Family, w: &Want) -> Result<()> {
+    run_new(cx, journal, fam, &want_cmds(cx, fam, w)?)
+}
+
+/// Whether the system moved ahead of the packages, all of it, and stays there when the apply fails:
+/// an old package file put back would then be the one part that is behind.
+pub(crate) fn moved_on(cx: &Cx, fam: Family) -> bool {
+    cx.upgrade && fam == Family::Pacman
+}
+
+/// Installing over the packages `had` can only be reversed when the previous file is cached.
+fn upgrade(
+    cx: &Cx,
+    journal: &mut Journal,
+    fam: Family,
+    w: &Want,
+    had: &[String],
+    rec: &Map<String, Value>,
+) -> Result<()> {
+    let cmds = want_cmds(cx, fam, w)?;
+    if let Some(done) = on_state(cx, journal, fam, &cmds) {
+        return done;
+    }
+    if !moved_on(cx, fam) {
+        let undo = match cached_file(cx, rec) {
+            Some(prev) if w.cached.as_ref().is_some_and(|c| c.published) => vec![Family::replace_file(&prev)],
+            Some(prev) => fam.install_file(&prev, had),
+            None => vec![],
+        };
+        journal_all(journal, undo)?;
+    }
+    run_new(cx, journal, fam, &cmds)
+}
+
+/// The packages a rollback could not put back as they were, by name.
+pub(crate) fn stale(cx: &Cx) -> PathBuf {
+    cx.state_dir().join("stale-packages")
+}
+
+/// Those of `names` that are installed. One that is not (uninstalled by hand, or taken as a dependency
+/// by an earlier removal in this apply) is not to be removed: the package manager would fail the apply
+/// on it, and the journaled install would bring it back on rollback. An answer that says neither is an
+/// error: what cannot be looked up is not removed, nor taken for gone.
+pub(crate) fn present(cx: &Cx, fam: Family, names: &[String]) -> Result<Vec<String>> {
+    let mut installed = Vec::new();
+    for name in names {
+        let out = cx.runner.run(&fam.lookup(name))?;
+        let there = match fam.looked_up(name, &out) {
+            None if cx.runner.only_logs() => out.status == 0,
+            None => {
+                let said = [out.stderr.trim(), out.stdout.trim()].into_iter().find(|s| !s.is_empty());
+                let said = said.unwrap_or("it says nothing");
+                bail!("{} does not say whether {name} is installed, so nothing was removed: {said}", fam.label())
+            }
+            Some(there) => there,
+        };
+        if there {
+            installed.push(name.clone());
+        }
+    }
+    Ok(installed)
+}
+
+/// Remove the [`present`] ones of `names`, journaling the install that puts them back: the cached file
+/// when the record names one that is still around, the names otherwise. A published file that left the
+/// cache has a name no repo knows, so that package waits for the next apply.
 pub(crate) fn remove(
     cx: &Cx,
     journal: &mut Journal,
     fam: Family,
     names: &[String],
     rec: &Map<String, Value>,
+    stays: &Stays,
 ) -> Result<()> {
-    let mut installed = Vec::new();
-    for name in names {
-        let out = cx.runner.run(&fam.version(name))?;
-        // `pacman -Q` answers for the package that provides a name, which `pacman -R` then
-        // does not find.
-        let other = fam == Family::Pacman && out.stdout.split_whitespace().next().is_some_and(|p| p != name);
-        if out.status != 0 || other {
-            continue;
-        }
-        installed.push(name.clone());
-    }
-    let installed = aurora::removable(cx, installed)?;
+    let installed = aurora::removable(cx, present(cx, fam, names)?)?;
     if installed.is_empty() {
         return Ok(());
     }
-    journal_undo(cx, journal, fam, || match cached_file(cx, rec) {
-        Some(path) => fam.install_file(&path, &installed),
-        None if rec.contains_key(PUBLISHED) => Vec::new(),
-        None => reinstall_cmds(cx, fam, &installed),
-    })?;
-    run_all(cx, &[fam.remove(&installed)])
+    // What was settled ahead of the apply can have changed with it, by a configuration file of the
+    // package manager for one.
+    let gone = removal::confirmed(cx, fam, &installed, fam.remove(&installed), stays)?.0;
+    if let Some(done) = on_state(cx, journal, fam, std::slice::from_ref(&gone)) {
+        return done;
+    }
+    let cached = cached_file(cx, rec);
+    if rec.contains_key(PUBLISHED) {
+        let cmd = cached.map(|file| Family::replace_file(&file));
+        journal.record(Undo::Remake { cmd, names: installed, stale: stale(cx) })?;
+    } else {
+        let undo = match cached.filter(|_| !moved_on(cx, fam)) {
+            Some(path) => fam.install_file(&path, &installed),
+            None => reinstall_cmds(cx, fam, &installed),
+        };
+        journal_all(journal, undo)?;
+    }
+    run_all(cx, &[gone])
+}
+
+/// The names `op` takes out: all of them, or the ones a change of the package leaves out.
+pub(crate) fn leaving(fam: Family, op: &Op, stays: &Stays) -> Result<Vec<String>> {
+    let Some(e) = &op.current else { return Ok(vec![]) };
+    let had = entry_names(fam, e)?;
+    match &op.desired {
+        Some(d) if names(fam, pkg(&d.resource)?)? == had => Ok(vec![]),
+        _ => Ok(stays.leaving(e, had)),
+    }
 }
 
 fn entry_names(fam: Family, e: &Entry) -> Result<Vec<String>> {
@@ -468,6 +618,7 @@ impl PkgEngine {
         if aurora::here(cx) {
             aurora::prepare(cx, staging)?;
         }
+        self.check_pins(cx, ops.iter().filter_map(|op| op.desired.as_ref()).map(|d| &d.resource))?;
         if self.0 == Family::Zypper
             && !fresh.is_empty()
             && let Ok(distro) = fs::read_to_string(crate::zypper::staged_adds(staging))
@@ -477,6 +628,41 @@ impl PkgEngine {
             crate::zypper::check_solvable(cx, &names)?;
         }
         Ok(())
+    }
+
+    pub fn prepare_untouched(&self, cx: &Cx, entries: &[Entry]) -> Result<()> {
+        self.check_pins(cx, entries.iter().map(|e| &e.resource))
+    }
+
+    fn check_pins<'r>(&self, cx: &Cx, packages: impl Iterator<Item = &'r Resource>) -> Result<()> {
+        if !cx.upgrade || self.0 != Family::Pacman || aurora::here(cx) {
+            return Ok(());
+        }
+        let pins = packages.map(|r| pin(cx, pkg(r)?)).filter_map(Result::transpose).collect::<Result<_>>()?;
+        crate::pacman::check_pins(cx, &pins)
+    }
+
+    /// What an upgrade moved is at its new version from here on: without that in the record, the
+    /// next apply would take it for drift.
+    pub fn refresh(&self, cx: &Cx, entries: &[Entry]) -> Result<Records> {
+        let mut records = Records::new();
+        if !cx.upgrade {
+            return Ok(records);
+        }
+        let names = entries.iter().map(|e| entry_names(self.0, e)).collect::<Result<Vec<_>>>()?;
+        let live = live_wanted(cx, self.0, &names.concat())?;
+        for (e, names) in entries.iter().zip(&names) {
+            let p = pkg(&e.resource)?;
+            check_landed(cx, self.0, p, &live)?;
+            let now = names_record(names, &live).remove("versions");
+            if now.is_none() || now.as_ref() == e.record.get("versions") || is_published(p) {
+                continue;
+            }
+            let mut record = e.record.clone();
+            record.extend(now.map(|v| ("versions".to_string(), v)));
+            records.insert(e.resource.key(), record);
+        }
+        Ok(records)
     }
 
     /// A removal opens too: what undoes it is an install.
@@ -500,8 +686,9 @@ impl PkgEngine {
     /// New packages installed by name go in one transaction, which on zypper or dnf saves a
     /// solver run and a repo load per package. When that transaction fails they are installed
     /// one at a time, so the ones that can land do and the error names the one that cannot.
-    pub fn commit(&self, cx: &Cx, ops: &[Op], journal: &mut Journal) -> Result<Records> {
+    pub fn commit(&self, cx: &Cx, ops: &[Op], staging: &Path, journal: &mut Journal) -> Result<Records> {
         let fam = self.0;
+        let stays = Stays::load(staging)?;
         if fam == Family::Zypper && ops.iter().any(|o| o.desired.is_some()) {
             crate::zypper::refresh(cx)?;
         }
@@ -514,8 +701,8 @@ impl PkgEngine {
                 None => None,
             };
             let Some(d) = &op.desired else {
-                if let Some((n, rec)) = had {
-                    remove(cx, journal, fam, &n, &rec)?;
+                if let Some((_, rec)) = had {
+                    remove(cx, journal, fam, &leaving(fam, op, &stays)?, &rec, &stays)?;
                 }
                 continue;
             };
@@ -526,17 +713,24 @@ impl PkgEngine {
                 records.insert(op.key.clone(), fspec_core::apply::deferred(format!("repo:{alias} is deferred")));
                 continue;
             }
-            let w = want(fam, cx, p)?;
+            let mut w = want(fam, cx, p)?;
+            if let Some(repo) = &w.repo {
+                w.moves = moves(cx, repo, &w.names, op.current.as_ref())?;
+            }
             match had {
                 None if w.cached.is_none() && w.repo.is_none() => {
                     fresh.push((op, w));
                     continue;
                 }
-                None => install_want(cx, fam, &w)?,
-                Some((n, rec)) if n == w.names => upgrade(cx, journal, fam, &w, &rec)?,
+                None => install_want(cx, journal, fam, &w)?,
                 Some((n, rec)) => {
-                    remove(cx, journal, fam, &n, &rec)?;
-                    install_want(cx, fam, &w)?;
+                    let gone = leaving(fam, op, &stays)?;
+                    remove(cx, journal, fam, &gone, &rec, &stays)?;
+                    let rest: Vec<String> = n.into_iter().filter(|n| !gone.contains(n)).collect();
+                    match rest.is_empty() {
+                        true => install_want(cx, journal, fam, &w)?,
+                        false => upgrade(cx, journal, fam, &w, &rest, &rec)?,
+                    }
                 }
             }
             done.push((op, w));
@@ -545,14 +739,14 @@ impl PkgEngine {
             let all: Vec<String> = fresh.iter().flat_map(|(_, w)| w.names.clone()).collect();
             let batch = match fresh.len() {
                 1 => false,
-                _ => match install(cx, fam, &all, None) {
+                _ => match install_new(cx, journal, fam, &all) {
                     Err(e) if e.is::<aurora::BootFailure>() => return Err(e),
                     done => done.is_ok(),
                 },
             };
             if !batch {
                 for (_, w) in &fresh {
-                    install(cx, fam, &w.names, None)?;
+                    install_new(cx, journal, fam, &w.names)?;
                 }
             }
             done.extend(fresh);
@@ -560,6 +754,9 @@ impl PkgEngine {
         let all: Vec<String> = done.iter().flat_map(|(_, w)| w.names.clone()).collect();
         let live = live_wanted(cx, fam, &all)?;
         for (op, w) in done {
+            if let Some(d) = op.desired.as_ref().filter(|_| cx.upgrade) {
+                check_landed(cx, fam, pkg(&d.resource)?, &live)?;
+            }
             let mut rec = names_record(&w.names, &live);
             if let Some(c) = &w.cached {
                 rec.insert("file".into(), c.file.clone().into());
@@ -573,8 +770,32 @@ impl PkgEngine {
     }
 }
 
+/// The repo package `p` locks by its file, and the version of that.
+fn pin(cx: &Cx, p: &Pkg) -> Result<Option<(String, String)>> {
+    let w = want(Family::Pacman, cx, p)?;
+    if w.cached.is_none_or(|c| c.published) {
+        return Ok(None);
+    }
+    let version = locked(cx, p)?.and_then(|l| l.version.clone());
+    Ok(version.and_then(|version| Some((w.names.first()?.clone(), version))))
+}
+
+/// Fails when an upgrade left `p` at another version than the lock has, which is then not to be
+/// taken for what the machine runs.
+fn check_landed(cx: &Cx, fam: Family, p: &Pkg, live: &BTreeMap<String, String>) -> Result<()> {
+    if fam != Family::Pacman {
+        return Ok(());
+    }
+    let Some((name, version)) = pin(cx, p)? else { return Ok(()) };
+    match live.get(&name) {
+        Some(now) if now.is_empty() || *now == version => Ok(()),
+        Some(now) => bail!("the upgrade left {name} at {now}, and fspec.lock pins {version}"),
+        None => bail!("the upgrade took {name} away, and fspec.lock pins {version}"),
+    }
+}
+
 /// The `repo(...)` a distro package says it comes from.
-fn from_repo(p: &Pkg) -> Option<&str> {
+pub(crate) fn from_repo(p: &Pkg) -> Option<&str> {
     match &p.source {
         Source::Zypper(d) | Source::Dnf(d) | Source::Pacman(d) | Source::Apt(d) | Source::Xbps(d) | Source::Moss(d) => {
             d.repo.as_deref()
@@ -645,8 +866,16 @@ macro_rules! family_backend {
                 PkgEngine($fam).open(cx, ops, journal)
             }
 
-            fn commit(&self, cx: &Cx, ops: &[Op], _staging: &Path, journal: &mut Journal) -> Result<Records> {
-                PkgEngine($fam).commit(cx, ops, journal)
+            fn commit(&self, cx: &Cx, ops: &[Op], staging: &Path, journal: &mut Journal) -> Result<Records> {
+                PkgEngine($fam).commit(cx, ops, staging, journal)
+            }
+
+            fn prepare_untouched(&self, cx: &Cx, entries: &[Entry]) -> Result<()> {
+                PkgEngine($fam).prepare_untouched(cx, entries)
+            }
+
+            fn refresh(&self, cx: &Cx, entries: &[Entry], _journal: &mut Journal) -> Result<Records> {
+                PkgEngine($fam).refresh(cx, entries)
             }
         }
     };

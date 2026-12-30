@@ -11,6 +11,7 @@ base64.workspace = true
 fspec-core.workspace = true
 fspec-store.workspace = true
 fspec-switch.workspace = true
+libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

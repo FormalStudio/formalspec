@@ -1,10 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+
+use crate::resource::{Host, Resource, Source, flathub};
 
 /// `fspec.lock`: every version FormalSpec installs, written by `fspec update` and committed.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -146,7 +148,29 @@ pub struct Artifact {
     /// declared url is x86_64.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parts: BTreeMap<String, Artifact>,
+    /// For aur packages: every build, in order, what the package needs from the AUR first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aur: Vec<LockedAur>,
 }
+
+/// One package base of the AUR at one commit.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct LockedAur {
+    pub base: String,
+    pub names: Vec<String>,
+    pub version: String,
+    /// The commit of the base's git repository.
+    pub rev: String,
+    /// `sha256-<base64>` over every file of that commit. The build runs on these files and no others.
+    pub hash: String,
+    /// What the build and the packages need from the distribution's own repos.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<String>,
+}
+
+/// The artifact key of a `cachyos()` host's AUR packages: its repos have packages Arch's lack, so
+/// other ones have to come from the AUR.
+pub const CACHYOS: &str = "cachyos";
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct LockedSystem {
@@ -180,6 +204,13 @@ impl LockedPkg {
     }
 }
 
+impl LockedPkg {
+    pub fn aur(&self, facts: &crate::Facts) -> Option<&[LockedAur]> {
+        let key = if facts.distro == CACHYOS { CACHYOS.to_string() } else { facts.platform() };
+        self.artifacts.get(&key).map(|a| a.aur.as_slice()).filter(|a| !a.is_empty())
+    }
+}
+
 impl Lock {
     /// A missing lock is empty; `plan` then reports packages that need `fspec update`.
     pub fn load(path: &Path) -> Result<Lock> {
@@ -210,7 +241,7 @@ impl Lock {
     /// where `new` has it, removed where it does not.
     fn take_changes(&mut self, base: &Lock, new: &Lock) {
         let pkg_key = |p: &LockedPkg| (p.name.clone(), p.source.clone());
-        for key in base.pkg.iter().chain(&new.pkg).map(pkg_key).collect::<std::collections::BTreeSet<_>>() {
+        for key in base.pkg.iter().chain(&new.pkg).map(pkg_key).collect::<BTreeSet<_>>() {
             let find = |l: &Lock| l.pkg(&key.0, &key.1).cloned();
             match (find(base), find(new)) {
                 (was, now) if was == now => {}
@@ -219,7 +250,7 @@ impl Lock {
             }
         }
         let native_key = |n: &LockedNative| (n.kind.clone(), n.name.clone());
-        for key in base.native.iter().chain(&new.native).map(native_key).collect::<std::collections::BTreeSet<_>>() {
+        for key in base.native.iter().chain(&new.native).map(native_key).collect::<BTreeSet<_>>() {
             let find = |l: &Lock| l.native(&key.0, &key.1).cloned();
             match (find(base), find(new)) {
                 (was, now) if was == now => {}
@@ -235,6 +266,30 @@ impl Lock {
         take_map(&mut self.aurora, &base.aurora, &new.aurora);
         take_map(&mut self.image, &base.image, &new.image);
         take_map(&mut self.loads, &base.loads, &new.loads);
+    }
+
+    /// Moves the commit of a Flatpak from another remote than Flathub to the key that names the
+    /// remote. An fspec before engine 30 wrote the app id alone, which is Flathub's key now, so an
+    /// entry stays where it is while `hosts` have that app from Flathub or from several others.
+    pub fn name_flatpak_remotes(&mut self, hosts: &[Host]) {
+        let mut keys: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        for r in hosts.iter().flat_map(Host::declared) {
+            let Resource::Pkg(p) = r else { continue };
+            let Source::Flatpak { id, .. } = &p.source else { continue };
+            let bare = Source::Flatpak { id: id.clone(), remote: flathub(), repo: None }.to_string();
+            keys.entry((p.name.clone(), bare)).or_default().insert(p.source.to_string());
+        }
+        for ((name, bare), keys) in keys {
+            let mut keys = keys.into_iter();
+            let (Some(key), None) = (keys.next(), keys.next()) else { continue };
+            if key == bare || self.pkg(&name, &key).is_some() {
+                continue;
+            }
+            if let Some(i) = self.pkg.iter().position(|p| p.name == name && p.source == bare) {
+                let locked = LockedPkg { source: key, ..self.pkg.remove(i) };
+                self.upsert(locked);
+            }
+        }
     }
 
     pub fn native(&self, kind: &str, name: &str) -> Option<&LockedNative> {
@@ -265,7 +320,7 @@ fn take_map<V: Clone + PartialEq>(
     base: &BTreeMap<String, V>,
     new: &BTreeMap<String, V>,
 ) {
-    for key in base.keys().chain(new.keys()).cloned().collect::<std::collections::BTreeSet<_>>() {
+    for key in base.keys().chain(new.keys()).cloned().collect::<BTreeSet<_>>() {
         match (base.get(&key), new.get(&key)) {
             (was, now) if was == now => {}
             (_, Some(now)) => {
@@ -286,6 +341,39 @@ fn hash8(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_flatpaks_old_key_takes_its_remote_only_when_there_is_one_it_can_be() {
+        let host = |name: &str, remotes: &[&str]| -> Host {
+            let of = |remote: &&str| {
+                let source = serde_json::json!({"kind": "flatpak", "id": "org.ladybird.Ladybird", "remote": remote});
+                serde_json::json!({"kind": "pkg", "name": "ladybird", "source": source})
+            };
+            let resources: Vec<_> = remotes.iter().map(of).collect();
+            serde_json::from_value(
+                serde_json::json!({"name": name, "platform": "x86_64-linux", "resources": resources}),
+            )
+            .unwrap()
+        };
+        let old = r#"
+[[pkg]]
+name = "ladybird"
+source = "flatpak:org.ladybird.Ladybird"
+any = { commit = "aaa" }
+"#;
+        let keys = |text: &str, hosts: &[Host]| {
+            let mut lock: Lock = toml::from_str(text).unwrap();
+            lock.name_flatpak_remotes(hosts);
+            lock.pkg.iter().map(|p| (p.source.clone(), p.artifacts["any"].commit.clone().unwrap())).collect::<Vec<_>>()
+        };
+        let (named, bare) = ("flatpak:ladybird:org.ladybird.Ladybird", "flatpak:org.ladybird.Ladybird");
+        let is = |key: &str, commit: &str| (key.to_string(), commit.to_string());
+        assert_eq!(keys(old, &[host("a", &["ladybird"]), host("b", &["ladybird"])]), [is(named, "aaa")]);
+        assert_eq!(keys(old, &[host("a", &["ladybird"]), host("b", &["flathub"])]), [is(bare, "aaa")]);
+        assert_eq!(keys(old, &[host("a", &["ladybird"]), host("b", &["other"])]), [is(bare, "aaa")]);
+        let both = format!("{old}\n{}", old.replace(bare, named).replace("aaa", "bbb"));
+        assert_eq!(keys(&both, &[host("a", &["ladybird"])]), [is(bare, "aaa"), is(named, "bbb")]);
+    }
 
     #[test]
     fn design_example_parses() {

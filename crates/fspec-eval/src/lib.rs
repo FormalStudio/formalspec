@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use allocative::Allocative;
 use anyhow::{Context, anyhow, bail};
@@ -42,6 +43,20 @@ pub struct Spec {
     pub hosts: Vec<Host>,
     /// Each `gh:` load source the evaluation read, at the commit it read it at.
     pub loads: BTreeMap<String, LockedLoad>,
+    /// Where each package was declared, in the order of each host's and user's resources.
+    pub declared: Vec<Declared>,
+}
+
+/// One `pkg(...)` of a host's or a user's modules, or a host's own `system`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Declared {
+    pub host: String,
+    /// The user whose modules declare it, `None` for the host's.
+    pub user: Option<String>,
+    /// The package's name and source, `None` for the host's `system`.
+    pub pkg: Option<(String, String)>,
+    /// The file with the call, from the spec's directory, or `gh:owner/repo@rev//path`.
+    pub file: Option<String>,
 }
 
 impl Spec {
@@ -88,7 +103,7 @@ pub fn evaluate_with(
     let globals = globals();
     let (cache, loading) = (RefCell::default(), RefCell::default());
     let loader = Loader {
-        root: SpecRoot { dir: root, dev: None, origin: None },
+        root: SpecRoot { dir: root, dev: None, origin: None, declared: Rc::default() },
         globals: &globals,
         cache: &cache,
         loading: &loading,
@@ -117,7 +132,16 @@ pub fn evaluate_with(
                 bail!("host `{}` is declared more than once", h.name);
             }
         }
-        Ok(Spec { hosts, loads: remote.loaded.take() })
+        let mut declared = loader.root.declared.take();
+        let entry = spec_path.display().to_string();
+        for file in declared.iter_mut().filter_map(|d| d.file.as_mut()) {
+            if *file == entry {
+                *file = spec_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            } else if let Some(rel) = file.strip_prefix("//") {
+                *file = rel.to_string();
+            }
+        }
+        Ok(Spec { hosts, loads: remote.loaded.take(), declared })
     })
 }
 
@@ -146,7 +170,7 @@ pub fn evaluate_dev(path: &Path, platform: &str) -> anyhow::Result<Dev> {
     let globals = globals();
     let (cache, loading) = (RefCell::default(), RefCell::default());
     let loader = Loader {
-        root: SpecRoot { dir: root, dev: Some(RefCell::default()), origin: None },
+        root: SpecRoot { dir: root, dev: Some(RefCell::default()), origin: None, declared: Rc::default() },
         globals: &globals,
         cache: &cache,
         loading: &loading,
@@ -185,6 +209,8 @@ struct SpecRoot {
     /// Set inside a file loaded from GitHub: its `//` loads resolve in the same repo, at the
     /// commit the lock has for the same ref.
     origin: Option<Origin>,
+    /// Shared by every file of one evaluation: any of them can call `host(...)`.
+    declared: Rc<RefCell<Vec<Declared>>>,
 }
 
 struct Origin {
@@ -201,6 +227,10 @@ struct Loader<'a> {
 }
 
 impl Loader<'_> {
+    fn child(&self, origin: Option<Origin>) -> SpecRoot {
+        SpecRoot { dir: self.root.dir.clone(), dev: None, origin, declared: self.root.declared.clone() }
+    }
+
     /// A `gh:` load, or a `//` load inside a file that came from GitHub: the file at the
     /// locked commit, evaluated with that repo as its origin.
     fn load_remote(&self, path: &str, t: &remote::Target) -> anyhow::Result<(String, String, SpecRoot)> {
@@ -208,7 +238,7 @@ impl Loader<'_> {
         let rev = remote.rev(t)?;
         let text = remote.read(t, &rev, t.path)?;
         let origin = Origin { repo: t.repo.into(), reference: t.reference.map(Into::into) };
-        let root = SpecRoot { dir: self.root.dir.clone(), dev: None, origin: Some(origin) };
+        let root = self.child(Some(origin));
         Ok((format!("gh:{}@{rev}//{}", t.repo, t.path), text, root))
     }
 }
@@ -237,7 +267,7 @@ impl FileLoader for Loader<'_> {
                 let file = self.root.dir.join(rel);
                 let text =
                     std::fs::read_to_string(&file).with_context(|| format!("load(\"{path}\")")).map_err(other)?;
-                (path.to_string(), text, SpecRoot { dir: self.root.dir.clone(), dev: None, origin: None })
+                (path.to_string(), text, self.child(None))
             }
         };
         if let Some(m) = self.cache.borrow().get(&name) {
@@ -280,6 +310,24 @@ struct Resource_ {
     kind: String,
     #[allocative(skip)]
     data: Json,
+    /// The file that called `pkg(...)` or the distro builtin. No part of the value: two equal
+    /// packages from two files stay equal, and a plan does not change when a call moves.
+    site: Option<String>,
+}
+
+impl Resource_ {
+    fn new(kind: &str, data: Json) -> Resource_ {
+        Resource_ { kind: kind.into(), data, site: None }
+    }
+
+    fn at(self, eval: &Evaluator) -> Resource_ {
+        Resource_ { site: eval.call_stack_top_location().map(|s| s.filename().to_string()), ..self }
+    }
+}
+
+struct Expanded {
+    json: Json,
+    site: Option<String>,
 }
 
 starlark_simple_value!(Resource_);
@@ -420,7 +468,7 @@ fn make<'v, T: DeserializeOwned + Serialize>(
 ) -> anyhow::Result<Resource_> {
     let mut map = fields(kind, names, &args.items, kwargs)?;
     map.insert("kind".into(), kind.into());
-    Ok(Resource_ { kind: kind.into(), data: validated::<T>(kind, map)? })
+    Ok(Resource_::new(kind, validated::<T>(kind, map)?))
 }
 
 /// Like [`make`] for a type without a `kind` tag: the tag is added after validation, for
@@ -435,7 +483,7 @@ fn make_untagged<'v, T: DeserializeOwned + Serialize>(
     if let Some(obj) = data.as_object_mut() {
         obj.insert("kind".into(), kind.into());
     }
-    Ok(Resource_ { kind: kind.into(), data })
+    Ok(Resource_::new(kind, data))
 }
 
 fn sync_<'v>(args: UnpackTuple<Value<'v>>, kwargs: Value<'v>) -> anyhow::Result<Resource_> {
@@ -455,7 +503,7 @@ fn sync_<'v>(args: UnpackTuple<Value<'v>>, kwargs: Value<'v>) -> anyhow::Result<
     if let Some(obj) = data.as_object_mut() {
         obj.insert("kind".into(), "sync".into());
     }
-    Ok(Resource_ { kind: "sync".into(), data })
+    Ok(Resource_::new("sync", data))
 }
 
 /// `lib(...)` and `bin(...)`: a name plus a package name per manager the lookup cannot resolve.
@@ -517,7 +565,7 @@ fn pkg_from(mut map: serde_json::Map<String, Json>) -> anyhow::Result<Resource_>
         }
     }
     map.insert("kind".into(), "pkg".into());
-    Ok(Resource_ { kind: "pkg".into(), data: validated::<Resource>("pkg", map)? })
+    Ok(Resource_::new("pkg", validated::<Resource>("pkg", map)?))
 }
 
 /// `mac(github(...))`, `mac(url(...))` or `mac(appcast = ..., ed_key = ...)`: one place the app
@@ -576,7 +624,7 @@ fn distro_(distro: &str, default_init: &str, kwargs: Value) -> anyhow::Result<Re
     map.insert("kind".into(), "distro".into());
     map.insert("distro".into(), distro.into());
     map.entry("init").or_insert_with(|| default_init.into());
-    Ok(Resource_ { kind: "distro".into(), data: validated::<System>(distro, map)? })
+    Ok(Resource_::new("distro", validated::<System>(distro, map)?))
 }
 
 fn host_<'v>(
@@ -587,11 +635,16 @@ fn host_<'v>(
     let mut modules = Value::new_none();
     let mut users = Value::new_none();
     let mut plain = Vec::new();
+    let mut system_site = None;
     if let Some(kw) = DictRef::from_value(kwargs) {
         for (k, v) in kw.iter() {
             match k.unpack_str() {
                 Some("modules") => modules = v,
                 Some("users") => users = v,
+                Some("system") => {
+                    system_site = Resource_::from_value(v).and_then(|r| r.site.clone());
+                    plain.push((k, v));
+                }
                 _ => plain.push((k, v)),
             }
         }
@@ -625,8 +678,11 @@ fn host_<'v>(
     }
 
     let facts_value = facts_struct(heap, &facts, None);
-    let mut resources = Vec::new();
-    expand(&what, modules, facts_value, eval, &mut resources)?;
+    let mut expanded = Vec::new();
+    expand(&what, modules, facts_value, eval, &mut expanded)?;
+    let mut declared = vec![Declared { host: name.clone(), user: None, pkg: None, file: system_site }];
+    declared.extend(packages(&name, None, &expanded)?);
+    let mut resources: Vec<Json> = expanded.into_iter().map(|e| e.json).collect();
     let mut declared_users = Vec::new();
     if !users.is_none() {
         let items = ListRef::from_value(users).with_context(|| format!("{what}(users = ...) must be a list"))?;
@@ -636,6 +692,8 @@ fn host_<'v>(
             let uname = data.get("name").and_then(Json::as_str).unwrap_or_default().to_string();
             let admin = data.get("admin").and_then(Json::as_bool) == Some(true);
             let owned = user_resources(&what, &uname, admin, u.modules, &facts, eval)?;
+            declared.extend(packages(&name, Some(&uname), &owned)?);
+            let owned: Vec<Json> = owned.into_iter().map(|e| e.json).collect();
             let obj = data.as_object_mut().context("user(...) is an object")?;
             obj.remove("kind");
             if !u.modules.is_none() {
@@ -712,7 +770,24 @@ fn host_<'v>(
     }
     map.insert("resources".into(), Json::Array(resources));
     let data = validated::<Host>(&what, map)?;
-    Ok(Resource_ { kind: "host".into(), data })
+    if let Some(root) = eval.extra.and_then(|e| e.downcast_ref::<SpecRoot>()) {
+        root.declared.borrow_mut().extend(declared);
+    }
+    Ok(Resource_::new("host", data))
+}
+
+fn packages(host: &str, user: Option<&str>, expanded: &[Expanded]) -> anyhow::Result<Vec<Declared>> {
+    let mut out = Vec::new();
+    for e in expanded.iter().filter(|e| e.json.get("kind").and_then(Json::as_str) == Some("pkg")) {
+        let Resource::Pkg(p) = serde_json::from_value(e.json.clone())? else { continue };
+        out.push(Declared {
+            host: host.into(),
+            user: user.map(Into::into),
+            pkg: Some((p.name, p.source.to_string())),
+            file: e.site.clone(),
+        });
+    }
+    Ok(out)
 }
 
 fn platform_struct<'v>(heap: Heap<'v>, name: &str, os: &str, arch: &str) -> Value<'v> {
@@ -761,12 +836,12 @@ fn user_resources<'v>(
     modules: Value<'v>,
     facts: &Facts,
     eval: &mut Evaluator<'v, '_, '_>,
-) -> anyhow::Result<Vec<Json>> {
+) -> anyhow::Result<Vec<Expanded>> {
     let who = format!("{what}: user({user})");
     let mut out = Vec::new();
     let facts_value = facts_struct(eval.heap(), facts, Some(user));
     expand(&who, modules, facts_value, eval, &mut out)?;
-    for json in &out {
+    for Expanded { json, .. } in &out {
         let kind = json.get("kind").and_then(Json::as_str).unwrap_or_default();
         if matches!(kind, "sync" | "user" | "repo") {
             bail!("{who}: {kind}(...) is host-wide; return it from the host's modules");
@@ -818,7 +893,7 @@ fn expand<'v>(
     v: Value<'v>,
     facts: Value<'v>,
     eval: &mut Evaluator<'v, '_, '_>,
-    out: &mut Vec<Json>,
+    out: &mut Vec<Expanded>,
 ) -> anyhow::Result<()> {
     if v.is_none() {
         return Ok(());
@@ -829,7 +904,7 @@ fn expand<'v>(
         }
         let mut data = u.data();
         data.as_object_mut().map(|o| o.insert("kind".into(), "user".into()));
-        out.push(data);
+        out.push(Expanded { json: data, site: None });
         return Ok(());
     }
     if let Some(r) = Resource_::from_value(v) {
@@ -838,7 +913,7 @@ fn expand<'v>(
             "image" | "distro" => bail!("{what}: {}(...) goes in host(system = ...), not in modules", r.kind),
             kind => bail!("{what}: modules hold resources, got {kind}(...)"),
         }
-        out.push(r.data.clone());
+        out.push(Expanded { json: r.data.clone(), site: r.site.clone() });
         return Ok(());
     }
     let items = ListRef::from_value(v).map(|l| l.content()).or_else(|| TupleRef::from_value(v).map(|t| t.content()));
@@ -950,8 +1025,9 @@ fn builtins(builder: &mut GlobalsBuilder) {
     fn pkg<'v>(
         #[starlark(args)] args: UnpackTuple<Value<'v>>,
         #[starlark(kwargs)] kwargs: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<Resource_> {
-        pkg_(args, kwargs)
+        Ok(pkg_(args, kwargs)?.at(eval))
     }
 
     fn file<'v>(
@@ -1047,40 +1123,59 @@ fn builtins(builder: &mut GlobalsBuilder) {
     fn image<'v>(
         #[starlark(args)] args: UnpackTuple<Value<'v>>,
         #[starlark(kwargs)] kwargs: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<Resource_> {
-        make::<System>("image", &["base"], args, kwargs)
+        Ok(make::<System>("image", &["base"], args, kwargs)?.at(eval))
     }
 
-    fn fedora<'v>(#[starlark(kwargs)] kwargs: Value<'v>) -> anyhow::Result<Resource_> {
-        distro_("fedora", "systemd", kwargs)
+    fn fedora<'v>(
+        #[starlark(kwargs)] kwargs: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<Resource_> {
+        Ok(distro_("fedora", "systemd", kwargs)?.at(eval))
     }
 
-    fn arch<'v>(#[starlark(kwargs)] kwargs: Value<'v>) -> anyhow::Result<Resource_> {
-        distro_("arch", "systemd", kwargs)
+    fn arch<'v>(#[starlark(kwargs)] kwargs: Value<'v>, eval: &mut Evaluator<'v, '_, '_>) -> anyhow::Result<Resource_> {
+        Ok(distro_("arch", "systemd", kwargs)?.at(eval))
     }
 
-    fn debian<'v>(#[starlark(kwargs)] kwargs: Value<'v>) -> anyhow::Result<Resource_> {
-        distro_("debian", "systemd", kwargs)
+    fn debian<'v>(
+        #[starlark(kwargs)] kwargs: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<Resource_> {
+        Ok(distro_("debian", "systemd", kwargs)?.at(eval))
     }
 
-    fn ubuntu<'v>(#[starlark(kwargs)] kwargs: Value<'v>) -> anyhow::Result<Resource_> {
-        distro_("ubuntu", "systemd", kwargs)
+    fn ubuntu<'v>(
+        #[starlark(kwargs)] kwargs: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<Resource_> {
+        Ok(distro_("ubuntu", "systemd", kwargs)?.at(eval))
     }
 
-    fn void<'v>(#[starlark(kwargs)] kwargs: Value<'v>) -> anyhow::Result<Resource_> {
-        distro_("void", "runit", kwargs)
+    fn void<'v>(#[starlark(kwargs)] kwargs: Value<'v>, eval: &mut Evaluator<'v, '_, '_>) -> anyhow::Result<Resource_> {
+        Ok(distro_("void", "runit", kwargs)?.at(eval))
     }
 
-    fn aerynos<'v>(#[starlark(kwargs)] kwargs: Value<'v>) -> anyhow::Result<Resource_> {
-        distro_("aerynos", "systemd", kwargs)
+    fn aerynos<'v>(
+        #[starlark(kwargs)] kwargs: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<Resource_> {
+        Ok(distro_("aerynos", "systemd", kwargs)?.at(eval))
     }
 
-    fn tumbleweed<'v>(#[starlark(kwargs)] kwargs: Value<'v>) -> anyhow::Result<Resource_> {
-        distro_("opensuse-tumbleweed", "systemd", kwargs)
+    fn tumbleweed<'v>(
+        #[starlark(kwargs)] kwargs: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<Resource_> {
+        Ok(distro_("opensuse-tumbleweed", "systemd", kwargs)?.at(eval))
     }
 
-    fn cachyos<'v>(#[starlark(kwargs)] kwargs: Value<'v>) -> anyhow::Result<Resource_> {
-        distro_("cachyos", "systemd", kwargs)
+    fn cachyos<'v>(
+        #[starlark(kwargs)] kwargs: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<Resource_> {
+        Ok(distro_("cachyos", "systemd", kwargs)?.at(eval))
     }
 
     fn repo<'v>(
@@ -1183,6 +1278,16 @@ fn builtins(builder: &mut GlobalsBuilder) {
         #[starlark(kwargs)] kwargs: Value<'v>,
     ) -> anyhow::Result<Resource_> {
         make::<Source>("zypper", &["names"], args, kwargs)
+    }
+
+    fn aur<'v>(
+        #[starlark(args)] args: UnpackTuple<Value<'v>>,
+        #[starlark(kwargs)] kwargs: Value<'v>,
+    ) -> anyhow::Result<Resource_> {
+        let r = make::<Source>("aur", &["name"], args, kwargs)?;
+        let name = r.data.get("name").and_then(Json::as_str).unwrap_or_default();
+        fspec_core::resource::check_aur_name(name).map_err(|e| anyhow!("aur(): {e}"))?;
+        Ok(r)
     }
 
     fn git<'v>(

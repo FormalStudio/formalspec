@@ -898,3 +898,56 @@ hosts = [host(name = "mac", platform = "{platform}", system = {system}, modules 
     assert!(err("aarch64-linux", r#"arch(hardware = "aurora")"#).contains("takes \"aurora-silicon\" or None"));
     assert!(err("aarch64-linux", r#"fedora(hardware = "aurora-silicon")"#).contains("hardware is for arch()"));
 }
+
+#[test]
+fn a_package_is_known_by_the_file_that_declares_it() {
+    let spec = eval_str(
+        r#"
+load("//modules/media.star", "media")
+load("//modules/hosts/apps.star", "apps")
+hosts = [host("h", platform = "x86_64-linux", system = arch(packages = ["vim"]), modules = [
+    media, pkg("ripgrep"),
+], users = [user("ana", admin = True, modules = [apps])])]
+"#,
+        &[
+            ("modules/media.star", "def media(host):\n    return [pkg(\"parsec\", source = flatpak(\"a.b.c\"))]\n"),
+            ("modules/hosts/apps.star", "apps = [pkg(\"btop\", source = pacman())]\n"),
+        ],
+    )
+    .unwrap();
+    let seen: Vec<(Option<&str>, Option<&str>, Option<&str>)> = spec
+        .declared
+        .iter()
+        .map(|d| (d.user.as_deref(), d.pkg.as_ref().map(|(n, _)| n.as_str()), d.file.as_deref()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (None, None, Some("spec.star")),
+            (None, Some("parsec"), Some("modules/media.star")),
+            (None, Some("ripgrep"), Some("spec.star")),
+            (Some("ana"), Some("btop"), Some("modules/hosts/apps.star")),
+        ]
+    );
+}
+
+#[test]
+fn an_aur_package_is_named_as_pacman_names_one() {
+    let host = |src: &str| {
+        eval_str(
+            &format!(
+                "hosts = [host(\"h\", platform = \"x86_64-linux\", system = arch(), modules = [pkg(\"x\", source = {src})])]"
+            ),
+            &[],
+        )
+    };
+    let spec = host("aur(\"visual-studio-code-bin\")").unwrap();
+    let source = spec.hosts[0].resources.iter().find_map(|r| match r {
+        Resource::Pkg(p) if p.name == "x" => Some(p.source.clone()),
+        _ => None,
+    });
+    assert_eq!(source.unwrap().to_string(), "aur:visual-studio-code-bin");
+    for bad in ["aur(\"-S\")", "aur(\"a/b\")", "aur(\"\")", "aur()"] {
+        assert!(host(bad).is_err(), "{bad}");
+    }
+}

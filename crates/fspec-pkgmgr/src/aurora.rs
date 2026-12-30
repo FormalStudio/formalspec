@@ -30,7 +30,7 @@ const UNCONFIRMED: &str = "boot-unconfirmed";
 
 /// Whether `cmd` can change packages: everything pacman does but a query and a dry run.
 fn mutates(cmd: &Cmd) -> bool {
-    let query = |op: &str| op.starts_with("-Q") || op.starts_with("-T") || ["-Sp", "-Rp", "-Up"].contains(&op);
+    let query = |op: &str| op.starts_with("-Q") || op.starts_with("-T") || ["-Sp", "-Sup", "-Rp", "-Up"].contains(&op);
     cmd.program.rsplit('/').next() == Some("pacman") && !cmd.args.first().is_some_and(|op| query(op))
 }
 
@@ -140,10 +140,8 @@ pub(crate) fn open(cx: &Cx, journal: &mut Journal, adds: &[String], files: &[Pat
         touch(cx)?;
         publication.place(cx, Some(journal))?;
     }
-    let adds = targets(cx, adds)?;
-    let files: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
-    check_adds(cx, &["-Sp", "--needed"], &adds)?;
-    check_adds(cx, &["-Up"], &files)
+    check_adds(cx, &["-Sp", "--needed"], &targets(cx, adds)?)?;
+    check_files(cx, files)
 }
 
 /// An installed package the pinned publication has at another version.
@@ -303,14 +301,19 @@ pub(crate) fn check(cx: &Cx, d: &Distro) -> Result<()> {
     }
 }
 
-/// `installed` without what fspec never removes here: a name that left the spec is only no longer
-/// declared when Aurora ships it, since the desktop and the drivers this Mac runs on come from there.
-pub(crate) fn removable(cx: &Cx, installed: Vec<String>) -> Result<Vec<String>> {
+/// `installed` as what fspec can remove and what it never does here: a name that left the spec is only no
+/// longer declared when Aurora ships it, since the desktop and the drivers this Mac runs on come from there.
+pub(crate) fn sorted_out(cx: &Cx, installed: Vec<String>) -> Result<(Vec<String>, Vec<String>)> {
     if !here(cx) || installed.is_empty() {
-        return Ok(installed);
+        return Ok((installed, vec![]));
     }
     let ours = Publication::load(cx)?;
-    let (kept, gone): (Vec<_>, Vec<_>) = installed.into_iter().partition(|n| aurora::protected(n) || ours.has(n));
+    Ok(installed.into_iter().partition(|n| !aurora::protected(n) && !ours.has(n)))
+}
+
+/// What of `installed` fspec can remove, by [`sorted_out`], which it says of the rest.
+pub(crate) fn removable(cx: &Cx, installed: Vec<String>) -> Result<Vec<String>> {
+    let (gone, kept) = sorted_out(cx, installed)?;
     for name in kept {
         match aurora::protected(&name) {
             true => eprintln!("fspec: keeping {name}: this Mac boots, updates or protects its speakers with it"),
@@ -370,6 +373,12 @@ pub(crate) fn targets(cx: &Cx, names: &[String]) -> Result<Vec<String>> {
         }
     }
     Ok(targets)
+}
+
+/// [`open`]'s check for package files that were built after it ran.
+pub(crate) fn check_files(cx: &Cx, files: &[PathBuf]) -> Result<()> {
+    let files: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
+    check_adds(cx, &["-Up"], &files)
 }
 
 /// Fails before any package changes when installing `what`, names or files, would pull in another platform's kernel

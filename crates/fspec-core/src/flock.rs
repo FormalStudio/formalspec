@@ -76,6 +76,15 @@ pub fn acquire(path: &Path, what: &str, wait: bool) -> Result<Held> {
     Ok(Held { file, waited })
 }
 
+/// Returns once nobody holds the lock at `path`, which may be another account's and is not taken.
+pub fn wait(path: &Path) -> Result<()> {
+    match File::open(path) {
+        Ok(file) => file.lock_shared().with_context(|| format!("waiting for {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("opening {}", path.display())),
+    }
+}
+
 /// `pid N, running 2m10s`, from what the holder wrote.
 fn holder(file: &mut fs::File) -> String {
     let mut text = String::new();

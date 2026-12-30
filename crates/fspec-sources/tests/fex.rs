@@ -423,7 +423,7 @@ fn a_package_only_the_aur_has_says_what_to_declare() {
     let p = json!({"name": "t", "source": {"kind": "pacman", "names": []}});
     let web = web_without_aur().with(srcinfo, aur("aarch64"));
     let err = fails(p.clone(), &web);
-    assert!(err.contains("builds it for ARM, which fspec does not do as root"), "{err}");
+    assert!(err.contains("declare it with source = aur(\"t\")"), "{err}");
     let web = web.with(srcinfo, aur("x86_64"));
     let err = fails(p.clone(), &web);
     assert!(err.contains("The AUR has it for x86_64 only") && err.contains("github(...) or url(...)"), "{err}");

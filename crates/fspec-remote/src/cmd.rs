@@ -63,9 +63,22 @@ pub fn git_contains(repo: &Path, ancestor: &str, commit: &str) -> Cmd {
     Cmd::new("git").arg("-C").arg(repo.display().to_string()).args(["merge-base", "--is-ancestor", ancestor, commit])
 }
 
-/// Every `fspec app` commit in the history of `commit`: the commits an `apps.json` can name.
+/// The trailer of a change of `fspec app` made again on a newer tip, naming the commit it was before.
+/// A machine can have that one, which no branch keeps.
+pub const REPLACES: &str = "Fspec-Replaces";
+
+/// Prints the commit in the history of `commit` that says it was `applied` before, if there is one.
+pub fn git_replaces(repo: &Path, applied: &str, commit: &str) -> Cmd {
+    let grep = format!("--grep=^{REPLACES}: {applied}");
+    Cmd::new("git").arg("-C").arg(repo.display().to_string()).args(["rev-list", "-1", &grep, commit])
+}
+
+/// Every `fspec app` commit in the history of `commit`, with those they replace: the commits an
+/// `apps.json` can name.
 pub fn git_app_commits(repo: &Path, commit: &str) -> Cmd {
-    Cmd::new("git").arg("-C").arg(repo.display().to_string()).args(["rev-list", "--grep=^feat(apps): ", commit])
+    let format = format!("--format=%H%n%(trailers:key={REPLACES},valueonly)");
+    let git = Cmd::new("git").arg("-C").arg(repo.display().to_string());
+    git.args(["rev-list", "--grep=^feat(apps): ", &format, commit])
 }
 
 /// The commit `rev` names, or a failure when it names none.
@@ -109,9 +122,9 @@ pub fn git_status(spec_dir: &Path) -> Cmd {
 }
 
 /// Paths relative to the spec dir, which `tar_create` archives from, even when the spec lives in
-/// a subdirectory of its repo.
+/// a subdirectory of its repo. NUL-separated: git quotes a name that is not ASCII otherwise.
 pub fn git_files(spec_dir: &Path) -> Cmd {
-    Cmd::new("git").arg("-C").arg(spec_dir.display().to_string()).args(["ls-files", "--", "."])
+    Cmd::new("git").arg("-C").arg(spec_dir.display().to_string()).args(["ls-files", "-z", "--", "."])
 }
 
 pub fn git_untracked(spec_dir: &Path) -> Cmd {
@@ -119,6 +132,7 @@ pub fn git_untracked(spec_dir: &Path) -> Cmd {
         "ls-files",
         "--others",
         "--exclude-standard",
+        "-z",
         "--",
         ".",
     ])
@@ -184,7 +198,7 @@ pub fn apply(
     host: &str,
     scope: Option<&str>,
     commit: Option<&str>,
-    wait: bool,
+    flags: &[&str],
 ) -> Cmd {
     let mut args = vec!["apply", "--local", "--host", host];
     if let Some(scope) = scope {
@@ -193,9 +207,7 @@ pub fn apply(
     if let Some(commit) = commit {
         args.extend(["--commit", commit]);
     }
-    if !wait {
-        args.push("--no-wait");
-    }
+    args.extend(flags);
     Cmd::new("ssh").args(["-t", alias]).arg(fspec(dest, spec_file, &args)).interactive()
 }
 
@@ -296,7 +308,7 @@ mod tests {
         let d = Path::new("/r/spec");
         assert_eq!(git_commit(d).to_string(), "git -C /r/spec rev-parse HEAD");
         assert_eq!(git_status(d).to_string(), "git -C /r/spec status --porcelain -- .");
-        assert_eq!(git_files(d).to_string(), "git -C /r/spec ls-files -- .");
+        assert_eq!(git_files(d).to_string(), "git -C /r/spec ls-files -z -- .");
         assert_eq!(git_rev(d, "HEAD").to_string(), "git -C /r/spec rev-parse --verify --quiet HEAD^{commit}");
         assert_eq!(
             git_archive(d, "abc", Path::new("/t/s.tar")).to_string(),
@@ -340,7 +352,7 @@ mod tests {
     #[test]
     fn apply_and_plan_lines() {
         let dest = spec_dir("abc123", None);
-        let apply = apply("g815", &dest, "spec.star", "g815", None, None, true);
+        let apply = apply("g815", &dest, "spec.star", "g815", None, None, &[]);
         assert_eq!(apply.program, "ssh");
         assert_eq!(
             apply.args,
@@ -351,7 +363,7 @@ mod tests {
             ]
         );
         assert!(apply.interactive);
-        let scoped = super::apply("g815", &dest, "spec.star", "g815", Some("user"), Some("abc123"), false);
+        let scoped = super::apply("g815", &dest, "spec.star", "g815", Some("user"), Some("abc123"), &["--no-wait"]);
         assert!(scoped.args[2].ends_with("apply --local --host g815 --scope user --commit abc123 --no-wait"));
         assert_eq!(
             plan("g815", &dest, "spec.star", "g815").args[5],

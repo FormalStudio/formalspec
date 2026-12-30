@@ -167,6 +167,7 @@ package name or service name fail the plan.
 | `npm(name)` | `npm("@anthropic-ai/claude-code")` |
 | `cargo(name)` | crates.io, prebuilt via cargo-binstall where available |
 | `flatpak(id)` | Flathub, `id/arch/branch` for a runtime such as a Vulkan layer, `remote` plus `repo` (a `.flatpakrepo` URL) for a vendor's own remote |
+| `aur(name)` | the AUR on pacman distros: a commit of its git repository, read by a person before it enters the lock, built with `makepkg` and installed with `pacman -U` |
 | `brew(name)` | Homebrew bottles and casks on macOS, `tap = "owner/repo"` for a third-party tap |
 | `dnf`, `pacman`, `apt`, `xbps`, `moss`, `zypper` | the distro's own repos, plus `repo(...)` ones on zypper. `pacman(file = github(...))` or `pacman(file = url(...))` is one package from a file its project publishes: resolved and locked like that source, installed with `pacman -U` |
 | `git(url, rev)` | build from source with a recipe |
@@ -193,6 +194,45 @@ as the user who ran sudo passes it over stdin for the same reason. A remote appl
 ships the user's token beside the spec over stdin (`.github-token`, mode 0600),
 which the remote's fspec reads into `GITHUB_TOKEN` and deletes, so a private
 repository resolves, downloads and builds wherever its user is logged in.
+
+### The AUR
+
+A PKGBUILD is a stranger's script that runs as the user while it builds, and its
+`.install` file runs as root. So the lock holds the approval: `fspec.lock` gets
+the git commit of the package and of every AUR package it needs, each with a hash
+over all its files, and nothing puts a commit there that a person has not read.
+`fspec update <name>` prints the files in a terminal and asks, and away from one
+it fails; `fspec app` takes the name of a review instead
+([shell-install.md](shell-install.md#aur-packages)). A plain `fspec update` leaves
+AUR packages where they are, so a nightly job never moves one. An apply asks
+nothing: it fetches the locked commit, compares the hash, and builds those files
+or none.
+
+The build is part of the apply's system scope, as the account that started it
+(`SUDO_USER` or `PKEXEC_UID`), through `runuser` with an emptied environment and a
+home of its own under `/var/cache/fspec/aur`. There is no such account in a root
+shell or a root timer, and an apply that has to build then fails before it
+changes anything.
+What the build needs from the distribution is installed before it with pacman,
+marked as a dependency, and removed after it when nothing needs it. The built
+package is copied into `/var/cache/fspec/pkgs` under the hash of its files, so a
+reinstall or a rollback builds nothing. The state record has the whole locked
+build plan, so a dependency at another commit is a change even when no version
+moved. It names what was installed for a package too, which every package that
+needs it records, also when several come in with one apply: a removal takes
+along what nothing else needs.
+
+The lock has a build plan per kind of host, since a dependency can be in the
+repos of one and only in the AUR for another. The review shows every distinct
+build of all of them, and its name covers what each needs from the repos. A
+version a PKGBUILD asks for stays in the lock and is checked against the repos,
+the AUR and what is installed. On Aurora Silicon both the lookup and the
+transaction use the publication the host is pinned to, and the transaction
+passes the checks of any other there.
+
+Dependencies are looked up in the distribution's repos first and then in the
+AUR. A name several AUR packages provide is an error that lists them, since
+picking one picks whose script runs.
 
 ### Modes
 
@@ -885,7 +925,12 @@ farm links into.
    undone first (reloading a launchd job against the restored store) last. A
    crash mid-apply is resumed or reverted from the journal on the next run.
    Each undo command that ran leaves the journal on disk before the next step,
-   so a crash in a rollback does not run it again. A step that failed stays in
+   so a crash in a rollback does not run it again. A step is on disk before the
+   change it reverses starts, and names what that change adds or moves; nothing
+   is worked out afterwards from what the machine has by then, which can be
+   someone else's doing. Where a package manager cannot say ahead of an install
+   what it brings, the step holds what was there, and a rollback that finds
+   anything else stops and says what to run. A step that failed stays in
    the journal with its backup, and the next run tries it again before anything
    else. Until it works no apply of that scope runs, so the error names the
    step, why it failed and the `rm` of the journal that gives up on it. An
@@ -1442,6 +1487,25 @@ needs what the replacement does not provide, and the apply fails with pacman's
 reason. The reinstall is journaled ahead of the removal and takes only what is
 gone by then. A `!name`, or a dropped name the new packages replace, stays
 removed once they are in, since the two would conflict.
+Before an apply changes anything, it asks the package manager what all its
+removals together would take out (`apt-get -s`, `dnf --assumeno`, `pacman -Rp`,
+`xbps-remove -n`, `zypper` and `moss` with `--dry-run`) and refuses when that has
+a package that stays declared, naming what needs what. No answer is a refusal
+too: a dry run that fails, says nothing or lists fewer packages than it counts, and a query
+that cannot tell whether a package is installed (rpm says `no package provides x`
+also when it cannot open its database, so its errors count). Only the runner of
+a rooted apply, which runs nothing, may stay silent. Right before each removal
+the same question is asked about that exact command, since a file of the same
+apply can have changed the answer (`APT::Get::AutomaticRemove`); a refusal there
+rolls the apply back. What goes along undeclared is printed. dnf and zypper, and
+apt where it is configured to, also take what nothing needs any more; when only
+that would hit a declared package, the removal leaves those packages alone. A
+name that leaves one declaration and is in another stays installed, also when the
+other takes it from a `repo(...)`: that install moves the build over in place, and
+the one that is there stays while the repo is deferred. pacman is not asked ahead about a
+name dropped from the distro's list in an apply that adds others to it, since
+only the `--assume-installed` list above tells whether those replace it; its
+refusal then comes in the commit, which is rolled back.
 zypper removes a dropped name with `--clean-deps`, so the packages only it
 pulled in go too, and an apply that drops a name skips the solver dry run, which
 cannot see a removal that commits before the adds. A failed apply keeps the packages it installed and writes no state, so
@@ -1565,9 +1629,13 @@ Removing the resource runs `zypper removerepo` and keeps the key. Repos and the
 snapshot commit in the distro phase, before `pkg` packages, so a package from
 the repo installs in the same apply. The base packages commit in that phase
 too, after the repos. A package tied to a repo installs with `zypper install
---from <name>`, outside the batched install of the other new packages: zypper
+--oldpackage --from <name>`, outside the batched install of the other new packages: zypper
 otherwise keeps the vendor of a package the distro already installed, so a
-third-party build of a distro library (Packman's ffmpeg) would never replace it. Drift
+third-party build of a distro library (Packman's ffmpeg) would never replace it.
+Without `--oldpackage` it says `Nothing to do` when that build has the same
+version or an older one. Only the names that move get it: one the repo installed
+before goes in with a plain `--from`, and stays at its build when the repo went
+back to an older one. Drift
 asks `zypper search -i` which repo the installed build matches, since the
 distro's build often carries the same version; one another repo carries
 reinstalls with `--from`. A build no repo carries any more does not drift.
@@ -1856,10 +1924,8 @@ an `etc` link and a system service or timer that starts an x86_64 package are
 refused; a user service is fine. An npm package runs in the machine's ARM node,
 which loads no x86_64 addon, so one whose `cpu` leaves out arm64 is refused as
 well. x86_64 pacman packages never reach the root: their libraries are in
-neither the system nor FEX's image. fspec builds nothing from the AUR, since a
-PKGBUILD nobody reviewed would run and install as root; a `pacman()` name no
-repo has fails the update with what the AUR and Arch have, and what to declare
-instead.
+neither the system nor FEX's image. A `pacman()` name no repo has fails the
+update with what the AUR and Arch have, and what to declare instead.
 
 ## Switching distros
 
@@ -2707,7 +2773,9 @@ self-signed chain are unverified.
 | `fspec activity [--json] [--once]` | Follow the operation stream of every running apply, update, rollback and run |
 | `fspec run <pkg> [--bin b] [--update] [--detach] [-- args]` | Run a store package once, outside the spec |
 | `fspec search <query> [--json] [--limit n] [--offline]` | Rank packages from every catalog this machine can read |
-| `fspec app install <id>`, `uninstall <id>`, `owner <path>`, `list`, `init` | Install and uninstall through a commit to the spec's `apps.star`, in the caller's own list (`<host>/<user>`) when the host gives them modules |
+| `fspec app install <id>`, `uninstall <id>`, `update <id>`, `undo [<id>]`, `owner <path>`, `list`, `init` | Install, uninstall and update through a commit to the spec's `apps.star`, in the caller's own list (`<host>/<user>`) when the host gives them modules |
+| `fspec app upgrade [--dry-run]` | Move this host's distribution to the newest: its pin in the lock and every package, together |
+| `fspec app managed <id>...`, `where`, `review aur:<name>`, `result <op>` | What an app store asks: who manages a package, where an install goes, what an AUR package builds, how an operation ended |
 | `fspec capture [--dry-run]` | macOS: record what Homebrew installed on request in the caller's `apps.star` list, without changing the machine |
 | `fspec switch --distro d [--release r]` | Install another distro beside this one; `cachyos` installs into `@cachyos` beside the running root without taking boot |
 | `fspec switch --adopt-boot` | Make the running root own boot, so the old one can be forgotten |
@@ -2986,7 +3054,8 @@ result or error) on a socket of their own under
 carries the whole operation, the first one on each connection being where it is now, so a reader
 that joins or rejoins mid-apply needs no history. A thread writes the lines without blocking and
 cuts off a reader that does not keep up, so nobody listening, or somebody stuck, costs the apply
-nothing. The system scope's `sudo fspec` child relays its steps to its parent's socket. The
+nothing. The system scope's `sudo fspec` child relays its steps to its parent's socket. A change of `fspec app` also says whether
+it can still be stopped and how it ended. The
 protocol is [activity.md](activity.md).
 
 The terminal that started the operation shows the same thing as a status bar: one line on the
@@ -3019,13 +3088,75 @@ by `fspec app init`) turns into `pkg(...)`s for each host that lists `apps` in i
 edit is made on the upstream branch's tip through a throwaway git index, so the checkout's own
 edits are never read or staged, the new package is resolved into `fspec.lock`, and the commit is
 applied for that host and package's scope, then pushed. `fspec app uninstall` takes the entry out
-the same way; a package declared anywhere else is refused. `fspec app owner` says which package put
+the same way, and `fspec app update` moves a listed package's lock entry; a package declared
+anywhere else is refused. `--file` keeps the lists in another file of the spec, and `--for` says
+whether the machine's list or the caller's own is meant. `fspec app owner` says which package put
 a desktop file there and whether `uninstall` can take it out. A machine records what `fspec app`
-last pushed from it, and an apply of it from a checkout that lacks that commit is refused. The
+last applied to it, and an apply of it from a checkout that lacks that commit is refused. The
 system scope goes through `sudo` when it needs no password or has a terminal, else `pkexec`
 (as `/usr/libexec/fspec/fspec` when a spec declares that file, which its polkit action can
 name). `fspec app undo` runs
-the inverse of the newest `fspec app` commit.
+the inverse of the newest install or uninstall.
+
+An edit is checked by what it does, not by what it says. The spec is evaluated for all its hosts
+before and after, and the two may differ in the one package alone, so an entry in a list no host
+loads, or a package two places declare, is refused. `fspec app managed` answers from the same
+evaluation and says `unknown` where the spec, the checkout and the machine disagree. The resolver
+moves the one lock entry of that name and source.
+
+A commit is under `refs/fspec/applying/<host>` from just before its apply, and the host's `apps.json` has
+it and its scope as `applying`. The apply saves the commit as `rev` in the scope's `state.json`, in the
+write that commits the generation, so that one file decides whether a change cut off anywhere is on the
+machine: `fspec app` asks before it does anything else, and moves the ref to `refs/fspec/apps/<host>`
+or drops it. When the branch moved and the
+push is refused, the change is made again on the new tip, and that commit takes the place of the
+applied one only when both mean the same for the host or when it has been applied as well. The two
+are compared by the host's resources and its part of the lock; any other file of the spec that
+differs counts as a difference. Until then, and when the retry fails, the applied commit stays under
+the ref. The remade commit names the ones it stands for in `Fspec-Replaces` trailers, and a check for a
+commit takes either: the machine, the ref and the branch are three writes, and a cut between them leaves
+them at different ones.
+
+`apps.json` cannot protect one administrator's change from another's, so the system's `state.json` has the
+last `fspec app` commit of the system as `app`. The unprivileged side does the check against the
+repository, since root does not read an account's checkout, and passes what it saw; root compares that with
+the state under the lock its apply holds, and refuses when it moved. Only the apply that brings a commit
+writes `app`: `fspec app mark`, which an install over ssh runs once more when it never heard the first one's
+answer, writes the account's `apps.json` alone, as root too.
+
+A plain apply that fails keeps the packages it installed, since the next one finds them and a first
+apply installs thousands. A change of `fspec app` is one package, and leaving it would put software on
+the machine the spec does not have, so its apply runs with `--undo-installs`: before each install the package manager
+is asked what it would add (`pacman -Sp`, `zypper --dry-run`, `apt-get -s`, `dnf --assumeno`,
+`xbps-install -n`, `flatpak install --no-deploy`), and the journal gets a step that removes those names
+(`Undo::RunPresent`), with a command that refuses to take along what needs them. Homebrew answers from its
+own dependency lists, formulae and casks apart since both can have one name. moss goes back to its own
+earlier state where nothing came after it. atoll answers nothing ahead, so it gets `Undo::Unsure`. A package of the AUR that is replaced gets the
+file it was installed from back; without that file its name goes to `remake` beside the state, and the
+next apply builds the locked commit again (`Undo::Remake`).
+
+Such a change never upgrades the system along the way, which nobody could take back. Where a pacman host
+needs that first, for `cachyos(...)`'s repositories or a new Aurora publication, the change is refused
+and `fspec apply` named. So is it on Tumbleweed while the spec pins another snapshot than the machine has.
+
+`fspec app upgrade` is the distribution's own full upgrade as a change of the spec. It moves this
+host's `[aurora.<host>]` or `[zypper.<host>]` pin and the pacman packages it locks by file, commits
+them, and applies the system scope with a flag that adds the distribution's upgrade to it. With pacman
+the file pins and the upgrade have to come from one state of the repos: the resolver reads the lists of
+now into a directory of its own, and the apply fetches them into `/var/cache/fspec/pacman`, fails
+before it changes anything when a pinned package is at another version there, and otherwise copies
+those lists over pacman's and runs `pacman -Su`. A mismatch makes `fspec app upgrade` resolve again. The
+journal does not take a package back that this moved (`Undo::Upgraded`): when a later step fails, the
+packages stay together, `upgraded` beside the state keeps the commit whose pins they are at, and the spec
+keeps that commit. What the upgrade is about to move, each name with its old and new version, is journaled
+before it starts, also when no pin moved and there is no commit to keep, so after a cut the installed packages
+say whether none, all or part of it is in. Part of it
+stops the recovery with the command that finishes the upgrade. The repos can have moved on between that plan
+and the upgrade, so a package at a third version counts as moved, and pacman is asked whether anything is left. On Tumbleweed the way back
+(`Undo::Reverse`) runs after the repositories are restored, and not while one of them could not be.
+A single repo package of a pacman distro is never moved without the rest.
+It is an apply, so the btrfs snapshot, Aurora's boot checks and the journal hold for it. Other hosts'
+pins stay.
 [shell-install.md](shell-install.md) is the contract the shell reads.
 
 ## Search
@@ -3132,7 +3263,7 @@ account (`fspec read-marker`, from the home directory services report, one
 open with `O_NOFOLLOW | O_NONBLOCK`, then only a regular file of at most 4 KiB)
 and refuses that pass when the value is not a commit id or the spec lacks it,
 as for its own scope. A spec shipped over ssh has no git history, so to a host
-with user passes, or one with `apps.star`, the sender ships
+with user passes, or one with a list of `fspec app`, the sender ships
 `.fspec-app-commits` beside it, the `fspec app` commits in its history (`git
 rev-list --grep`), and the remote checks against that list. With neither that
 list nor history, another user's pass is refused; the others still run. `launchctl asuser` puts the run in the user's

@@ -17,14 +17,17 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use fspec_core::activity::{Kind, Operation, Phase};
-use fspec_core::apply::{apply_held, desired_from_generation, lock_scope, plan_scope, state_dir};
+use fspec_core::apply::{Origin, apply_held, desired_from_generation, lock_scope, plan_scope, state_dir};
 use fspec_core::engine;
 use fspec_core::facts::{Facts, local_hostname};
 use fspec_core::fetch::LiveFetch;
 use fspec_core::fex;
+use fspec_core::flock::Held;
+use fspec_core::marker::Marker;
 use fspec_core::resource::{Pkg, Source, System};
 use fspec_core::runner::{Cmd, LiveRunner, LogRunner, Runner};
 use fspec_core::{Cx, Desired, Host, Lock, Paths, Plan, Resource, Scope, State};
+use fspec_eval::Spec;
 use fspec_remote::{Planned, Probe, Remote, Target};
 
 #[derive(Parser)]
@@ -127,6 +130,19 @@ enum Command {
         /// then the user scope.
         #[arg(long)]
         scope: Option<ScopeArg>,
+        /// Upgrade the distribution's packages with it. Set by `fspec app upgrade`.
+        #[arg(long, hide = true, requires = "local")]
+        upgrade: bool,
+        /// Take away again what a failed apply had installed. Set by `fspec app`.
+        #[arg(long, hide = true, requires = "local")]
+        undo_installs: bool,
+        /// The commit is a new change of `fspec app`. Set for the root end of one.
+        #[arg(long, hide = true, requires = "app_had")]
+        app_change: bool,
+        /// The change of `fspec app` the system had when whoever starts the root end of an apply
+        /// checked the spec against it, `none` for none.
+        #[arg(long, hide = true, requires = "local")]
+        app_had: Option<String>,
         /// Leave out the new secrets no key on this machine decrypts, with a warning for each,
         /// instead of failing. The installer's first apply runs with it.
         #[arg(long)]
@@ -419,7 +435,7 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Print an `apps.json` for the fan-out, run as its account; see `users::read_marker`.
+    /// Print what an `apps.json` tells, for the fan-out, run as its account; see `users::read_marker`.
     #[command(hide = true)]
     ReadMarker { path: PathBuf },
     /// Boot a launchd job out and load it again, the last step of a rollback; see
@@ -435,6 +451,9 @@ enum Command {
         /// Print where each running operation is, then exit.
         #[arg(long)]
         once: bool,
+        /// Print the directory operations are published in, made if it is not there, and exit.
+        #[arg(long, conflicts_with_all = ["json", "once"])]
+        dir: bool,
     },
 }
 
@@ -688,7 +707,7 @@ fn main() -> Result<()> {
                         Planned::Plan(plan) => plan,
                         Planned::Unreachable => bail!("host {} is unreachable over ssh ({alias})", host.name),
                     },
-                    None => plan_local(&paths, &pinned, host, *scope)?,
+                    None => plan_local(&paths, &pinned, &spec, host, *scope)?,
                 };
                 fspec_core::activity::changed(plan.changes.len() as u64);
                 if *json {
@@ -840,7 +859,20 @@ fn main() -> Result<()> {
             println!("wrote {}", path.display());
             Ok(())
         }
-        Command::Apply { host, all, dirty, rev, no_wait, local, scope, skip_undecryptable_secrets } => {
+        Command::Apply {
+            host,
+            all,
+            dirty,
+            rev,
+            no_wait,
+            local,
+            scope,
+            skip_undecryptable_secrets,
+            upgrade,
+            undo_installs,
+            app_change,
+            app_had,
+        } => {
             let subject = match all {
                 true => "all".to_string(),
                 false => host.clone().unwrap_or_else(local_hostname),
@@ -860,7 +892,20 @@ fn main() -> Result<()> {
                     if let Some(me) = &cli.others_for {
                         return apply_others_as(&paths, &pinned, host, me, wait, skip);
                     }
-                    return apply_local(&paths, &pinned, host, *scope, wait, skip);
+                    let how = How {
+                        wait,
+                        skip_secrets: skip,
+                        upgrade: *upgrade,
+                        undo_installs: *undo_installs,
+                        // The remote end of a change is only told that it is one.
+                        app: *app_change || (*undo_installs && app_had.is_none()),
+                        had: app_had.clone(),
+                    };
+                    let _held = match scope {
+                        Some(scope) if *undo_installs => begin_change(&paths, &pinned, *scope, true)?,
+                        _ => settle_apps(&paths, wait)?,
+                    };
+                    return apply_local(&paths, &pinned, &spec, host, *scope, how);
                 }
                 let this = local_hostname();
                 let queue = paths.user_state_dir().join("queue");
@@ -909,8 +954,16 @@ fn main() -> Result<()> {
                                 pinned.remote(*dirty, wait)?.apply(h, &alias, scope.map(scope_name))
                             }
                             None => {
+                                let _held = settle_apps(&paths, wait)?;
                                 check_apps(&paths, &pinned)?;
-                                apply_local(&paths, &pinned, h, *scope, wait, skip)
+                                apply_local(
+                                    &paths,
+                                    &pinned,
+                                    spec,
+                                    h,
+                                    *scope,
+                                    How { wait, skip_secrets: skip, ..How::default() },
+                                )
                             }
                         }
                     })
@@ -928,7 +981,7 @@ fn main() -> Result<()> {
         Command::Adopt { path, host } => {
             let spec = bootstrap::evaluate(&spec_path)?;
             let host = select(&spec, host.as_deref(), &paths)?;
-            let env = Env::new(&paths, host, &spec_dir, None)?;
+            let env = Env::new(&paths, &spec, host, &spec_dir, None)?;
             adopt(&env, host, path)
         }
         Command::Watch => {
@@ -941,7 +994,7 @@ fn main() -> Result<()> {
             fspec_core::activity::run(op, || {
                 let spec = bootstrap::evaluate(&spec_path)?;
                 let host = select(&spec, host.as_deref(), &paths)?;
-                let mut env = Env::new(&paths, host, &spec_dir, None)?;
+                let mut env = Env::new(&paths, &spec, host, &spec_dir, None)?;
                 let scopes: Vec<Scope> = scope.map(|s| vec![s.into()]).unwrap_or(SCOPES.to_vec());
                 if scopes.contains(&Scope::System) {
                     fspec_core::aurora::refuse_previous(&paths.root)?;
@@ -970,8 +1023,8 @@ fn main() -> Result<()> {
                     // The generation records its packages; the rest of the lock, such as the
                     // Tumbleweed snapshot and the image digests, stays as the lock has it.
                     env.lock.pkg = fspec_store::lock_from_state(&past).pkg;
-                    let plan =
-                        apply_held(&env.cx(scope, &state), &backends::all(), &desired, past.rev.as_deref(), &held)?;
+                    let origin = Origin { rev: past.rev.as_deref(), app: false };
+                    let plan = apply_held(&env.cx(scope, &state), &backends::all(), &desired, origin, &held)?;
                     fspec_core::activity::changed(plan.changes.len() as u64);
                     println!("{plan}");
                 }
@@ -1068,7 +1121,7 @@ fn main() -> Result<()> {
                 println!("{}", bootstrap::REV);
                 return Ok(());
             }
-            let probe = Probe::local(local_hostname(), &paths);
+            let probe = Probe::local(local_hostname(), &paths)?;
             if *json {
                 println!("{}", serde_json::to_string(&probe)?);
             } else {
@@ -1079,7 +1132,7 @@ fn main() -> Result<()> {
         Command::Orphans { claim, delete, host } => {
             let spec = bootstrap::evaluate(&spec_path)?;
             let host = select(&spec, host.as_deref(), &paths)?;
-            let env = Env::new(&paths, host, &spec_dir, None)?;
+            let env = Env::new(&paths, &spec, host, &spec_dir, None)?;
             orphans(&env, claim.as_deref(), delete.as_deref())
         }
         Command::Gc { older_than, host, scope } => {
@@ -1125,9 +1178,15 @@ fn main() -> Result<()> {
         Command::Spotlight { cmd: SpotlightCommand::Include { path } } => fspec_os::spotlight::set(path, false),
         Command::App { cmd } => app::run(&paths, &spec_path, cmd),
         Command::Capture { dry_run } => app::capture(&paths, &spec_path, *dry_run),
-        Command::ReadMarker { path } => users::read_marker(path).map(|text| print!("{text}")),
+        Command::ReadMarker { path } => users::read_marker(path).map(|marker| print!("{marker}")),
         Command::LaunchdReload { domain, label, plist } => fspec_os::launchd_reload(domain, label, plist),
-        Command::Activity { json, once } => activity::print(&fspec_core::activity::dir(), *json, *once),
+        Command::Activity { dir: true, .. } => {
+            let dir = fspec_core::activity::dir();
+            fspec_core::activity::ready(&dir)?;
+            println!("{}", dir.display());
+            Ok(())
+        }
+        Command::Activity { json, once, .. } => activity::print(&fspec_core::activity::dir(), *json, *once),
         Command::Vm { cmd } => vm::run(&bootstrap::evaluate(&spec_path)?, cmd),
         Command::Try { target, host, keep, cpus, memory, disk, headless, print, list, delete } => {
             try_vm::run(&try_vm::Args {
@@ -1214,8 +1273,11 @@ fn update(
         }
         return Ok(());
     }
-    let sources =
-        fspec_sources::Cx::new(&fetch, &runner).with_spec_dir(spec_dir).with_catalog(search::catalog(paths, true));
+    let ask = app::aur::at_terminal(&old, std::io::IsTerminal::is_terminal(&std::io::stdin()));
+    let sources = fspec_sources::Cx::new(&fetch, &runner)
+        .with_spec_dir(spec_dir)
+        .with_catalog(search::catalog(paths, true))
+        .with_aur_ask(&ask);
     let mut result = if mode == UpdateMode::Snapshots {
         fspec_sources::update::snapshots(&spec.hosts, &old, &sources)
     } else {
@@ -1883,11 +1945,11 @@ fn remote_alias(host: &Host, this: &str, paths: &Paths, local: bool) -> Option<S
     }
 }
 
-fn plan_local(paths: &Paths, pinned: &Pinned, host: &Host, scope: Option<ScopeArg>) -> Result<Plan> {
+fn plan_local(paths: &Paths, pinned: &Pinned, spec: &Spec, host: &Host, scope: Option<ScopeArg>) -> Result<Plan> {
     if is_live(paths) {
         check_declared(host)?;
     }
-    let env = Env::new(paths, host, &pinned.spec_dir, pinned.checkout.as_deref())?;
+    let env = Env::new(paths, spec, host, &pinned.spec_dir, pinned.checkout.as_deref())?;
     let scopes: Vec<Scope> = scope.map(|s| vec![s.into()]).unwrap_or(SCOPES.to_vec());
     let me = account(paths)?;
     stranger(host, &me, &scopes);
@@ -2090,7 +2152,7 @@ fn account(paths: &Paths) -> Result<String> {
     Ok(LiveRunner.check(&Cmd::new("id").arg("-un"))?.stdout.trim().to_string())
 }
 
-fn plan_all(spec: &fspec_eval::Spec, paths: &Paths, pinned: &Pinned, dirty: bool) -> Result<()> {
+fn plan_all(spec: &Spec, paths: &Paths, pinned: &Pinned, dirty: bool) -> Result<()> {
     let this = local_hostname();
     let remote = pinned.remote(dirty, true)?;
     let mut failed = 0;
@@ -2100,7 +2162,7 @@ fn plan_all(spec: &fspec_eval::Spec, paths: &Paths, pinned: &Pinned, dirty: bool
                 Planned::Plan(plan) => plan.to_string(),
                 Planned::Unreachable => format!("host {}\n  unreachable, skipped", host.name),
             }),
-            None => plan_local(paths, pinned, host, None).map(|p| p.to_string()),
+            None => plan_local(paths, pinned, spec, host, None).map(|p| p.to_string()),
         };
         match outcome {
             Ok(text) => println!("{text}"),
@@ -2157,18 +2219,36 @@ fn orphans(env: &Env, claim: Option<&[String]>, delete: Option<&str>) -> Result<
     Ok(())
 }
 
+/// How an apply goes about it, beside what it converges to.
+#[derive(Clone, Default)]
+struct How {
+    wait: bool,
+    skip_secrets: bool,
+    /// For `fspec app upgrade`.
+    upgrade: bool,
+    /// For the other changes of `fspec app`.
+    undo_installs: bool,
+    /// The commit is a new change of `fspec app`.
+    app: bool,
+    /// See `--app-had`.
+    had: Option<String>,
+}
+
 fn apply_local(
     paths: &Paths,
     pinned: &Pinned,
+    spec: &Spec,
     host: &Host,
     scope: Option<ScopeArg>,
-    wait: bool,
-    skip_secrets: bool,
+    how: How,
 ) -> Result<()> {
+    let How { wait, skip_secrets, .. } = how;
+    let origin = Origin { rev: pinned.commit.as_deref(), app: how.app };
     if is_live(paths) {
         check_declared(host)?;
     }
-    let env = Env::new(paths, host, &pinned.spec_dir, pinned.checkout.as_deref())?;
+    let mut env = Env::new(paths, spec, host, &pinned.spec_dir, pinned.checkout.as_deref())?;
+    env.how = how.clone();
     let scopes: Vec<Scope> = scope.map(|s| vec![s.into()]).unwrap_or(SCOPES.to_vec());
     if scopes.contains(&Scope::System) {
         fspec_core::aurora::refuse_previous(&paths.root)?;
@@ -2185,11 +2265,25 @@ fn apply_local(
             if skip_secrets {
                 args.push("--skip-undecryptable-secrets");
             }
+            if how.upgrade {
+                args.push("--upgrade");
+            }
+            if how.undo_installs {
+                args.push("--undo-installs");
+            }
+            if how.app {
+                args.push("--app-change");
+            }
+            let had = admit(paths, pinned, None, wait)?;
+            args.extend(["--app-had", &had]);
             sudo_system(&pinned.spec_path, &host.name, paths, &args, Some(pinned))?;
             continue;
         }
         let dir = state_dir(paths, scope);
         let held = lock_scope(&dir, wait)?;
+        if scope == Scope::System {
+            admit(paths, pinned, how.had.as_deref(), false)?;
+        }
         let state = State::load(&dir.join("state.json"))?;
         let mut desired = env.desired(host, &me);
         if skip_secrets {
@@ -2206,7 +2300,7 @@ fn apply_local(
             let plan = plan_scope(&env.cx(scope, &state), &backends::all(), &desired, &state)?;
             bail!("cannot apply:\n  {}", [plan.unsupported, refused].concat().join("\n  "));
         }
-        let mut plan = apply_held(&env.cx(scope, &state), &backends::all(), &desired, pinned.commit.as_deref(), &held)?;
+        let mut plan = apply_held(&env.cx(scope, &state), &backends::all(), &desired, origin, &held)?;
         fspec_core::activity::changed(plan.changes.len() as u64);
         plan.fex = env.fex_lines(scope, &desired);
         println!("{plan}");
@@ -2226,17 +2320,61 @@ fn apply_local(
     Ok(())
 }
 
-/// Refuses to apply this machine from a spec that lacks the commit `fspec app` last pushed from
-/// it, which would undo that install. A spec outside git has no history to ask.
+/// Keeps other applies of this machine out until the one it is held for is done, and writes down which
+/// change of `fspec app` the machine has, before that apply moves on the state that tells. `None` on
+/// the root end of an apply, whose caller did it.
+fn settle_apps(paths: &Paths, wait: bool) -> Result<Option<Held>> {
+    let held = Marker::hold(paths, wait)?;
+    if held.is_some() {
+        Marker::settle(paths, &LiveRunner)?;
+    }
+    Ok(held)
+}
+
+/// Refuses to apply this machine from a spec that lacks the last change of `fspec app` it has: that
+/// would undo it. A spec outside git has no history to ask.
 fn check_apps(paths: &Paths, pinned: &Pinned) -> Result<()> {
-    let applied = std::fs::read(paths.user_state_dir().join("apps.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.get("commit")?.as_str().map(str::to_string));
-    match applied {
+    match Marker::read(paths, &LiveRunner)? {
         Some(applied) => check_marker(pinned, &applied, "this machine", false),
         None => Ok(()),
     }
+}
+
+/// [`check_apps`] for the system, which every administrator changes: refuses a spec that lacks the
+/// last change it has. Returns that change, `none` for none, for the root end to be told. That end
+/// does not read the account's repository, and refuses once the system has another than it `had`.
+/// The caller holds the system's lock, or waits for whoever does.
+fn admit(paths: &Paths, pinned: &Pinned, had: Option<&str>, wait: bool) -> Result<String> {
+    if wait {
+        fspec_core::flock::wait(&paths.system_state_dir().join("apply.lock"))?;
+    }
+    let applied = fspec_core::marker::of_system(paths, &LiveRunner)?;
+    let there = applied.as_deref().unwrap_or("none");
+    match (had, &applied) {
+        (Some(had), _) if had != there => {
+            bail!("another change of `fspec app` reached this machine's system just now ({there}); run this again")
+        }
+        (None, Some(applied)) => check_marker(pinned, applied, "this machine's system", true).with_context(|| {
+            "applying this spec would undo what an administrator installed, whose push may not have gone through; \
+             where that commit is gone for good, `sudo fspec app mark none` forgets it"
+        })?,
+        _ => {}
+    }
+    Ok(there.to_string())
+}
+
+/// [`check_apps`] ahead of a change of `fspec app` in this machine's `scope`, which is noted as what
+/// comes next when it is `new`.
+fn begin_change(paths: &Paths, pinned: &Pinned, scope: ScopeArg, new: bool) -> Result<Option<Held>> {
+    let Some(held) = settle_apps(paths, true)? else { return Ok(None) };
+    check_apps(paths, pinned)?;
+    if matches!(scope, ScopeArg::System) {
+        admit(paths, pinned, None, true)?;
+    }
+    if let Some(commit) = pinned.commit.as_ref().filter(|_| new) {
+        Marker::begin(paths, &LiveRunner, commit, scope.into())?;
+    }
+    Ok(Some(held))
 }
 
 /// Refuses when `applied`, the last `fspec app` commit of `whose` user scope, is not in the spec.
@@ -2267,7 +2405,7 @@ fn check_marker(pinned: &Pinned, applied: &str, whose: &str, strict: bool) -> Re
             _ => return Ok(()),
         },
     };
-    if LiveRunner.run(&fspec_remote::cmd::git_contains(repo, applied, &ours))?.status != 0 {
+    if !fspec_remote::has_app(&LiveRunner, repo, applied, &ours)? {
         return Err(refuse());
     }
     Ok(())
@@ -2323,6 +2461,7 @@ impl Pinned {
             loads_cache: None,
             commit: self.commit.clone(),
             wait,
+            undo_installs: false,
             checkout: self.checkout.clone(),
         })
     }
@@ -2393,16 +2532,25 @@ struct Env<'a> {
     fetch: LiveFetch,
     protect: Vec<String>,
     builders: Vec<fspec_core::resource::Builder>,
+    how: How,
 }
 
 impl<'a> Env<'a> {
-    fn new(paths: &'a Paths, host: &Host, spec_dir: &'a Path, checkout: Option<&'a Path>) -> Result<Env<'a>> {
+    fn new(
+        paths: &'a Paths,
+        spec: &Spec,
+        host: &Host,
+        spec_dir: &'a Path,
+        checkout: Option<&'a Path>,
+    ) -> Result<Env<'a>> {
+        let mut lock = Lock::load(&spec_dir.join("fspec.lock"))?;
+        lock.name_flatpak_remotes(&spec.hosts);
         Ok(Env {
             paths,
             facts: Facts::declared(&host.name, &host.platform, host.system.as_ref())?,
             spec_dir,
             checkout,
-            lock: Lock::load(&spec_dir.join("fspec.lock"))?,
+            lock,
             runner: if is_live(paths) {
                 Box::new(LiveRunner)
             } else {
@@ -2411,6 +2559,7 @@ impl<'a> Env<'a> {
             fetch: LiveFetch::new(),
             protect: host.protect.clone(),
             builders: host.builders.clone(),
+            how: How::default(),
         })
     }
 
@@ -2452,6 +2601,8 @@ impl<'a> Env<'a> {
             builders: &self.builders,
             build_cache: None,
             checkout: self.checkout,
+            upgrade: self.how.upgrade,
+            undo_installs: self.how.undo_installs,
         }
     }
 }
@@ -2470,12 +2621,12 @@ fn merge(plans: Vec<Plan>) -> Plan {
 }
 
 /// The host named on the command line, or this machine's.
-fn named<'s>(spec: &'s fspec_eval::Spec, host: Option<&str>) -> Result<&'s Host> {
+fn named<'s>(spec: &'s Spec, host: Option<&str>) -> Result<&'s Host> {
     spec.host(&host.map(str::to_owned).unwrap_or_else(local_hostname))
 }
 
 /// [`named`], for commands that only ever act on this machine.
-fn select<'s>(spec: &'s fspec_eval::Spec, host: Option<&str>, paths: &Paths) -> Result<&'s Host> {
+fn select<'s>(spec: &'s Spec, host: Option<&str>, paths: &Paths) -> Result<&'s Host> {
     let host = named(spec, host)?;
     if is_live(paths) {
         check_declared(host)?;
@@ -2517,7 +2668,7 @@ fn evaluate_or_hand_over(
     spec_path: &Path,
     early: bool,
     pinned: impl FnOnce() -> Result<Pinned>,
-) -> Result<fspec_eval::Spec> {
+) -> Result<Spec> {
     let err = match bootstrap::evaluate(spec_path) {
         Err(e) if early => e,
         spec => return spec,

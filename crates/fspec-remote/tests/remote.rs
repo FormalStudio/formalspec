@@ -39,12 +39,15 @@ fn fixture(status: &str) -> (tempfile::TempDir, RecordingRunner) {
 fn with_untracked(status: &str, untracked: &str) -> (tempfile::TempDir, RecordingRunner) {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("fspec.lock"), "").unwrap();
+    fs::write(dir.path().join("spec.star"), "hosts = []\n").unwrap();
+    fs::create_dir(dir.path().join("modules")).unwrap();
+    fs::write(dir.path().join("modules/cli.star"), "").unwrap();
     let runner = RecordingRunner::default();
     let git = format!("git -C {}", dir.path().display());
     runner.respond(&format!("{git} rev-parse"), ok("abc123\n"));
     runner.respond(&format!("{git} status"), ok(status));
     runner.respond(&format!("{git} ls-files --others"), ok(untracked));
-    runner.respond(&format!("{git} ls-files"), ok("spec.star\nmodules/cli.star\n"));
+    runner.respond(&format!("{git} ls-files"), ok("spec.star\0modules/cli.star\0"));
     (dir, runner)
 }
 
@@ -57,6 +60,7 @@ fn remote<'a>(dir: &Path, runner: &'a RecordingRunner, dirty: bool) -> Remote<'a
         loads_cache: None,
         commit: None,
         wait: true,
+        undo_installs: false,
         checkout: None,
     }
 }
@@ -204,25 +208,97 @@ fn a_snapshot_ships_whole_under_its_commit_without_asking_git() {
 }
 
 #[test]
-fn a_spec_with_apps_ships_the_fspec_app_commits_its_history_holds() {
+fn a_change_of_fspec_app_over_ssh_takes_a_failed_install_back_there_too() {
     let (dir, runner) = fixture("");
-    fs::write(dir.path().join("apps.star"), "APPS = {}\n").unwrap();
+    runner.respond(PROBE, ok(&probe_json("x86_64-linux", "bazzite")));
+    let h = host("g815", "x86_64-linux", "bazzite");
+    let r = Remote { undo_installs: true, ..remote(dir.path(), &runner, false) };
+    r.apply(&h, "g815", Some("system")).unwrap();
+    let apply = runner.lines().pop().unwrap();
+    assert!(apply.ends_with("apply --local --host g815 --scope system --commit abc123 --undo-installs'"), "{apply}");
+}
+
+/// What the archives given to `tar` hold, by the list on its stdin.
+fn manifests(runner: &RecordingRunner) -> Vec<String> {
+    let calls = runner.calls.lock().unwrap();
+    calls.iter().filter(|c| c.program == "tar").map(|c| c.stdin.clone().unwrap_or_default()).collect()
+}
+
+const FORMAT: &str = "--format=%H%n%(trailers:key=Fspec-Replaces,valueonly)";
+
+/// A checkout whose `git ls-files` prints `tracked`, with the app commits of its history.
+fn listing(tracked: &[&str]) -> (tempfile::TempDir, RecordingRunner) {
+    let dir = tempfile::tempdir().unwrap();
+    let runner = RecordingRunner::default();
+    let git = format!("git -C {}", dir.path().display());
+    runner.respond(&format!("{git} rev-parse"), ok("abc123\n"));
+    runner.respond(&format!("{git} ls-files"), ok(&tracked.iter().map(|f| format!("{f}\0")).collect::<String>()));
+    runner.respond(&format!("{git} rev-list"), ok("aaa111\nbbb222\n"));
+    (dir, runner)
+}
+
+fn put(dir: &Path, rel: &str, text: &str) {
+    let path = dir.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+const WRITTEN: &str = "# Written by `fspec app install` and `uninstall`, whole, so edits here are not kept. \
+                       modules/apps.star turns it into packages.\nAPPS = {}\n";
+/// A list from before fspec wrote a comment line, or one whose comment somebody took out.
+const HEADERLESS: &str = "APPS = {\n    \"g815\": []\n}\n";
+
+#[test]
+fn a_spec_with_a_list_of_apps_ships_the_fspec_app_commits_its_history_holds() {
+    for (file, text) in [("apps.star", HEADERLESS), ("hosts/g815/apps.star", WRITTEN), (".hosts/g815.star", HEADERLESS)]
+    {
+        let (dir, runner) = listing(&["spec.star", file]);
+        put(dir.path(), "spec.star", "hosts = []\n");
+        put(dir.path(), file, text);
+        remote(dir.path(), &runner, false).ship("g815").unwrap();
+        let git = format!("git -C {} rev-list", dir.path().display());
+        assert!(runner.lines().contains(&format!("{git} '--grep=^feat(apps): ' {FORMAT} abc123")), "{file}");
+        assert_eq!(manifests(&runner), [format!("spec.star\n{file}"), ".fspec-app-commits".into()]);
+        let into = runner.lines().pop().unwrap();
+        assert!(into.contains("tar -xf - -C \"$HOME/.cache/fspec/spec/abc123\""), "{into}");
+    }
+}
+
+#[test]
+fn a_list_that_is_not_shipped_is_not_one_of_the_spec() {
+    let (dir, runner) = listing(&["spec.star", "modules/apps.star"]);
+    put(dir.path(), "spec.star", "hosts = []\n");
+    put(dir.path(), "modules/apps.star", "load(\"//apps.star\", \"APPS\")\n");
+    put(dir.path(), "target/old/apps.star", WRITTEN);
+    remote(dir.path(), &runner, false).ship("g815").unwrap();
+    assert_eq!(manifests(&runner), ["spec.star\nmodules/apps.star"]);
+    assert!(!runner.lines().iter().any(|l| l.contains("rev-list")), "{:?}", runner.lines());
+}
+
+#[test]
+fn a_snapshot_ships_whole_so_every_list_in_it_counts() {
+    let (dir, runner) = listing(&[]);
+    put(dir.path(), "spec.star", "hosts = []\n");
+    put(dir.path(), ".hosts/g815.star", HEADERLESS);
     let checkout = tempfile::tempdir().unwrap();
     let git = format!("git -C {} rev-list", checkout.path().display());
-    runner.respond(&git, ok("aaa111\nbbb222\n"));
+    runner.respond(&git, ok("aaa111\n"));
     let r = Remote {
         commit: Some("def456".into()),
         checkout: Some(checkout.path().to_path_buf()),
         ..remote(dir.path(), &runner, false)
     };
     r.ship("g815").unwrap();
-    let lines = runner.lines();
-    assert!(lines.contains(&format!("{git} '--grep=^feat(apps): ' def456")), "{lines:?}");
-    let calls = runner.calls.lock().unwrap();
-    let listed = calls.iter().filter(|c| c.program == "tar").nth(1).unwrap();
-    assert_eq!(listed.stdin.as_deref(), Some(fspec_remote::APP_COMMITS));
-    let into = lines.last().unwrap();
-    assert!(into.contains("tar -xf - -C \"$HOME/.cache/fspec/spec/def456\""), "{lines:?}");
+    assert!(runner.lines().contains(&format!("{git} '--grep=^feat(apps): ' {FORMAT} def456")), "{:?}", runner.lines());
+    assert_eq!(manifests(&runner), [".", ".fspec-app-commits"]);
+}
+
+#[test]
+fn a_file_that_cannot_be_read_fails_the_ship_instead_of_counting_as_no_list() {
+    let (dir, runner) = listing(&["spec.star", "hosts/apps.star"]);
+    put(dir.path(), "spec.star", "hosts = []\n");
+    let err = format!("{:#}", remote(dir.path(), &runner, false).ship("g815").unwrap_err());
+    assert!(err.contains("hosts/apps.star"), "{err}");
 }
 
 #[test]
@@ -235,7 +311,7 @@ fn a_dirty_apply_to_a_host_with_user_passes_ships_the_fspec_app_commits_without_
     h.users = vec![serde_json::from_value(json!({"name": "ana", "modules": true})).unwrap()];
     remote(dir.path(), &runner, true).apply(&h, "g815", None).unwrap();
     let lines = runner.lines();
-    assert!(lines.contains(&format!("{git} '--grep=^feat(apps): ' abc123")), "{lines:?}");
+    assert!(lines.contains(&format!("{git} '--grep=^feat(apps): ' {FORMAT} abc123")), "{lines:?}");
 }
 
 #[test]
@@ -271,9 +347,10 @@ fn a_rev_that_names_no_commit_fails_with_git_s_reason() {
 
 #[test]
 fn a_dirty_ship_is_named_after_its_contents_and_carries_untracked_files() {
-    let (dir, runner) = with_untracked(" M spec.star\n", "new.star\n");
+    let (dir, runner) = with_untracked(" M spec.star\n", "new.star\0");
     fs::write(dir.path().join("spec.star"), "one").unwrap();
     fs::write(dir.path().join("new.star"), "x").unwrap();
+    fs::remove_file(dir.path().join("modules/cli.star")).unwrap();
     let r = remote(dir.path(), &runner, true);
     let first = r.ship("g815").unwrap();
     fs::write(dir.path().join("spec.star"), "two").unwrap();
@@ -442,7 +519,7 @@ impl fspec_core::runner::Runner for Bootstrap {
             self.installed.store(true, Ordering::SeqCst);
         }
         if line.starts_with("git ") && line.contains("ls-files") && !line.contains("--others") {
-            return Ok(ok("spec.star\n"));
+            return Ok(ok("spec.star\0"));
         }
         if line.contains("rev-parse") {
             return Ok(ok("abc123\n"));
@@ -481,6 +558,7 @@ fn an_older_remote_gets_the_locked_engine_before_the_spec() {
         ),
     )
     .unwrap();
+    fs::write(dir.path().join("spec.star"), "hosts = []\n").unwrap();
     let runner = Bootstrap { body: engine_tar(), ..Default::default() };
     let h = host("g815", "x86_64-linux", "bazzite");
     let r = Remote {
@@ -491,6 +569,7 @@ fn an_older_remote_gets_the_locked_engine_before_the_spec() {
         loads_cache: None,
         commit: None,
         wait: true,
+        undo_installs: false,
         checkout: None,
     };
     r.plan(&h, "g815").unwrap();
@@ -574,6 +653,7 @@ fn an_outdated_revision_gets_the_locked_engine_before_the_spec() {
         ),
     )
     .unwrap();
+    fs::write(dir.path().join("spec.star"), "hosts = []\n").unwrap();
     let runner = Bootstrap { body: engine_tar(), outdated_rev: true, ..Default::default() };
     let h = host("g815", "x86_64-linux", "bazzite");
     let r = Remote {
@@ -584,6 +664,7 @@ fn an_outdated_revision_gets_the_locked_engine_before_the_spec() {
         loads_cache: None,
         commit: None,
         wait: true,
+        undo_installs: false,
         checkout: None,
     };
     r.plan(&h, "g815").unwrap();
@@ -608,6 +689,7 @@ fn a_remote_with_no_fspec_gets_the_locked_engine_for_its_declared_platform() {
         ),
     )
     .unwrap();
+    fs::write(dir.path().join("spec.star"), "hosts = []\n").unwrap();
     let runner = Bootstrap { body: engine_tar(), missing: true, ..Default::default() };
     let h = host("g815", "x86_64-linux", "bazzite");
     let r = Remote {
@@ -618,6 +700,7 @@ fn a_remote_with_no_fspec_gets_the_locked_engine_for_its_declared_platform() {
         loads_cache: None,
         commit: None,
         wait: true,
+        undo_installs: false,
         checkout: None,
     };
     r.plan(&h, "g815").unwrap();
@@ -652,6 +735,7 @@ fn an_older_remote_builds_the_locked_engine_when_ci_has_not() {
         format!("[[pkg]]\nname = \"fspec\"\nsource = \"{source}\"\nrev = \"abc\"\n"),
     )
     .unwrap();
+    fs::write(dir.path().join("spec.star"), "hosts = []\n").unwrap();
     let runner = Bootstrap { body: engine_tar(), ..Default::default() };
     let h = host("g815", "x86_64-linux", "bazzite");
     let r = Remote {
@@ -662,6 +746,7 @@ fn an_older_remote_builds_the_locked_engine_when_ci_has_not() {
         loads_cache: None,
         commit: None,
         wait: true,
+        undo_installs: false,
         checkout: None,
     };
     r.plan(&h, "g815").unwrap();
@@ -693,6 +778,7 @@ fn a_host_with_builders_has_them_build_the_locked_engine() {
         format!("[[pkg]]\nname = \"fspec\"\nsource = \"{source}\"\nrev = \"abc\"\n"),
     )
     .unwrap();
+    fs::write(dir.path().join("spec.star"), "hosts = []\n").unwrap();
     let runner = Bootstrap { body: engine_tar(), ..Default::default() };
     let mut h = host("g815", "x86_64-linux", "bazzite");
     h.builders = vec![serde_json::from_value(json!({"name": "big", "routes": ["big.ts"]})).unwrap()];
@@ -704,6 +790,7 @@ fn a_host_with_builders_has_them_build_the_locked_engine() {
         loads_cache: None,
         commit: None,
         wait: true,
+        undo_installs: false,
         checkout: None,
     };
     r.plan(&h, "g815").unwrap();

@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use fspec_core::apply::Cx;
-use fspec_core::journal::{Journal, Undo, remove_any};
+use fspec_core::journal::{Journal, Moves, Undo, remove_any};
 use fspec_core::resource::Repo;
-use fspec_core::runner::Cmd;
+use fspec_core::runner::{Cmd, Output};
 
-use crate::family::{zypper, zypper_refresh};
+use crate::family::{attribute, solvables, zypper, zypper_refresh};
 
 use fspec_core::zypp::{REPOS_SKIPPED, SCRIPT_FAILED, SNAPSHOT_REPOS, SNAPSHOT_VAR as VAR, pinned, snapshot_repo};
 
@@ -90,11 +90,99 @@ fn remove(alias: &str) -> Cmd {
     zypper(["removerepo", alias])
 }
 
+fn dist_upgrade() -> Cmd {
+    zypper(["dist-upgrade", "--auto-agree-with-licenses"])
+}
+
+/// Every installed package with its version, a line each.
+fn versions() -> Cmd {
+    Cmd::new("rpm").args(["-qa", "--qf", r"%{NAME} %{VERSION}-%{RELEASE}.%{ARCH}\n"])
+}
+
+/// What the dist-upgrade `dup` would move, by zypper's own word. `None` where the solver stops.
+fn plan(cx: &Cx, dup: &Cmd) -> Result<Option<Moves>> {
+    let mut ask = dup.clone().arg("--dry-run");
+    ask.args.insert(0, "--xmlout".into());
+    let out = cx.runner.run(&ask)?;
+    if out.status != 0 {
+        return Ok(None);
+    }
+    let (from, to) = planned(&out.stdout);
+    Ok(Some(Moves { present: versions(), finish: dup.clone(), from, to, pending: None, done: false }))
+}
+
+/// The lines [`versions`] prints of what a dry run says goes and comes.
+fn planned(xml: &str) -> (Vec<String>, Vec<String>) {
+    // rpm prints no epoch.
+    let line = |name: &str, edition: &str, arch: &str| {
+        let edition = edition.split_once(':').map_or(edition, |(_, rest)| rest);
+        format!("{name} {edition}.{arch}")
+    };
+    let (mut from, mut to) = (vec![], vec![]);
+    let kept = xml.split("<to-remove>").enumerate().filter_map(|(i, part)| match i {
+        0 => Some(part),
+        _ => part.split_once("</to-remove>").map(|(_, rest)| rest),
+    });
+    for tag in kept.flat_map(solvables) {
+        let of = |key: &str| attribute(tag, key);
+        let (Some(name), Some(edition), Some(arch)) = (of("name"), of("edition"), of("arch")) else { continue };
+        let new = line(name, edition, arch);
+        let old = of("edition-old").map(|old| line(name, old, of("arch-old").unwrap_or(arch)));
+        if old.as_ref() != Some(&new) {
+            to.push(new);
+            from.extend(old);
+        }
+    }
+    (from, to)
+}
+
+/// The dist-upgrade `dup`, with what it is about to move journaled ahead of it. Where the solver
+/// stops, its answer is that of the dry run, which cannot start anything after all.
+fn dup(cx: &Cx, dup: &Cmd, record: &mut dyn FnMut(Option<Moves>) -> Result<()>) -> Result<Output> {
+    let Some(moves) = plan(cx, dup)? else {
+        let out = cx.runner.run(&dup.clone().arg("--dry-run"))?;
+        if out.status == 0 {
+            bail!("`{dup}` did not run: zypper gave two answers to what it would do")
+        }
+        return Ok(out);
+    };
+    record(Some(moves))?;
+    let out = cx.runner.run(dup)?;
+    if committed(dup, &out) {
+        record(None)?;
+    }
+    Ok(out)
+}
+
+/// [`dup`] for a move to another snapshot, which a rollback takes back.
+fn reversible(cx: &Cx, journal: &mut Journal, cmd: &Cmd) -> Result<Output> {
+    dup(cx, cmd, &mut |moves| match moves {
+        Some(moves) => journal.reversible(moves),
+        None => journal.moved(),
+    })
+}
+
+/// Bring every package to what the repos have now: the snapshot stands, and `repo(...)` ones move.
+/// Those repos keep no older versions, so nothing takes this back.
+pub(crate) fn upgrade(cx: &Cx, journal: &mut Journal) -> Result<()> {
+    let cmd = dist_upgrade();
+    let out = dup(cx, &cmd, &mut |moves| match moves {
+        Some(moves) => journal.upgrading(moves),
+        None => journal.moved(),
+    })?;
+    match committed(&cmd, &out) {
+        true => wait_for_dns(cx),
+        false => bail!("`{cmd}` exited {}: {}\n{}", out.status, out.stderr.trim(), out.stdout.trim()),
+    }
+}
+
 /// Point the distro repos at `snapshot` and move every installed package to it. A rollback
-/// puts the old repos back first, then runs the same upgrade against them.
+/// puts the old repos back first, then runs the same upgrade against them. A host that was not on a
+/// snapshot before has none to go back to, and keeps the packages.
 pub(crate) fn move_to(cx: &Cx, journal: &mut Journal, snapshot: &str, declared: &[String]) -> Result<()> {
     let known = repos(cx);
-    let dup = zypper(["dist-upgrade", "--auto-agree-with-licenses"]);
+    let dup = dist_upgrade();
+    let from = live_snapshot(cx);
 
     let var = var_path(cx);
     journal.backup(&var)?;
@@ -121,8 +209,13 @@ pub(crate) fn move_to(cx: &Cx, journal: &mut Journal, snapshot: &str, declared: 
         journal.record(Undo::Run { cmd: zypper(["modifyrepo", "--enable"]).args(rolling.iter().copied()) })?;
         cx.runner.check(&zypper(["modifyrepo", "--disable"]).args(rolling.iter().copied()))?;
     }
-    cx.runner.check(&zypper_refresh(["--force"]).args(SNAPSHOT_REPOS.map(|(a, _)| a)))?;
-    let mut out = cx.runner.run(&dup)?;
+    let refresh = zypper_refresh(["--force"]).args(SNAPSHOT_REPOS.map(|(a, _)| a));
+    if from.is_some() {
+        let (refresh, cmd) = (refresh.clone(), dup.clone());
+        journal.record(Undo::Reverse { refresh, cmd, moves: None })?;
+    }
+    cx.runner.check(&refresh)?;
+    let mut out = reversible(cx, journal, &dup)?;
     let mut text = format!("{}\n{}", out.stdout, out.stderr);
     // dist-upgrade refuses to start while an enabled repo has no usable metadata, since it could
     // not tell that repo's packages from orphans. Such a repo sits out the move; the next apply's
@@ -137,11 +230,10 @@ pub(crate) fn move_to(cx: &Cx, journal: &mut Journal, snapshot: &str, declared: 
             journal.record(Undo::Run { cmd: zypper(["modifyrepo", "--enable"]).arg(&repo.alias) })?;
             cx.runner.check(&zypper(["modifyrepo", "--disable"]).arg(&repo.alias))?;
         }
-        out = cx.runner.run(&dup)?;
+        out = reversible(cx, journal, &dup)?;
         text = format!("{}\n{}", out.stdout, out.stderr);
     }
     if committed(&dup, &out) {
-        journal.record(Undo::Run { cmd: dup })?;
         return wait_for_dns(cx);
     }
     if out.status != 4 {
@@ -160,7 +252,7 @@ const UNREFRESHED: &str = "have not been refreshed because of an error";
 
 /// Whether the transaction is in. A failed rpm scriptlet (107) leaves every package installed,
 /// so undoing the move for it would downgrade the whole system over one package's script.
-fn committed(cmd: &Cmd, out: &fspec_core::runner::Output) -> bool {
+fn committed(cmd: &Cmd, out: &Output) -> bool {
     if out.status == SCRIPT_FAILED {
         eprintln!("fspec: `{cmd}` installed, but an rpm scriptlet failed; see /var/log/zypp/history");
     }
@@ -189,7 +281,7 @@ pub(crate) fn refresh(cx: &Cx) -> Result<()> {
 /// it or removing an application. Lock each such package for this transaction, never permanently.
 fn keep_obsolete(cx: &Cx, journal: &mut Journal, dup: &Cmd, text: &str, declared: &[String]) -> Result<()> {
     let mut retained = Vec::new();
-    let mut out = fspec_core::runner::Output { status: 4, stdout: text.into(), stderr: String::new() };
+    let mut out = Output { status: 4, stdout: text.into(), stderr: String::new() };
     // Each retry can reveal a dependency the last one hid; one that names nothing new will not
     // resolve by retaining more.
     while out.status == 4 {
@@ -206,7 +298,7 @@ fn keep_obsolete(cx: &Cx, journal: &mut Journal, dup: &Cmd, text: &str, declared
             cx.runner.check(&lock)?;
             retained.push(name);
         }
-        out = cx.runner.run(dup)?;
+        out = reversible(cx, journal, dup)?;
     }
     let done = committed(dup, &out);
     if !done && out.status != 4 {
@@ -225,11 +317,6 @@ fn keep_obsolete(cx: &Cx, journal: &mut Journal, dup: &Cmd, text: &str, declared
         }
     }
     if done {
-        for name in &retained {
-            journal
-                .record(Undo::Run { cmd: zypper(["addlock", "--comment", "fspec snapshot transition"]).arg(name) })?;
-        }
-        journal.record(Undo::Run { cmd: dup.clone() })?;
         return Ok(());
     }
     resolve_retained(cx, journal, dup, &retained, declared)
@@ -263,7 +350,7 @@ fn resolve_retained(cx: &Cx, journal: &mut Journal, dup: &Cmd, retained: &[Strin
     if text.lines().any(|l| l.trim_start().starts_with("break ") || l.contains("ignoring some of its dependencies")) {
         bail!("retaining the installed dependencies would break a dependency")
     }
-    let result = cx.runner.run(&forced)?;
+    let result = reversible(cx, journal, &forced)?;
     for name in retained {
         let unlock = zypper(["removelock"]).arg(name);
         let cleanup = cx.runner.run(&unlock)?;
@@ -274,10 +361,6 @@ fn resolve_retained(cx: &Cx, journal: &mut Journal, dup: &Cmd, retained: &[Strin
     if !committed(&forced, &result) {
         bail!("`{forced}` exited {}: {}\n{}", result.status, result.stderr.trim(), result.stdout.trim())
     }
-    for name in retained {
-        journal.record(Undo::Run { cmd: zypper(["addlock", "--comment", "fspec snapshot transition"]).arg(name) })?;
-    }
-    journal.record(Undo::Run { cmd: dup.clone() })?;
     Ok(())
 }
 
@@ -358,11 +441,9 @@ pub(crate) fn check_solvable(cx: &Cx, names: &[String]) -> Result<()> {
 pub(crate) fn held(cx: &Cx, dropped: &[String], declared: &[String]) -> Result<Vec<(String, String)>> {
     let mut names: Vec<String> = declared.iter().filter(|n| !n.starts_with('!')).cloned().collect();
     // A capability (`pkgconfig(pam)`, a file path) is removed under its provider's name.
-    let caps: Vec<String> = names.iter().filter(|n| n.contains('(') || n.starts_with('/')).cloned().collect();
+    let caps: Vec<String> = names.iter().filter(|n| is_capability(n)).cloned().collect();
     if !caps.is_empty() {
-        let cmd = Cmd::new("rpm").args(["-q", "--whatprovides", "--qf", r"%{NAME}\n"]).args(caps);
-        let out = cx.runner.run(&cmd)?.stdout;
-        names.extend(out.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains(' ')).map(str::to_string));
+        names.extend(providers(cx, caps)?);
     }
     let mut out = Vec::new();
     for name in dropped {
@@ -374,6 +455,17 @@ pub(crate) fn held(cx: &Cx, dropped: &[String], declared: &[String]) -> Result<V
         }
     }
     Ok(out)
+}
+
+pub(crate) fn is_capability(name: &str) -> bool {
+    name.contains('(') || name.starts_with('/')
+}
+
+/// The installed packages that provide `capabilities`, by rpm.
+pub(crate) fn providers(cx: &Cx, capabilities: Vec<String>) -> Result<Vec<String>> {
+    let cmd = Cmd::new("rpm").args(["-q", "--whatprovides", "--qf", r"%{NAME}\n"]).args(capabilities);
+    let out = cx.runner.run(&cmd)?.stdout;
+    Ok(out.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains(' ')).map(str::to_string).collect())
 }
 
 /// The packages a `zypper remove` run lists under "going to be REMOVED".
@@ -577,6 +669,29 @@ pub(crate) fn repo_drift(cx: &Cx, r: &Repo) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dry_run_says_which_versions_go_and_come() {
+        let xml = r#"<stream><install-summary>
+<to-upgrade>
+<solvable type="package" name="gimp" edition="1:3.0-2.1" arch="x86_64" edition-old="1:2.10-1.1" arch-old="x86_64" summary="a &gt; b">
+<description>x</description></solvable>
+</to-upgrade>
+<to-install>
+<solvable type="package" name="kernel-default" edition="6.12-1.1" arch="x86_64"/>
+<solvable type="pattern" name="base" edition="1-1" arch="x86_64"/>
+</to-install>
+<to-remove>
+<solvable type="package" name="old" edition="1-1" arch="noarch"/>
+</to-remove>
+<to-change-vendor>
+<solvable type="package" name="same" edition="1-1" arch="noarch" edition-old="1-1" arch-old="noarch"/>
+</to-change-vendor>
+</install-summary></stream>"#;
+        let (from, to) = planned(xml);
+        assert_eq!(from, ["gimp 2.10-1.1.x86_64"]);
+        assert_eq!(to, ["gimp 3.0-2.1.x86_64", "kernel-default 6.12-1.1.x86_64"]);
+    }
 
     #[test]
     fn rolling_repos_are_the_stock_tumbleweed_ones() {

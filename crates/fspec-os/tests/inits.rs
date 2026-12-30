@@ -47,6 +47,8 @@ fn apply(host: &str) -> Run {
         builders: &[],
         build_cache: None,
         checkout: None,
+        upgrade: false,
+        undo_installs: false,
     };
     for scope in [Scope::System, Scope::User] {
         let state = State::load(&state_dir(&run.paths, scope).join("state.json")).unwrap();

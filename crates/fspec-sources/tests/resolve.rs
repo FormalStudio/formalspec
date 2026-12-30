@@ -255,7 +255,8 @@ fn runner_backed_sources() {
         "git ls-remote https://h/r main",
         Output { stdout: "deadbeef\trefs/heads/main\n".into(), ..Default::default() },
     );
-    let cx = cx(&fetch, &runner);
+    let mut cx = cx(&fetch, &runner);
+    cx.local.0 = "x86_64-linux".into();
     let kate = resolve(
         &pkg(json!({"name": "kate", "source": {"kind": "flatpak", "id": "org.kde.kate", "remote": "kde"}})),
         &[],

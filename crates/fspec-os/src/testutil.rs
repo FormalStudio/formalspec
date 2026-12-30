@@ -64,6 +64,8 @@ impl World {
             builders: &[],
             build_cache: None,
             checkout: None,
+            upgrade: false,
+            undo_installs: false,
         }
     }
 }

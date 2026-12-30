@@ -224,6 +224,10 @@ impl Runner for AsUser<'_> {
     fn github_token(&self) -> Option<String> {
         self.inner.github_token()
     }
+
+    fn only_logs(&self) -> bool {
+        self.inner.only_logs()
+    }
 }
 
 /// A build's inner step ends with it, failed or not.

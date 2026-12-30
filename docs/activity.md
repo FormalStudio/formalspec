@@ -3,7 +3,7 @@
 `fspec apply`, `fspec update`, `fspec rollback`, `fspec run` and `fspec app` say what they are doing on a local socket while
 they run, so a desktop shell can show them as live activity instead of a terminal. This is the
 protocol, version 1. The write side is `crates/fspec-core/src/activity.rs`; `fspec activity`
-prints it.
+prints it, and `fspec activity --dir` prints the directory below, made if it was not there.
 
 ## Where
 
@@ -77,16 +77,18 @@ Readers never write. Lines with a `v` the reader does not know are skipped.
   "keys": ["pkg:firefox", "pkg:git"],
   "step": null,
   "result": null,
-  "error": null
+  "error": null,
+  "cancellable": false,
+  "outcome": null
 }
 ```
 
 | Field | Meaning |
 | --- | --- |
 | `id` | Opaque and unique, stable for the operation's life; the socket's file name |
-| `kind` | `apply`, `update`, `rollback`, `run`, `install`, `uninstall` or `undo`. A `plan` is an operation too, but only for the status bar of the terminal that ran it: it is never published |
-| `source` | Opaque. Operations with equal sources are one row: applies of one host, updates of one spec. `fspec:<kind>:<host>`, `fspec:update:<spec dir>`, `fspec:apply:all`, `fspec:run:<package>`, `fspec:install:<search id>`, `fspec:uninstall:<search id>`, `fspec:undo:<host>` |
-| `title` | A sentence for people: `Applying g815`, `Updating fspec.lock`, `Rolling back e1504g`, `Running ripgrep`, `Installing Firefox`, `Uninstalling Firefox`; an undo starts as `Undoing the last change on g815` and takes the install's or uninstall's title once it has found the change |
+| `kind` | `apply`, `update`, `rollback`, `run`, `install`, `uninstall`, `undo` or `upgrade`. A `plan` is an operation too, but only for the status bar of the terminal that ran it: it is never published |
+| `source` | Opaque. Operations with equal sources are one row: applies of one host, updates of one spec. `fspec:<kind>:<host>`, `fspec:update:<spec dir>`, `fspec:apply:all`, `fspec:run:<package>`, `fspec:install:<search id>`, `fspec:uninstall:<search id>`, `fspec:update:<search id>` (`fspec app update`), `fspec:undo:<host>`, `fspec:upgrade:<host>` |
+| `title` | A sentence for people: `Applying g815`, `Updating fspec.lock`, `Rolling back e1504g`, `Running ripgrep`, `Installing Firefox`, `Uninstalling Firefox`, `Updating Firefox`, `Upgrading g815`; an undo starts as `Undoing the last change on g815` and takes the install's or uninstall's title once it has found the change |
 | `host` | The host being changed (an install's included), `null` for an update, a run and `apply --all` |
 | `pid` | The fspec process |
 | `started`, `updated` | Milliseconds since the epoch: when it started and when the step last changed |
@@ -99,6 +101,16 @@ Readers never write. Lines with a `v` the reader does not know are skipped.
 | `step` | What the work in `item` is doing inside itself, for one that runs for minutes (a source build), else `null`: `{name, progress, stalled}`, below |
 | `result` | On success: `{changes, summary}`, the number of changes made and a sentence (`12 changes`, `no changes`, `3 lock entries changed`; a run's is `started`, with 0) |
 | `error` | On failure: the error as fspec prints it |
+| `cancellable` | Whether a `SIGTERM` to the process group of `pid` ends it with everything as it was. `true` for a change of `fspec app` until just before the machine changes, else `false` |
+| `outcome` | How a change of `fspec app` ended: `{state, commit, pushed, code, packages}`, below. `null` while it runs and for every other kind |
+
+`state` says that the command worked; `outcome.state` says what became of the change. They differ where
+it matters most: an install by an account that cannot change the system succeeds with `recorded`, and
+the package is not there yet. It is `applied`, `pending-push`, `recorded` or `failed`, and what each
+means for the machine and the spec is under [How it ended](shell-install.md#how-it-ended).
+
+`fspec app result <id> --json` prints the last line of a change that is over, with `"type":"result"`,
+for a reader that was not connected when it ended. No socket sends that type.
 
 `phase`, in the order an operation passes through them:
 
@@ -112,8 +124,8 @@ Readers never write. Lines with a `v` the reader does not know are skipped.
 | `committing` | apply, rollback | Changing the machine, in phase order under the journal |
 | `resolving` | update, run | Asking upstream for each package's newest version (a run only before its first start, or with `--update`) |
 | `writing` | update | Writing `fspec.lock` |
-| `resolving` | install, uninstall, undo | An undo first finds the newest `fspec app` commit to invert, then the same as an install's: reading `apps.star` at the upstream tip and resolving the new package into `fspec.lock`; then `committing` (item `spec`) while the commit is written, then an apply's own phases |
-| `pushing` | install, uninstall, undo | Pushing the commit it applied to the spec's upstream branch |
+| `resolving` | install, uninstall, `fspec app update`, undo, upgrade | An undo first finds the newest `fspec app` commit to invert, then the same as an install's: reading `apps.star` at the upstream tip and resolving the new package into `fspec.lock`; then `committing` (item `spec`) while the commit is written, then an apply's own phases |
+| `pushing` | install, uninstall, `fspec app update`, undo, upgrade | Pushing the commit it applied to the spec's upstream branch |
 | `preparing` | run | Unpacking into the user store and linking its commands, or downloading a Flathub app into fspec's flatpak installation; the run succeeds when the command starts, not when it exits |
 
 `progress.unit` is `resources` (apply and rollback: one per resource the plan changes, counted in
@@ -130,6 +142,8 @@ not a frozen `0/1`:
 "step": {"name": "compiling", "progress": {"done": 120, "total": 450, "unit": "units"}, "stalled": false}
 ```
 
+- For a build from the AUR `name` is `building yay-bin 13.1.1-1: ` and makepkg's own heading, and
+  `progress` is `null`. For every other build:
 - `name` is the build's phase: `building` until a line says more, then `fetching dependencies`
   (apt, cargo or git downloading), `installing dependencies` (dpkg unpacking), `compiling`, and
   `packaging` once the build commands are done and fspec packs what they made.

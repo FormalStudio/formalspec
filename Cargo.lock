@@ -1601,6 +1601,7 @@ dependencies = [
  "fspec-files",
  "fspec-store",
  "fspec-switch",
+ "libc",
  "serde",
  "serde_json",
  "sha2 0.11.1",

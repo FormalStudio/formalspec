@@ -50,12 +50,23 @@ fn pacman_asks_pacman_on_arch() {
     let url = "https://mirror/extra/os/x86_64/htop-3.4.1-1-x86_64.pkg.tar.zst";
     let fetch = MapFetch::default().with(url, "hello");
     let runner = RecordingRunner::default();
-    answer(&runner, "pacman -Sddp", &format!("htop|3.4.1-1|{url}\n"));
+    answer(&runner, "pacman -Sddp", &format!("htop|3.4.1-1|extra|{url}\n"));
     let cx = on(&fetch, &runner, "x86_64-linux", "arch");
     let locked = resolve_on(&pkg("pacman", "htop", &[]), &["x86_64-linux"], &cx).unwrap();
-    assert_eq!(runner.lines(), ["pacman -Sddp --print-format %n|%v|%l htop"]);
+    assert_eq!(runner.lines(), ["pacman -Sddp --print-format %n|%v|%r|%l htop"]);
     assert_eq!(locked.version.as_deref(), Some("3.4.1-1"));
     assert_eq!(locked.artifacts["x86_64-linux"].url.as_deref(), Some(url));
+
+    // Once the file is in pacman's cache, pacman answers with that.
+    let runner = RecordingRunner::default();
+    answer(
+        &runner,
+        "pacman -Sddp",
+        "htop|3.4.1-1|extra|file:///var/cache/pacman/pkg/htop-3.4.1-1-x86_64.pkg.tar.zst\n",
+    );
+    answer(&runner, "pacman-conf --repo extra Server", "https://mirror/extra/os/x86_64\nhttps://other/extra\n");
+    let cx = on(&fetch, &runner, "x86_64-linux", "arch");
+    assert_eq!(resolve_on(&pkg("pacman", "htop", &[]), &["x86_64-linux"], &cx).unwrap(), locked);
 }
 
 #[test]
@@ -149,7 +160,7 @@ fn a_cachyos_host_takes_cachyos_builds_ahead_of_arch_ones() {
     let file = format!("{m}/x86_64_v3/cachyos-extra-v3/linux-cachyos-eac-7.3.7-2-x86_64.pkg.tar.zst");
     let fetch = fetch.with(&file, "hello");
     let runner = RecordingRunner::default();
-    answer(&runner, "pacman -Sddp", &format!("linux-cachyos-eac|7.3.7-2|{file}\n"));
+    answer(&runner, "pacman -Sddp", &format!("linux-cachyos-eac|7.3.7-2|cachyos-extra-v3|{file}\n"));
     let cx = on(&fetch, &runner, "x86_64-linux", "cachyos");
     let cachyos = PacmanRepos::Cachyos { march: Some("v3".into()) };
     let from = |name: &str, repos: &PacmanRepos| {
@@ -157,7 +168,7 @@ fn a_cachyos_host_takes_cachyos_builds_ahead_of_arch_ones() {
     };
 
     let locked = from("linux-cachyos-eac", &cachyos).unwrap();
-    assert_eq!(runner.lines(), ["pacman -Sddp --print-format %n|%v|%l linux-cachyos-eac"]);
+    assert_eq!(runner.lines(), ["pacman -Sddp --print-format %n|%v|%r|%l linux-cachyos-eac"]);
     // An Arch host never takes a CachyOS build, even from a CachyOS machine.
     let err = from("linux-cachyos-eac", &PacmanRepos::Arch).unwrap_err().to_string();
     assert!(err.contains("neither the core nor the extra repo"), "{err}");
@@ -231,7 +242,7 @@ fn an_aurora_hosts_packages_lock_by_name_once_a_repo_has_them() {
         let cx = on(&fetch, &runner, local, "archarm");
         let from = |names: &[&str]| {
             let p = pkg("pacman", "p", names);
-            resolve_from(&p, &platforms(&["aarch64-linux"]), None, &PacmanRepos::Aurora, &cx)
+            resolve_from(&p, &platforms(&["aarch64-linux"]), None, &PacmanRepos::AURORA, &cx)
         };
         for names in [&["mesa-aurora"][..], &["mesa"], &["gnome"], &["opengl-driver", "gnome-shell"]] {
             let locked = from(names).unwrap();
@@ -247,6 +258,6 @@ fn an_aurora_hosts_packages_lock_by_name_once_a_repo_has_them() {
     fetch.bodies.retain(|url, _| !url.contains("/extra/"));
     let cx = on(&fetch, &runner, "x86_64-linux", "arch");
     let gone = pkg("pacman", "gnome", &[]);
-    let err = resolve_from(&gone, &platforms(&["aarch64-linux"]), None, &PacmanRepos::Aurora, &cx).unwrap_err();
+    let err = resolve_from(&gone, &platforms(&["aarch64-linux"]), None, &PacmanRepos::AURORA, &cx).unwrap_err();
     assert!(err.to_string().contains("reading Aurora's repos"), "{err}");
 }

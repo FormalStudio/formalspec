@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use fspec_core::apply::{Backend, Cx, Op, Phase, Records};
 use fspec_core::facts::Os;
-use fspec_core::journal::Journal;
+use fspec_core::journal::{Journal, Undo};
 use fspec_core::par;
 use fspec_core::resource::{Pkg, Resource, Source};
 use fspec_core::runner::Cmd;
@@ -201,9 +201,9 @@ impl Backend for AtollBackend {
         Ok(())
     }
 
-    /// No undo is journaled: atoll keeps no copy of an app it replaced or removed to put back, so
-    /// a failed apply keeps what atoll did and the next one converges from there.
-    fn commit(&self, cx: &Cx, ops: &[Op], staging: &Path, _journal: &mut Journal) -> Result<Records> {
+    /// Nothing journals a replacement or a removal: atoll keeps no copy of the app to put back, so a
+    /// failed apply keeps what atoll did and the next one converges from there.
+    fn commit(&self, cx: &Cx, ops: &[Op], staging: &Path, journal: &mut Journal) -> Result<Records> {
         let mut records = Records::new();
         let had = |op: &Op| op.current.as_ref().and_then(|e| text(&e.record, "bundle_id"));
         // An atoll that cannot list its apps cannot uninstall them either (it may be removed
@@ -222,11 +222,20 @@ impl Backend for AtollBackend {
             let Some(d) = &op.desired else { continue };
             let p = pkg(&d.resource)?;
             let (_, hash) = artifact(cx, p)?;
-            let Some(app) =
-                install(cx, &bundle(&staged(staging, p))?).with_context(|| format!("installing {}", op.key))?
-            else {
-                continue;
-            };
+            let path = bundle(&staged(staging, p))?;
+            let before = if cx.undo_installs { installed(cx)? } else { None };
+            if before.is_some() {
+                // Only atoll's answer names the app.
+                let present = Cmd::new("atoll").args(["list", "--json"]);
+                let before = cx.runner.check(&present)?.stdout.lines().map(str::to_string).collect();
+                let how = "take an app that should not be there away with `atoll uninstall <bundle id>`".to_string();
+                journal.record(Undo::Unsure { present, before, how })?;
+            }
+            let Some(app) = install(cx, &path).with_context(|| format!("installing {}", op.key))? else { continue };
+            if let Some(apps) = before {
+                let new = !apps.iter().any(|a| a.bundle_id == app.bundle_id);
+                journal.settle(new.then(|| Undo::Run { cmd: uninstall_cmd(&app.bundle_id) }))?;
+            }
             if let Some(old) = had(op).filter(|old| *old != app.bundle_id) {
                 // A failed apply may have removed it already.
                 if installed(cx)?.is_none_or(|apps| apps.iter().any(|a| a.bundle_id == old)) {

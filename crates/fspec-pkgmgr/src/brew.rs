@@ -1,15 +1,15 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use fspec_core::apply::{Backend, Cx, Op, Phase, Records};
 use fspec_core::facts::Os;
-use fspec_core::journal::{Journal, Undo};
+use fspec_core::journal::{Adds, Journal, Undo};
 use fspec_core::par;
 use fspec_core::resource::{Pkg, PkgMode, Resource, Source};
 use fspec_core::runner::Cmd;
 use fspec_core::state::Entry;
-use serde_json::Map;
+use serde_json::{Map, Value};
 
 use crate::{locked, pkg, query};
 
@@ -96,24 +96,71 @@ fn same_version(installed: &str, locked: &str) -> bool {
     installed == locked || base == locked
 }
 
-/// No undo: a failed apply keeps what it installed (see `pkgs::install`).
-fn install(cx: &Cx, w: &Want) -> Result<Option<String>> {
+/// The formulae and the casks installing `f` puts in, itself included. A formula and a cask can have
+/// the same name.
+fn brings(cx: &Cx, by: &By, f: &Formula) -> Result<(Vec<String>, Vec<String>)> {
+    let (mut formulae, mut casks) = (vec![], vec![]);
+    if !f.cask {
+        formulae.push(f.name.clone());
+    } else {
+        casks.push(f.name.clone());
+        let mut at = 0;
+        while let Some(cask) = casks.get(at) {
+            let info = cx.runner.check(&brew(by).args(["info", "--json=v2", "--cask", cask]))?.stdout;
+            let info: Value = serde_json::from_str(&info).with_context(|| format!("reading what cask {cask} needs"))?;
+            let needs = |kind: &str| -> Vec<String> {
+                let list = info["casks"][0]["depends_on"][kind].as_array();
+                list.into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect()
+            };
+            formulae.extend(needs("formula"));
+            for cask in needs("cask") {
+                if !casks.contains(&cask) {
+                    casks.push(cask);
+                }
+            }
+            at += 1;
+        }
+    }
+    if !formulae.is_empty() {
+        let deps = cx.runner.check(&brew(by).args(["deps", "--formula", "--union"]).args(&formulae))?.stdout;
+        formulae.extend(deps.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()));
+    }
+    let bare = |names: Vec<String>| names.iter().map(|n| n.rsplit('/').next().unwrap_or(n).to_string()).collect();
+    Ok((bare(formulae), bare(casks)))
+}
+
+/// A failed apply keeps what it installed (see `pkgs::run_new`), unless [`Cx::undo_installs`].
+fn install(cx: &Cx, journal: &mut Journal, w: &Want) -> Result<Option<String>> {
     let (f, by) = (&w.formula, &w.by);
     // `brew install` upgrades an installed formula that is behind. One that is already there
     // (installed by hand, or by another scope before `brew_user`) is taken as it is.
     if let Some(v) = version(cx, by, f)? {
         return Ok(Some(v));
     }
-    let install = match &f.tap {
-        // The tap stays when the package goes: other packages may come from it.
+    // The tap stays when the package goes: other packages may come from it.
+    let full = match &f.tap {
         Some(tap) => {
             cx.runner.check(&brew(by).args(["tap", tap]))?;
-            let c = brew(by).arg("install");
-            if f.cask { c.arg("--cask") } else { c }.arg(format!("{tap}/{}", f.name))
+            Formula { name: format!("{tap}/{}", f.name), cask: f.cask, tap: None }
         }
-        None => cmd(by, "install", f),
+        None => Formula { name: f.name.clone(), cask: f.cask, tap: None },
     };
+    let mut adding = vec![];
+    if cx.undo_installs {
+        let (formulae, casks) = brings(cx, by, &full)?;
+        // A cask has to be gone before the formulae it needs go.
+        for (kind, planned) in [("--formula", formulae), ("--cask", casks)] {
+            if planned.is_empty() {
+                continue;
+            }
+            let present = brew(by).args(["list", kind, "-1"]);
+            let adds = Adds { cmd: brew(by).args(["uninstall", kind]), present, users: None };
+            adding.push(journal.adds(cx.runner, adds, planned)?);
+        }
+    }
+    let install = cmd(by, "install", &full);
     let out = cx.runner.run(&install)?;
+    adding.into_iter().for_each(|a| a.unannounced(cx.runner));
     if out.status != 0 {
         match by.user.as_deref() {
             // A `pkg` installer cask runs `sudo installer`; brew_user has no password to give.
@@ -240,11 +287,11 @@ impl Backend for BrewBackend {
             };
             let w = want(cx, pkg(&d.resource)?)?;
             let installed = match had {
-                None => install(cx, &w)?,
+                None => install(cx, journal, &w)?,
                 Some((f, _)) if f == w.formula => adjust(cx, &w)?,
                 Some((f, by)) => {
                     uninstall(cx, journal, &by, &f)?;
-                    install(cx, &w)?
+                    install(cx, journal, &w)?
                 }
             };
             let mut rec = Map::new();

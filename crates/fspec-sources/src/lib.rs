@@ -4,6 +4,7 @@
 mod age;
 pub mod appstream;
 mod aqua;
+pub mod aur;
 pub mod aurora;
 mod cargo;
 pub mod catalog;
@@ -15,20 +16,21 @@ mod github;
 mod hash;
 pub mod mac;
 mod npm;
+pub mod pacman;
 mod python;
 mod service;
 mod snapshot;
 pub mod update;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Result, anyhow};
 use fspec_core::facts::Facts;
 use fspec_core::fetch::Fetch;
-use fspec_core::lock::{Artifact, LockedPkg};
-use fspec_core::resource::{Channel, DistroPkgs, Pkg, Source};
+use fspec_core::lock::{Artifact, Lock, LockedPkg};
+use fspec_core::resource::{Channel, DistroPkgs, Host, Pkg, Source};
 use fspec_core::runner::Runner;
 
 pub use age::parse_age;
@@ -46,12 +48,23 @@ pub struct Cx<'a> {
     pub spec_dir: PathBuf,
     pub(crate) registry: OnceLock<aqua::Registry>,
     /// Every name in an Aurora host's pacman repos, read once per update, or why it could not be.
-    pub(crate) aurora: OnceLock<Result<BTreeSet<String>, String>>,
+    pub(crate) aurora: OnceLock<Result<distro::Offers, String>>,
     /// What each artifact an Aurora host may run was built for: read by this update, or recorded in
     /// the lock it started from.
     pub(crate) known: Mutex<BTreeMap<fex::Read, fspec_store::fex::Machine>>,
     /// The GitHub releases this update resolved to.
     pub(crate) releases: Mutex<Vec<github::Release>>,
+    pub(crate) repos: Mutex<BTreeMap<String, Arc<distro::Offers>>>,
+    /// This machine's pacman repos, once a full upgrade of it is what the update is for.
+    pub(crate) staged: OnceLock<pacman::Staged>,
+    /// The commit of each AUR package base a review fixed; `None` takes the newest.
+    pub aur_pins: Option<BTreeMap<String, String>>,
+    /// The newest commit of each AUR package base, asked once: two packages, or two kinds of host,
+    /// that need one base build the same files.
+    pub(crate) aur_heads: Mutex<BTreeMap<String, String>>,
+    /// What this update would build from the AUR, by package name and source.
+    pub(crate) aur_builds: Mutex<BTreeMap<(String, String), Vec<aur::Build>>>,
+    pub(crate) aur_ask: Option<aur::Ask<'a>>,
     /// The catalogs an unresolved name is searched in for suggestions; `None` suggests nothing.
     pub catalog: Option<catalog::Catalog>,
 }
@@ -68,6 +81,12 @@ impl<'a> Cx<'a> {
             aurora: OnceLock::new(),
             known: Mutex::default(),
             releases: Mutex::default(),
+            repos: Mutex::default(),
+            staged: OnceLock::new(),
+            aur_heads: Mutex::default(),
+            aur_pins: None,
+            aur_builds: Mutex::default(),
+            aur_ask: None,
             catalog: None,
         }
     }
@@ -75,6 +94,26 @@ impl<'a> Cx<'a> {
     pub fn with_spec_dir(mut self, dir: impl Into<PathBuf>) -> Cx<'a> {
         self.spec_dir = dir.into();
         self
+    }
+
+    /// Resolve the AUR packages of an approved review, at its commits and no others.
+    pub fn with_aur_pins(mut self, pins: Option<BTreeMap<String, String>>) -> Cx<'a> {
+        self.aur_pins = pins;
+        self
+    }
+
+    pub fn with_aur_ask(mut self, ask: aur::Ask<'a>) -> Cx<'a> {
+        self.aur_ask = Some(ask);
+        self
+    }
+
+    /// This machine's pacman repos as they are now. `host` is this machine.
+    pub fn stage(&self, host: &Host, lock: &Lock) -> Result<&pacman::Staged> {
+        if let Some(staged) = self.staged.get() {
+            return Ok(staged);
+        }
+        let new = pacman::Staged::fetch(host, lock, self)?;
+        Ok(self.staged.get_or_init(|| new))
     }
 
     pub fn with_catalog(mut self, catalog: catalog::Catalog) -> Cx<'a> {
@@ -127,7 +166,7 @@ pub fn resolve_from(
         ));
     }
     let result = match (repos, &pkg.source) {
-        (PacmanRepos::Aurora, s) if fex::concerns(s) || pkg.fex => fex::resolve(pkg, cutoff, cx, &mut locked),
+        (PacmanRepos::Aurora { .. }, s) if fex::concerns(s) || pkg.fex => fex::resolve(pkg, cutoff, cx, &mut locked),
         _ => by_source(pkg, platforms, cutoff, repos, cx, &mut locked),
     };
     result.map_err(|e| match e.downcast_ref::<aqua::NotFound>().and_then(|nf| catalog::suggest(&nf.0, cx)) {
@@ -181,6 +220,7 @@ fn by_source(
         Source::Dnf(_) | Source::Pacman(_) | Source::Apt(_) | Source::Xbps(_) => {
             distro::resolve(&pkg.source, &pkg.name, platforms, repos, cx, out)
         }
+        Source::Aur { name } => aur::resolve(name, platforms, repos, cx, out),
         // moss installs from a repository stream, not from package files, and rolls back through
         // its own states, so its packages lock by name only. zypper packages do too: the
         // host's pinned Tumbleweed snapshot fixes their versions.

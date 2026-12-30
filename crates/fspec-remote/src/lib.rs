@@ -6,10 +6,12 @@ pub mod cmd;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use fspec_core::apps;
 use fspec_core::engine;
 use fspec_core::fetch::LiveFetch;
 use fspec_core::lock::{Lock, SHIPPED_LOADS, loads_cache};
-use fspec_core::runner::{Cmd, Output, Runner};
+use fspec_core::marker::Marker;
+use fspec_core::runner::{Cmd, LiveRunner, Output, Runner};
 use fspec_core::{Facts, Host, Paths, Plan, State};
 use serde::{Deserialize, Serialize};
 
@@ -18,11 +20,11 @@ pub use cmd::{Target, target};
 /// What this fspec can read, compared against the remote's before shipping it a spec. Bump it
 /// with every builtin, builtin argument, resource field or lock key a spec can use, since an
 /// older fspec fails on them, or worse, ignores an unknown lock key.
-pub const ENGINE: u32 = 29;
+pub const ENGINE: u32 = 30;
 
-/// Shipped beside a spec applied to a host with user passes, or one with `apps.star`: the `fspec
-/// app` commits in its history, one per line, which the remote has no git history to find. Its
-/// passes for other users check their `apps.json` against it, and refuse without it.
+/// Shipped beside a spec applied to a host with user passes, or one with a list of `fspec app`: the
+/// `fspec app` commits in its history, one per line, which the remote has no git history to find.
+/// Its passes for other users check their `apps.json` against it, and refuse without it.
 pub const APP_COMMITS: &str = ".fspec-app-commits";
 
 /// What `fspec facts --json` prints: the machine as it is, to compare against its declaration.
@@ -37,7 +39,7 @@ pub struct Probe {
     /// The remote fspec's [`ENGINE`]; one from before the field prints none, read as 0.
     #[serde(default)]
     pub engine: u32,
-    /// The spec commit `fspec app` last pushed from the machine
+    /// The spec commit of the last `fspec app` change the machine has
     /// (`~/.local/state/fspec/apps.json`). A spec shipped to it must contain that commit, or the
     /// apply would undo an install made there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,17 +65,12 @@ impl Applied {
 }
 
 impl Probe {
-    pub fn local(hostname: String, paths: &Paths) -> Probe {
+    pub fn local(hostname: String, paths: &Paths) -> Result<Probe> {
         let (platform, distro) = Facts::probe_local();
-        let apps = std::fs::read(paths.user_state_dir().join("apps.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v.get("commit")?.as_str().map(str::to_string));
-        let applied = Applied {
-            system: State::rev_at(&paths.system_state_dir().join("state.json")),
-            user: State::rev_at(&paths.user_state_dir().join("state.json")),
-        };
-        Probe {
+        let apps = Marker::read(paths, &LiveRunner)?;
+        let at = |dir: PathBuf| State::commits_at(&dir.join("state.json")).ok().and_then(|c| c.rev);
+        let applied = Applied { system: at(paths.system_state_dir()), user: at(paths.user_state_dir()) };
+        Ok(Probe {
             hostname,
             platform,
             distro,
@@ -81,8 +78,18 @@ impl Probe {
             engine: ENGINE,
             apps,
             applied,
-        }
+        })
     }
+}
+
+/// Whether `commit` has the change of `fspec app` that `applied` is, or the one made in its place on
+/// a newer tip.
+pub fn has_app(runner: &dyn Runner, repo: &Path, applied: &str, commit: &str) -> Result<bool> {
+    if runner.run(&cmd::git_contains(repo, applied, commit))?.status == 0 {
+        return Ok(true);
+    }
+    let out = runner.run(&cmd::git_replaces(repo, applied, commit))?;
+    Ok(out.status == 0 && !out.stdout.trim().is_empty())
 }
 
 /// Fails when the machine is not what the host declares.
@@ -166,6 +173,9 @@ pub struct Remote<'a> {
     pub commit: Option<String>,
     /// Queue behind an apply already running on the remote rather than fail (`--no-wait`).
     pub wait: bool,
+    /// The apply is a change of `fspec app`: when it fails, it takes away again what it had
+    /// installed there.
+    pub undo_installs: bool,
     /// The git checkout `spec_dir` was snapshotted from, when it is a snapshot.
     pub checkout: Option<PathBuf>,
 }
@@ -401,13 +411,15 @@ impl Remote<'_> {
             Some(commit) => (commit.clone(), false, vec![".".to_string()]),
             None => self.tracked()?,
         };
+        // Before anything is sent: a list that cannot be read is not one that is not there.
+        let has_history = passes || !apps::lists(&self.spec_dir, &files)?.is_empty();
         let content = tree_dirty.then(|| content_hash(&self.spec_dir, &files)).transpose()?;
         let dest = cmd::spec_dir(&commit, content.as_deref());
         let tmp = tempfile::tempdir()?;
         let archive = tmp.path().join("spec.tar");
         self.runner.check(&cmd::tar_create(&self.spec_dir, &archive, &files))?;
         self.runner.check(&cmd::ship(alias, &commit, &dest, &archive, tree_dirty))?;
-        if passes || self.spec_dir.join("apps.star").exists() {
+        if has_history {
             let repo = self.checkout.as_deref().unwrap_or(&self.spec_dir);
             let list = self.runner.check(&cmd::git_app_commits(repo, &commit))?.stdout;
             std::fs::write(tmp.path().join(APP_COMMITS), list)?;
@@ -446,9 +458,10 @@ impl Remote<'_> {
                 "the spec tree has uncommitted changes; pass --rev HEAD to ship only what is committed, or --dirty to ship them too"
             );
         }
-        let mut files: Vec<String> = git(cmd::git_files(&self.spec_dir))?.stdout.lines().map(str::to_string).collect();
+        let names = |out: Output| out.stdout.split('\0').filter(|f| !f.is_empty()).map(str::to_string).collect();
+        let mut files: Vec<String> = names(git(cmd::git_files(&self.spec_dir))?);
         if tree_dirty {
-            files.extend(git(cmd::git_untracked(&self.spec_dir))?.stdout.lines().map(str::to_string));
+            files.extend::<Vec<String>>(names(git(cmd::git_untracked(&self.spec_dir))?));
             files.retain(|f| self.spec_dir.join(f).exists());
         }
         if self.spec_dir.join("fspec.lock").exists() && !files.iter().any(|f| f == "fspec.lock") {
@@ -458,12 +471,27 @@ impl Remote<'_> {
     }
 
     pub fn apply(&self, host: &Host, alias: &str, scope: Option<&str>) -> Result<()> {
+        self.apply_after(host, alias, scope, &mut || Ok(()))
+    }
+
+    /// [`Remote::apply`] with `begin` called right before the host changes.
+    pub fn apply_after(
+        &self,
+        host: &Host,
+        alias: &str,
+        scope: Option<&str>,
+        begin: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
         match self.reach(host, alias)? {
             Reach::Unreachable(why) => bail!("host {} is unreachable over ssh ({alias}): {why}", host.name),
             Reach::Reachable(found) => self.has_apps(host, &found)?,
         }
         let (dest, commit) = self.shipped(alias, host.user_scopes().next().is_some())?;
-        let apply = cmd::apply(alias, &dest, &self.spec_file, &host.name, scope, commit.as_deref(), self.wait);
+        let mut flags = vec![];
+        flags.extend((!self.wait).then_some("--no-wait"));
+        flags.extend(self.undo_installs.then_some("--undo-installs"));
+        let apply = cmd::apply(alias, &dest, &self.spec_file, &host.name, scope, commit.as_deref(), &flags);
+        begin()?;
         let out = self.runner.run(&self.tokened(apply, &dest))?;
         if out.status != 0 {
             bail!("apply on {} exited {}", host.name, out.status);
@@ -484,8 +512,7 @@ impl Remote<'_> {
             Some(c) => c.clone(),
             None => self.runner.check(&cmd::git_commit(repo))?.stdout.trim().to_string(),
         };
-        let out = self.runner.run(&cmd::git_contains(repo, applied, &ours))?;
-        if out.status != 0 {
+        if !has_app(self.runner, repo, applied, &ours)? {
             bail!(
                 "{} was last changed by `fspec app` at {}, which this checkout does not have; pull first",
                 host.name,

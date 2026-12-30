@@ -256,3 +256,60 @@ fn an_observer_sees_an_unpublished_operation_through_to_its_end() {
     let end = Some(Outcome { changes: 2, summary: "2 changes".into() });
     assert_eq!(seen.last(), Some(&(State::Succeeded, Phase::Planning, end)));
 }
+
+#[test]
+fn an_operation_says_how_far_it_can_be_stopped_and_how_it_ended_also_to_who_comes_late() {
+    let (tmp, dir) = stream_dir();
+    let keep = tmp.path().join("results/1.json");
+    let kept = || match serde_json::from_slice::<Line>(&std::fs::read(&keep).unwrap()).unwrap().message {
+        Message::Result { op } => op,
+        other => panic!("{other:?}"),
+    };
+    let op = Operation { cancellable: true, keep: Some(keep.clone()), ..op() };
+    let p = Publisher::start(&dir, op).unwrap();
+    assert!(kept().cancellable && kept().state == State::Running && kept().outcome.is_none());
+    let path = p.path().unwrap().to_path_buf();
+    let lines = client(&path);
+    p.shared.amend(|op| op.cancellable = false);
+    assert!(!kept().cancellable, "whoever finds it dead knows that the machine was being changed");
+    let ending =
+        Ending { state: Ended::PendingPush, commit: Some("abc".into()), pushed: false, code: None, packages: None };
+    p.shared.amend(|op| op.outcome = Some(ending.clone()));
+    p.finish(None);
+    let lines: Vec<Line> = lines.collect();
+    let last = op_of(lines.last().unwrap());
+    assert_eq!(last.outcome, Some(ending));
+    assert_eq!(kept(), Operation { keep: None, ..last.clone() });
+    let v = serde_json::to_value(lines.last().unwrap()).unwrap();
+    assert_eq!(v["op"]["outcome"]["state"], "pending-push");
+    assert!(v["op"].get("keep").is_none());
+}
+
+#[test]
+fn an_upgrade_counts_its_packages_and_not_the_resource_they_are_in() {
+    let (_tmp, dir) = stream_dir();
+    let p = Publisher::start(&dir, Operation::new(Kind::Upgrade, "g815", "Upgrading g815", Some("g815"))).unwrap();
+    let lines = client(p.path().unwrap());
+    let moved = |name: &str| Moved { name: name.into(), from: Some("1-1".into()), to: Some("2-1".into()) };
+    let packages = Some(vec![moved("linux"), moved("btop")]);
+    p.changed(1);
+    p.shared.amend(|op| {
+        op.outcome = Some(Ending { state: Ended::Applied, commit: None, pushed: true, code: None, packages })
+    });
+    p.finish(None);
+    let last = lines.last().unwrap();
+    let summary = "2 packages upgraded".into();
+    assert_eq!(op_of(&last).result, Some(Outcome { changes: 2, summary }));
+    assert_eq!(op_of(&last).source, "fspec:upgrade:g815");
+
+    // Nothing could list them afterwards.
+    let p = Publisher::start(&dir, Operation::new(Kind::Upgrade, "g815", "Upgrading g815", Some("g815"))).unwrap();
+    let lines = client(p.path().unwrap());
+    p.changed(1);
+    p.shared.amend(|op| {
+        op.outcome = Some(Ending { state: Ended::Applied, commit: None, pushed: true, code: None, packages: None })
+    });
+    p.finish(None);
+    let result = op_of(lines.last().as_ref().unwrap()).result.clone();
+    assert_eq!(result, Some(Outcome { changes: 1, summary: "upgraded".into() }));
+}

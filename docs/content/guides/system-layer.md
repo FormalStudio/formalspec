@@ -232,6 +232,22 @@ packages. A failed apply leaves it in place. Each apply that takes one deletes a
 newest. fspec's zypper runs skip snapper's own pre and post snapshots. Other filesystems get no
 snapshot.
 
+### Upgrade the distribution
+
+```console
+$ fspec app upgrade --dry-run
+$ fspec app upgrade
+```
+
+On pacman distros and Tumbleweed this upgrades every package of the distribution together, as one
+change of the spec: it moves this host's snapshot or publication and its file-locked distro packages in
+`fspec.lock`, commits that, applies it with pacman's full upgrade or `zypper dup`, and pushes. It takes
+the same btrfs snapshot as any apply. With pacman, the locked versions and the upgrade come from the same
+package lists, so the lock says what the machine runs afterwards. Packages of the AUR, Flatpaks and the store stay at their locked version. If
+the upgrade fails before the packages moved, nothing is committed to the spec. pacman does not downgrade: if
+a later step of the apply fails after it ran, the new packages stay and so does the commit that locks
+them, and the snapshot holds the old ones. Fix what failed and run `fspec apply`.
+
 ## openSUSE Tumbleweed
 
 Tumbleweed is a rolling distro, so a package name alone pins nothing. FormalSpec pins the whole
@@ -574,8 +590,8 @@ when no package needs them any more.
   cannot mount itself with 4 KiB pages. One that updates itself cannot replace its copy in the store.
 - **Not under FEX:** system services and timers, `etc` links, setuid programs, kernel modules and npm
   packages without arm64 support. User services work.
-- **The AUR.** fspec does not build AUR packages. Declare the program's own release with `github(...)`
-  or `url(...)`.
+- **The AUR.** [`aur(...)`](packages.md#the-aur) builds for ARM, so its PKGBUILD has to list `aarch64`
+  or `any`. For one that does not, declare the program's own release with `github(...)` or `url(...)`.
 
 ## AerynOS
 

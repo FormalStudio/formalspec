@@ -12,19 +12,23 @@ use fspec_core::{Paths, State};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+mod aur;
+mod cut;
 pub(crate) mod mac;
+mod removal;
 
 use crate::{
-    AptBackend, AtollBackend, BrewBackend, DistroBackend, DnfBackend, FlatpakBackend, MossBackend, PacmanBackend,
-    XbpsBackend, ZypperBackend,
+    AptBackend, AtollBackend, AurBackend, BrewBackend, DistroBackend, DnfBackend, FlatpakBackend, MossBackend,
+    PacmanBackend, XbpsBackend, ZypperBackend,
 };
 
-const ALL: [&dyn Backend; 10] = [
+const ALL: [&dyn Backend; 11] = [
     &FlatpakBackend,
     &BrewBackend,
     &AtollBackend,
     &DnfBackend,
     &PacmanBackend,
+    &AurBackend { builder: || None },
     &AptBackend,
     &XbpsBackend,
     &MossBackend,
@@ -97,6 +101,8 @@ impl World {
             builders: &[],
             build_cache: None,
             checkout: None,
+            upgrade: false,
+            undo_installs: false,
         }
     }
 
@@ -197,7 +203,7 @@ fn flatpak_install_pins_and_converges() {
 #[test]
 fn flatpak_from_a_flatpakrepo_adds_the_remote_first() {
     let mut w = World::linux();
-    w.lock.upsert(locked("ladybird", "flatpak:org.ladybird.Ladybird", None, &[("any", commit("aaa"))]));
+    w.lock.upsert(locked("ladybird", "flatpak:ladybird:org.ladybird.Ladybird", None, &[("any", commit("aaa"))]));
     let source = json!({
         "kind": "flatpak",
         "id": "org.ladybird.Ladybird",
@@ -205,6 +211,43 @@ fn flatpak_from_a_flatpakrepo_adds_the_remote_first() {
         "repo": "https://flatpak.ladybird.org/ladybird.flatpakrepo",
     });
     w.apply(Scope::System, &[pkg("ladybird", source, "pinned")]).unwrap();
+    assert_eq!(
+        w.take(),
+        [
+            "flatpak remote-add --if-not-exists --system ladybird https://flatpak.ladybird.org/ladybird.flatpakrepo",
+            "flatpak install -y --noninteractive --system ladybird org.ladybird.Ladybird",
+            &format!("{PIN} --commit=aaa org.ladybird.Ladybird"),
+        ]
+    );
+}
+
+/// What an fspec before engine 30 locked, which wrote no remote.
+#[test]
+fn a_flatpak_locked_before_its_remote_was_part_of_the_key_applies_as_it_did() {
+    let mut w = World::linux();
+    w.lock.upsert(locked("ladybird", "flatpak:org.ladybird.Ladybird", None, &[("any", commit("aaa"))]));
+    let source = json!({
+        "kind": "flatpak",
+        "id": "org.ladybird.Ladybird",
+        "remote": "ladybird",
+        "repo": "https://flatpak.ladybird.org/ladybird.flatpakrepo",
+    });
+    let want = [pkg("ladybird", source, "pinned")];
+    let host = |name: &str, r: &Resource| -> fspec_core::Host {
+        serde_json::from_value(json!({"name": name, "platform": "x86_64-linux", "resources": [r]})).unwrap()
+    };
+    // While another host has Flathub's build, whose key this is now, it is nobody else's.
+    let flathubs = flatpak("ladybird", "org.ladybird.Ladybird");
+    let mut both = w.lock.clone();
+    both.name_flatpak_remotes(&[host("h", &want[0].resource), host("i", &flathubs.resource)]);
+    let old = std::mem::replace(&mut w.lock, both);
+    let plan = w.plan(Scope::System, &want).unwrap();
+    assert!(plan.unsupported[0].contains("run `fspec update`"), "{plan}");
+    w.lock = old;
+
+    w.lock.name_flatpak_remotes(&[host("h", &want[0].resource)]);
+    w.take();
+    w.apply(Scope::System, &want).unwrap();
     assert_eq!(
         w.take(),
         [
@@ -359,6 +402,41 @@ fn with_a_brew_user_homebrew_runs_as_that_account_in_the_system_scope() {
     assert!(w.plan(Scope::System, &want).unwrap().changes.is_empty());
     w.apply(Scope::System, &want[..1]).unwrap();
     assert_eq!(w.take().last().unwrap(), "sudo -u brew -H brew uninstall --cask figma");
+}
+
+#[test]
+fn a_failed_cask_takes_along_what_it_brought_and_no_formula_of_its_own_name() {
+    let w = World::darwin();
+    let json = |cask: &str, needs: Value| json!({"casks": [{"token": cask, "depends_on": needs}]}).to_string();
+    w.answer(
+        "sudo -u brew -H brew info --json=v2 --cask figma",
+        0,
+        &json("figma", json!({"cask": ["figma-agent"], "macos": {}})),
+    );
+    w.answer(
+        "sudo -u brew -H brew info --json=v2 --cask figma-agent",
+        0,
+        &json("figma-agent", json!({"formula": ["node"]})),
+    );
+    w.answer("sudo -u brew -H brew deps --formula --union node", 0, "icu4c\n");
+    w.answer("sudo -u brew -H brew list --formula -1", 0, "figma\nicu4c\nnode\n");
+    w.answer("sudo -u brew -H brew list --cask -1", 0, "figma\nfigma-agent\n");
+    // Before the install. Someone installs the formula while it runs.
+    for kind in ["--formula", "--cask"] {
+        w.runner.respond_once(&format!("sudo -u brew -H brew list {kind} -1"), Output::default());
+    }
+    let figma = pkg("figma", json!({"kind": "brew", "cask": true, "user": "brew"}), "pinned");
+    let want = [figma, pkg("broken", json!({"kind": "npm", "name": "broken"}), "pinned")];
+    let cx = Cx { undo_installs: true, ..w.cx(Scope::System) };
+    apply_scope(&cx, &[&BrewBackend, &aur::Broken], &want).unwrap_err();
+    let undone: Vec<String> = w.take().into_iter().filter(|l| l.contains(" uninstall ")).collect();
+    assert_eq!(
+        undone,
+        [
+            "sudo -u brew -H brew uninstall --cask figma figma-agent",
+            "sudo -u brew -H brew uninstall --formula icu4c node"
+        ]
+    );
 }
 
 #[test]
@@ -710,7 +788,7 @@ fn dnf_installs_by_name_and_detects_drift() {
     w.forget_answers();
     w.take();
     w.apply(Scope::System, &[]).unwrap();
-    let removes: Vec<String> = w.take().into_iter().filter(|l| l.starts_with("dnf remove")).collect();
+    let removes: Vec<String> = w.take().into_iter().filter(|l| l.starts_with("dnf remove -y")).collect();
     assert_eq!(removes, ["dnf remove -y htop", "dnf remove -y jq ripgrep"]);
 }
 
@@ -995,7 +1073,8 @@ fn every_family_installs_by_name_reports_drift_and_removes() {
         w.take();
         // jq went with htop's dependency cleanup, or by hand: it is not removed again, and no
         // install of it is journaled for a rollback.
-        w.answer(&format!("{} jq", f.version), 1, "not installed");
+        let lookup = crate::family::Family::of_distro(f.distro).unwrap().lookup("jq");
+        w.answer(&lookup.to_string(), 1, "not installed");
         w.apply(Scope::System, &[]).unwrap();
         let removes: Vec<String> = w.take().into_iter().filter(|l| l.starts_with(f.remove)).collect();
         assert_eq!(removes, [format!("{} htop", f.remove), format!("{} ripgrep", f.remove)], "{}", f.kind);
@@ -1267,6 +1346,7 @@ fn tumbleweed_points_the_repos_at_the_locked_snapshot_then_upgrades() {
             "zypper --non-interactive refresh",
             "zypper --non-interactive --no-refresh modifyrepo --disable repo-oss",
             "zypper --non-interactive refresh --force fspec-oss fspec-non-oss",
+            "zypper --xmlout --non-interactive --no-refresh dist-upgrade --auto-agree-with-licenses --dry-run",
             "zypper --non-interactive --no-refresh dist-upgrade --auto-agree-with-licenses",
             "getent hosts download.opensuse.org",
             "zypper --non-interactive --no-refresh install --auto-agree-with-licenses htop",
@@ -1296,6 +1376,7 @@ fn tumbleweed_points_the_repos_at_the_locked_snapshot_then_upgrades() {
         [
             "zypper --non-interactive refresh",
             "zypper --non-interactive refresh --force fspec-oss fspec-non-oss",
+            "zypper --xmlout --non-interactive --no-refresh dist-upgrade --auto-agree-with-licenses --dry-run",
             "zypper --non-interactive --no-refresh dist-upgrade --auto-agree-with-licenses",
         ]
     );
@@ -1312,6 +1393,24 @@ fn a_negative_distro_package_is_removed_even_when_every_positive_one_is_live() {
     w.answer("rpm -q --whatprovides --qf %{VERSION}-%{RELEASE}\\n power-profiles-daemon", 0, "1.0-1");
     w.apply(Scope::System, &want).unwrap();
     assert!(w.take().iter().any(|l| l.ends_with("licenses !power-profiles-daemon")));
+}
+
+#[test]
+fn a_failed_app_change_puts_back_the_distro_package_it_removed() {
+    let w = tumbleweed();
+    w.apply(Scope::System, &[distro_res(TW, &["htop"])]).unwrap();
+    disable_rolling(&w);
+    w.take();
+    w.answer("rpm -q --whatprovides --qf %{NAME}\\n power-profiles-daemon", 0, "power-profiles-daemon\n");
+    let want = [
+        distro_res(TW, &["htop", "!power-profiles-daemon"]),
+        pkg("broken", json!({"kind": "npm", "name": "broken"}), "pinned"),
+    ];
+    let backends: Vec<&dyn Backend> = ALL.into_iter().chain([&aur::Broken as &dyn Backend]).collect();
+    apply_scope(&Cx { undo_installs: true, ..w.cx(Scope::System) }, &backends, &want).unwrap_err();
+    let lines = w.take();
+    let back = "zypper --non-interactive --no-refresh install --auto-agree-with-licenses power-profiles-daemon";
+    assert!(lines.iter().any(|l| l == back), "{lines:#?}");
 }
 
 #[test]
@@ -1443,7 +1542,7 @@ fn a_zypper_solver_conflict_still_rolls_the_apply_back() {
 }
 
 #[test]
-fn a_failed_upgrade_puts_the_old_snapshot_back_and_upgrades_against_it() {
+fn an_upgrade_that_moved_nothing_puts_the_old_snapshot_back_and_that_is_all() {
     let mut w = tumbleweed();
     let want = [distro_res(TW, &[])];
     w.apply(Scope::System, &want).unwrap();
@@ -1454,8 +1553,7 @@ fn a_failed_upgrade_puts_the_old_snapshot_back_and_upgrades_against_it() {
     w.answer("zypper --non-interactive --no-refresh dist-upgrade", 8, "");
     assert!(w.apply(Scope::System, &want).is_err());
     assert_eq!(snapshot_var(&w), "20261018\n");
-    let lines = w.take();
-    assert_eq!(lines.last().unwrap(), "zypper --non-interactive --no-refresh dist-upgrade --auto-agree-with-licenses");
+    assert_eq!(w.take().iter().filter(|l| l.starts_with(DUP)).count(), 1);
 }
 
 #[test]
@@ -1609,7 +1707,7 @@ fn a_package_tied_to_a_repo_installs_from_it_apart_from_the_batch() {
     let installs: Vec<String> = w.take().into_iter().filter(|l| l.contains(" install ")).collect();
     assert!(
         installs.contains(
-            &"zypper --non-interactive --no-refresh install --auto-agree-with-licenses --from 1password 1password-cli"
+            &"zypper --non-interactive --no-refresh install --auto-agree-with-licenses --oldpackage --from 1password 1password-cli"
                 .into()
         ),
         "{installs:#?}"
@@ -1638,7 +1736,7 @@ fn a_repo_package_the_distro_built_drifts_until_it_comes_from_the_repo() {
     w.apply(Scope::System, &want).unwrap();
     assert!(
         w.take().contains(
-            &"zypper --non-interactive --no-refresh install --auto-agree-with-licenses --from 1password 1password-cli"
+            &"zypper --non-interactive --no-refresh install --auto-agree-with-licenses --oldpackage --from 1password 1password-cli"
                 .into()
         )
     );
@@ -1792,7 +1890,8 @@ fn a_bang_name_on_pacman_goes_before_the_package_that_replaces_it() {
     w.answer("pacman -Rp", 0, "jack2|1.9.21-1|jack\n");
     let mut journal = Journal::begin(&state_dir(&w.paths, Scope::System), 9).unwrap();
     let one = |n: &str| [n.to_string()];
-    crate::pacman::replace(&w.cx(Scope::System), &mut journal, &[], &one("jack2"), &one("btop")).unwrap();
+    crate::pacman::replace(&w.cx(Scope::System), &mut journal, &[], &one("jack2"), &one("btop"), &Default::default())
+        .unwrap();
     let ran = w.take();
     assert!(ran.contains(&"pacman -R --noconfirm jack2".to_string()), "{ran:?}");
 
@@ -1941,7 +2040,7 @@ fn a_scriptlet_retry_keeps_the_packages_repo_and_reports_a_second_failure() {
     .unwrap();
     let warning = "warning: %post(op-2.41.1-1.x86_64) scriptlet failed, exit status 127\n";
     w.answer(
-        "zypper --non-interactive --no-refresh install --auto-agree-with-licenses --from 1password 1password-cli",
+        "zypper --non-interactive --no-refresh install --auto-agree-with-licenses --oldpackage --from 1password 1password-cli",
         107,
         warning,
     );
@@ -2312,7 +2411,7 @@ fn aurora() -> World {
 }
 
 fn pacman_changes(w: &World) -> Vec<String> {
-    let changes = ["pacman -S --", "pacman -Syu", "pacman -R ", "pacman -U "];
+    let changes = ["pacman -S --", "pacman -Syu", "pacman -Su ", "pacman -R ", "pacman -U "];
     w.take().into_iter().filter(|l| changes.iter().any(|c| l.starts_with(c))).collect()
 }
 
@@ -2524,7 +2623,8 @@ fn aurora_never_removes_a_package_of_its_repo() {
     let names = |n: &[&str]| n.iter().map(ToString::to_string).collect::<Vec<_>>();
     for adds in [&["mesa-git"][..], &[]] {
         let gone = names(&["mesa-aurora", "htop"]);
-        crate::pacman::replace(&w.cx(Scope::System), &mut journal, &[], &gone, &names(adds)).unwrap();
+        crate::pacman::replace(&w.cx(Scope::System), &mut journal, &[], &gone, &names(adds), &Default::default())
+            .unwrap();
         let removed = pacman_changes(&w).remove(0);
         assert!(removed.starts_with("pacman -R") && removed.ends_with("--noconfirm htop"), "{removed}");
     }
@@ -2549,4 +2649,327 @@ fn an_aurora_host_without_a_pin_fails_the_plan() {
     w.lock.aurora.clear();
     let plan = w.plan(Scope::System, &[aurora_res(&[])]).unwrap();
     assert!(plan.unsupported[0].contains("pins no Aurora publication for host h; run `fspec update`"), "{plan}");
+}
+
+#[test]
+fn an_upgrade_takes_the_whole_distribution_along_before_any_name() {
+    let upgrade = |w: &World, want: &[Desired]| {
+        let plan = apply_scope(&Cx { upgrade: true, ..w.cx(Scope::System) }, &ALL, want).unwrap();
+        assert!(plan.to_string().contains("its packages are upgraded"), "{plan}");
+    };
+    let syu = "pacman -Syu --noconfirm --needed --overwrite /etc/*";
+    let su = "pacman -Su --noconfirm --needed --overwrite /etc/*";
+
+    let w = World::on("arch", &[]);
+    let want = [distro_res("arch", &["htop"])];
+    w.apply(Scope::System, &want).unwrap();
+    pacman_changes(&w);
+    w.apply(Scope::System, &want).unwrap();
+    assert_eq!(pacman_changes(&w), Vec::<String>::new(), "an apply alone upgrades nothing");
+    upgrade(&w, &want);
+    assert_eq!(pacman_changes(&w).first().map(String::as_str), Some(su));
+
+    // On Aurora against the publication the lock pins, as every install is.
+    let w = aurora();
+    let want = [aurora_res(&["mesa"])];
+    w.apply(Scope::System, &want).unwrap();
+    pacman_changes(&w);
+    w.answer("pacman -Q", 0, "mesa-aurora 1:27.0-1\n");
+    upgrade(&w, &want);
+    assert_eq!(pacman_changes(&w), [syu]);
+
+    let w = tumbleweed();
+    let want = [distro_res(TW, &["htop"])];
+    w.apply(Scope::System, &want).unwrap();
+    disable_rolling(&w);
+    w.take();
+    upgrade(&w, &want);
+    let dups = w.take().into_iter().filter(|l| l.starts_with(DUP)).count();
+    assert_eq!(dups, 1, "also where the pin did not move: `repo(...)`s have no pin");
+}
+
+/// pacman on a machine that last refreshed some time ago, with what its repos have now.
+struct Behind {
+    root: std::path::PathBuf,
+    installed: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    repos: Vec<(&'static str, &'static str)>,
+    /// Another pacman refreshes in between, and this is what the upgrade then finds.
+    races: Vec<(&'static str, &'static str)>,
+    ran: std::sync::Mutex<Vec<String>>,
+}
+
+impl fspec_core::runner::Runner for Behind {
+    fn run(&self, cmd: &fspec_core::runner::Cmd) -> anyhow::Result<Output> {
+        let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+        let mut have = self.installed.lock().unwrap();
+        let mut out = Output::default();
+        let staged = self.root.join("var/cache/fspec/pacman");
+        match (cmd.program.as_str(), args.as_slice()) {
+            ("pacman", ["--dbpath", dir, "-Sy", ..]) => {
+                fs::create_dir_all(std::path::Path::new(dir).join("sync")).unwrap();
+                fs::write(staged.join("sync/extra.db"), "new").unwrap();
+            }
+            ("pacman", ["--dbpath", _, "-Sddp", _, "%n %v", names @ ..]) => {
+                // `x-next` provides `x`.
+                let answers = |r: &str, n: &str| r == n || r.strip_suffix("-next") == Some(n);
+                let found = |n: &&str| self.repos.iter().find(|(r, _)| answers(r, n));
+                match names.iter().find(|n| found(n).is_none()) {
+                    Some(n) => (out.status, out.stderr) = (1, format!("error: target not found: {n}\n")),
+                    None => out.stdout = names.iter().filter_map(found).map(|(n, v)| format!("{n} {v}\n")).collect(),
+                }
+            }
+            ("pacman", ["-Sup", "--noconfirm", "--print-format", "%n %v"]) => {
+                let new = self.repos.iter().filter(|(n, v)| have.get(*n).is_none_or(|had| had != v));
+                out.stdout = new.map(|(n, v)| format!("{n} {v}\n")).collect();
+            }
+            ("pacman", ["-Su", ..]) => {
+                let list = fs::read_to_string(self.root.join("var/lib/pacman/sync/extra.db")).unwrap();
+                assert_eq!(list, "new", "the upgrade is made from the lists that were checked");
+                have.extend(self.repos.iter().chain(&self.races).map(|(n, v)| (n.to_string(), v.to_string())));
+                self.ran.lock().unwrap().push("-Su".into());
+            }
+            ("pacman", ["-U", .., file]) => {
+                let file = file.rsplit('/').next().unwrap();
+                let (name, version) = file.trim_end_matches("-any.pkg.tar.zst").split_once('-').unwrap();
+                have.insert(name.into(), version.into());
+                self.ran.lock().unwrap().push(format!("-U {file}"));
+            }
+            ("pacman", ["-Q"]) => out.stdout = have.iter().map(|(n, v)| format!("{n} {v}\n")).collect(),
+            ("pacman", ["-Q", names @ ..]) => {
+                let line = |n: &&str| have.get(*n).map(|v| format!("{n} {v}\n"));
+                out.stdout = names.iter().filter_map(line).collect();
+                out.status = i32::from(out.stdout.is_empty());
+                let missing = names.iter().filter(|n| !have.contains_key(**n));
+                out.stderr = missing.map(|n| format!("error: package '{n}' was not found\n")).collect();
+            }
+            ("pacman", ["-S" | "-D", ..]) => {}
+            ("pacman", other) => panic!("pacman {other:?}"),
+            _ => {}
+        }
+        Ok(out)
+    }
+}
+
+#[test]
+fn an_upgrade_leaves_every_locked_file_at_the_version_the_lock_has() {
+    let mut w = World::on("arch", &["linux"]);
+    let btop = |version: &str| {
+        let url = format!("https://m/btop-{version}-any.pkg.tar.zst");
+        let artifact = Artifact { url: Some(url), hash: Some(sri(version.as_bytes())), ..Default::default() };
+        locked("btop", "pacman:", Some(version), &[("x86_64-linux", artifact)])
+    };
+    for version in ["1-1", "2-1"] {
+        w.fetch.bodies.insert(format!("https://m/btop-{version}-any.pkg.tar.zst"), version.into());
+    }
+    let want = [
+        distro_res("arch", &["linux"]),
+        pkg("btop", json!({"kind": "pacman"}), "pinned"),
+        pkg("tools", json!({"kind": "pacman", "names": ["jq", "fd"]}), "pinned"),
+    ];
+    let versions = |v: &str| ["linux", "btop", "jq", "fd"].map(|n| (n.to_string(), v.to_string())).into();
+    let mut machine = Behind {
+        root: w.paths.root.clone(),
+        installed: std::sync::Mutex::new(versions("1-1")),
+        repos: vec![("linux", "2-1"), ("btop", "2-1"), ("jq", "2-1"), ("fd", "2-1")],
+        races: vec![],
+        ran: Default::default(),
+    };
+    let apply = |w: &World, machine: &Behind, upgrade: bool| {
+        apply_scope(&Cx { upgrade, runner: machine, ..w.cx(Scope::System) }, &ALL, &want)
+    };
+    let ran = |machine: &Behind| std::mem::take(&mut *machine.ran.lock().unwrap());
+    w.lock.upsert(btop("1-1"));
+    apply(&w, &machine, false).unwrap();
+    ran(&machine);
+
+    // The lock was resolved before the repos moved on, and btop is one that no change is about.
+    let err = format!("{:#}", apply(&w, &machine, true).unwrap_err());
+    assert!(err.contains("btop is at 2-1 in the repos, fspec.lock pins 1-1"), "{err}");
+    assert_eq!(ran(&machine), Vec::<String>::new(), "nothing changed yet");
+
+    w.lock.upsert(btop("2-1"));
+    apply(&w, &machine, true).unwrap();
+    assert_eq!(ran(&machine), ["-Su", "-U btop-2-1-any.pkg.tar.zst"]);
+    let plan = plan_scope(&Cx { runner: &machine, ..w.cx(Scope::System) }, &ALL, &want, &w.state(Scope::System));
+    let plan = plan.unwrap();
+    assert!(plan.changes.is_empty(), "the next apply finds what the upgrade left, jq and fd too: {plan}");
+
+    machine.races = vec![("btop", "3-1")];
+    let err = format!("{:#}", apply(&w, &machine, true).unwrap_err());
+    assert!(err.contains("the upgrade left btop at 3-1, and fspec.lock pins 2-1"), "{err}");
+
+    // A package that is pinned and that the repos dropped, also when the upgrade itself takes it out.
+    machine.races = vec![];
+    machine.repos.retain(|(n, _)| *n != "btop");
+    ran(&machine);
+    let err = format!("{:#}", apply(&w, &machine, true).unwrap_err());
+    assert!(err.contains("target not found: btop") && err.contains("nothing was upgraded"), "{err}");
+    machine.repos.push(("btop-next", "3-1"));
+    let err = format!("{:#}", apply(&w, &machine, true).unwrap_err());
+    assert!(err.contains("btop is not in the repos any more, fspec.lock pins 2-1"), "{err}");
+    assert_eq!(ran(&machine), Vec::<String>::new());
+}
+
+#[test]
+fn an_upgrade_that_takes_a_pinned_package_out_fails() {
+    let (w, machine) = cut::arch();
+    let err = format!("{:#}", cut::upgrade(&w, &Replaces(&machine), &cut::upgraded()).unwrap_err());
+    assert!(err.contains("btop"), "{err}");
+
+    /// The upgrade puts another package in btop's place.
+    struct Replaces<'a>(&'a Behind);
+    impl fspec_core::runner::Runner for Replaces<'_> {
+        fn run(&self, cmd: &fspec_core::runner::Cmd) -> anyhow::Result<Output> {
+            let out = self.0.run(cmd)?;
+            if cmd.args.first().is_some_and(|a| a == "-Su" || a == "-U") {
+                self.0.installed.lock().unwrap().remove("btop");
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Flatpak with one runtime another app already uses, whose installs bring theirs along. The first
+/// change as root sets up the remote the distribution ships.
+#[derive(Default)]
+struct Flatpaks {
+    refs: std::sync::Mutex<Vec<String>>,
+    remotes: std::sync::Mutex<Vec<String>>,
+}
+
+impl fspec_core::runner::Runner for Flatpaks {
+    fn run(&self, cmd: &fspec_core::runner::Cmd) -> anyhow::Result<Output> {
+        let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+        let (mut refs, mut remotes) = (self.refs.lock().unwrap(), self.remotes.lock().unwrap());
+        let lines = |all: &[String]| all.iter().map(|l| format!("{l}\n")).collect::<String>();
+        let (mut stdout, mut status) = (String::new(), 0);
+        if matches!(args[0], "remote-add" | "install") && !remotes.contains(&"flathub".into()) {
+            remotes.push("flathub".into());
+        }
+        match args.as_slice() {
+            ["info", _, id] => status = i32::from(!refs.iter().any(|r| r == id)),
+            ["remotes", ..] => stdout = lines(&remotes),
+            ["list", .., columns] => {
+                let more = |r: &String| match *columns {
+                    "--columns=ref,runtime" if r.starts_with("org.Bird") => "\torg.Bird.Runtime",
+                    "--columns=ref,origin" if r.starts_with("org.Bird") => "\tnest",
+                    "--columns=ref" => "",
+                    _ => "\t",
+                };
+                stdout = refs.iter().map(|r| format!("{r}{}\n", more(r))).collect();
+            }
+            ["remote-add", .., name, _] => remotes.push(name.to_string()),
+            ["remote-delete", _, name] => {
+                assert!(!refs.iter().any(|r| r.starts_with("org.Bird")), "flatpak keeps a remote in use: {refs:?}");
+                remotes.retain(|r| r != name);
+            }
+            ["install", .., id, "--no-deploy"] => {
+                stdout = format!("Installing runtime/{id}.Runtime\nInstalling app/{id}\n");
+            }
+            ["install", .., id] => refs.extend([format!("{id}.Runtime"), id.to_string()]),
+            ["uninstall", _, _, _, gone @ ..] => refs.retain(|r| !gone.contains(&r.as_str())),
+            _ => {}
+        }
+        Ok(Output { stdout, status, ..Output::default() })
+    }
+}
+
+#[test]
+fn a_failed_app_change_takes_a_flatpak_its_runtime_and_its_remote_away_again() {
+    let mut w = World::linux();
+    w.lock.upsert(locked("bird", "flatpak:nest:org.Bird", None, &[("any", commit("aaa"))]));
+    let source = json!({"kind": "flatpak", "id": "org.Bird", "remote": "nest", "repo": "https://nest/x.flatpakrepo"});
+    let want = [pkg("bird", source, "pinned"), pkg("broken", json!({"kind": "npm", "name": "broken"}), "pinned")];
+    let module = w.paths.system("/sys/module/nvidia");
+    fs::create_dir_all(&module).unwrap();
+    fs::write(module.join("version"), "620.85.02\n").unwrap();
+    let flatpaks = Flatpaks { refs: vec!["org.Kept".into()].into(), ..Default::default() };
+    let run = |undo_installs: bool| {
+        let cx = Cx { runner: &flatpaks, undo_installs, ..w.cx(Scope::System) };
+        let err = format!("{:#}", apply_scope(&cx, &[&FlatpakBackend, &aur::Broken], &want).unwrap_err());
+        assert!(err.contains("the disk is full"), "{err}");
+        (flatpaks.refs.lock().unwrap().clone(), flatpaks.remotes.lock().unwrap().clone())
+    };
+    assert_eq!(run(true), (vec!["org.Kept".into()], vec!["flathub".into()]));
+    let kept = run(false).0;
+    assert!(kept.contains(&"org.Bird.Runtime".into()), "an apply of the spec keeps it: {kept:?}");
+}
+
+/// What each manager prints for an install it is only asked about, as the real ones do.
+const PLANS: [(&str, &str); 5] = [
+    (
+        "dnf install --assumeno",
+        "Updating and loading repositories:\nPackage          Arch   Version      Repository      Size\nInstalling:\n \
+         jq              x86_64 1.8.1-2.fc43 fedora     438.9 KiB\nInstalling dependencies:\n oniguruma       x86_64 \
+         6.9.10-3.fc43 fedora 755.2 KiB\nUpgrading:\n bash            x86_64 5.3.9-1.fc43 updates 8.4 MiB\n   replacing \
+         bash  x86_64 5.3.0-2.fc43 anaconda 8.4 MiB\n\nTransaction Summary:\n Installing:         2 packages\n",
+    ),
+    (
+        "apt-get install -s",
+        "NOTE: This is only a simulation!\nInst oniguruma (6.9.9-1+b1 Debian:13.2/stable [amd64])\nInst bash [5.2-1] \
+         (5.2-2 Debian:13.2/stable [amd64])\nInst jq (1.7.1-6 Debian:13.2/stable [amd64])\nConf jq (1.7.1-6)\n",
+    ),
+    ("pacman -Sp --print-format %n", "oniguruma\njq\n"),
+    (
+        "xbps-install -n",
+        "oniguruma-6.9.10_1 install x86_64 https://repo-default.voidlinux.org/current 512 200\njq-1.8.2_1 install \
+         x86_64 https://repo-default.voidlinux.org/current 512 200\nbash-5.3_2 update x86_64 https://r 1 1\n",
+    ),
+    (
+        "zypper --xmlout",
+        "<?xml version='1.0'?>\n<stream>\n<install-summary download-size=\"1\">\n<to-upgrade>\n<solvable type=\"package\" \
+         name=\"bash\" edition=\"5.3\" arch=\"x86_64\" edition-old=\"5.2\"/>\n</to-upgrade>\n<to-install>\n<solvable \
+         type=\"package\" name=\"jq\" edition=\"1.8\" arch=\"x86_64\" summary=\"a &gt; b\"/>\n<solvable type=\"package\" \
+         name=\"oniguruma\" edition=\"6\" arch=\"x86_64\"/>\n</to-install>\n</install-summary>\n</stream>\n",
+    ),
+];
+
+#[test]
+fn every_package_manager_takes_back_what_a_failed_app_change_added() {
+    for (distro, manager, query, suffix, remove) in [
+        ("fedora", "dnf", "rpm -qa", ".x86_64", "rpm -e"),
+        ("debian", "apt", "sh -c 'arch=", "", "dpkg --remove"),
+        ("arch", "pacman", "pacman -Qq", "", "pacman -R --unneeded --noconfirm"),
+        ("void", "xbps", "sh -c 'xbps-query -l", "", "xbps-remove -y"),
+        (TW, "zypper", "rpm -qa", ".x86_64", "rpm -e"),
+    ] {
+        let w = World::on(distro, &[]);
+        PLANS.iter().for_each(|(command, plan)| w.answer(command, 0, plan));
+        let want = [
+            pkg("jq", json!({"kind": manager, "names": ["jq"]}), "pinned"),
+            pkg("broken", json!({"kind": "npm", "name": "broken"}), "pinned"),
+        ];
+        // The answer to the query changes once the install ran.
+        let runner = After { inner: &w.runner, query, suffix, ran: Default::default() };
+        let cx = Cx { runner: &runner, undo_installs: true, ..w.cx(Scope::System) };
+        let backends: Vec<&dyn Backend> = ALL.into_iter().chain([&aur::Broken as &dyn Backend]).collect();
+        let err = format!("{:#}", apply_scope(&cx, &backends, &want).unwrap_err());
+        assert!(err.contains("the disk is full"), "{distro}: {err}");
+        let lines = w.take();
+        assert!(lines.contains(&format!("{remove} jq{suffix} oniguruma{suffix}")), "{distro}: {lines:?}");
+    }
+}
+
+struct After<'a> {
+    inner: &'a RecordingRunner,
+    query: &'a str,
+    suffix: &'a str,
+    ran: std::sync::atomic::AtomicBool,
+}
+
+impl fspec_core::runner::Runner for After<'_> {
+    fn run(&self, cmd: &fspec_core::runner::Cmd) -> anyhow::Result<Output> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let line = cmd.to_string();
+        if line.starts_with(self.query) {
+            let new: &[&str] = if self.ran.load(SeqCst) { &["jq", "oniguruma", "stranger"] } else { &[] };
+            let all = ["bash"].iter().chain(new).map(|n| format!("{n}{}\n", self.suffix));
+            return Ok(Output { stdout: all.collect(), ..Output::default() });
+        }
+        let asks = ["--assumeno", " -s ", "-Sp", " -n ", "--dry-run"].iter().any(|a| line.contains(a));
+        if !asks && (line.contains("install") || line.starts_with("pacman -S")) {
+            self.ran.store(true, SeqCst);
+        }
+        self.inner.run(cmd)
+    }
 }

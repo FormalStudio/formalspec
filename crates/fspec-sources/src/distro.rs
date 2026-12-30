@@ -3,12 +3,14 @@
 //! and arch. Otherwise Arch, CachyOS and Void repo metadata is read over HTTP; Fedora and Debian
 //! have no metadata simple enough to parse here, so those platforms stay name-only.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
+use fspec_core::alpm::Dep;
 use fspec_core::fetch::is_not_found;
-use fspec_core::lock::{Artifact, LockedPkg};
+use fspec_core::lock::{Artifact, Lock, LockedPkg};
 use fspec_core::resource::{DistroPkgs, Host, Source, System};
 use fspec_core::runner::Cmd;
 
@@ -27,24 +29,41 @@ pub enum PacmanRepos {
     Cachyos {
         march: Option<String>,
     },
-    /// Arch Linux ARM's with Aurora's ahead of them.
-    Aurora,
+    /// Arch Linux ARM's with Aurora's ahead of them: those of the publication one host is pinned to,
+    /// or the newest where no host is meant.
+    Aurora {
+        publication: Option<String>,
+    },
 }
 
 impl PacmanRepos {
+    pub const AURORA: PacmanRepos = PacmanRepos::Aurora { publication: None };
+
+    /// [`PacmanRepos::of`], with the publication `lock` pins an Aurora host to.
+    pub fn pinned(host: &Host, lock: &Lock) -> PacmanRepos {
+        match (PacmanRepos::of(host), lock.aurora.get(&host.name)) {
+            (PacmanRepos::Aurora { .. }, Some(pin)) => PacmanRepos::Aurora { publication: Some(pin.snapshot.clone()) },
+            (repos, _) => repos,
+        }
+    }
+
     pub fn of(host: &Host) -> PacmanRepos {
         match &host.system {
-            _ if host.is_aurora() => PacmanRepos::Aurora,
+            _ if host.is_aurora() => PacmanRepos::AURORA,
             Some(System::Distro(d)) if d.distro == "cachyos" => PacmanRepos::Cachyos { march: d.march.clone() },
             _ => PacmanRepos::Arch,
         }
+    }
+
+    pub(crate) fn runs_here(&self, cx: &Cx) -> bool {
+        cx.local.1 == self.distro()
     }
 
     fn distro(&self) -> &'static str {
         match self {
             PacmanRepos::Arch => "arch",
             PacmanRepos::Cachyos { .. } => "cachyos",
-            PacmanRepos::Aurora => fspec_core::aurora::OS_ID,
+            PacmanRepos::Aurora { .. } => fspec_core::aurora::OS_ID,
         }
     }
 }
@@ -78,6 +97,73 @@ impl Family {
     }
 }
 
+/// What pacman resolves from a set of repos (packages, what they provide, and groups), each name
+/// with the versions it comes at, or `None` where it has none.
+pub(crate) type Offers = BTreeMap<String, Vec<Option<String>>>;
+
+/// What a host's pacman repos have, for telling what a package of the AUR needs from them and what
+/// from the AUR.
+pub(crate) struct Index {
+    offers: Arc<Offers>,
+    /// This machine's pacman reads those repos, and more when the user enabled some.
+    local: bool,
+}
+
+impl Index {
+    pub(crate) fn of(repos: &PacmanRepos, arch: &str, cx: &Cx) -> Result<Index> {
+        let urls = databases(repos, arch)?;
+        // On an Aurora host pacman's own list can be of another publication than the pin.
+        let local = !matches!(repos, PacmanRepos::Aurora { .. })
+            && cx.local.0 == format!("{arch}-linux")
+            && cx.local.1 == repos.distro();
+        let key = urls.join(" ");
+        if let Some(offers) = cx.repos.lock().unwrap().get(&key) {
+            return Ok(Index { offers: offers.clone(), local });
+        }
+        let mut offers = Offers::new();
+        for url in &urls {
+            read_offers(url, cx, &mut offers)?;
+        }
+        let offers = Arc::new(offers);
+        cx.repos.lock().unwrap().insert(key, offers.clone());
+        Ok(Index { offers, local })
+    }
+
+    /// Whether they have something for the dependency `dep`, a name with or without a version.
+    pub(crate) fn has(&self, dep: &str, cx: &Cx) -> Result<bool> {
+        let wanted = Dep::parse(dep);
+        let offers = self.offers.get(wanted.name).into_iter().flatten();
+        if offers.into_iter().any(|version| wanted.met_by(wanted.name, version.as_deref())) {
+            return Ok(true);
+        }
+        // A PKGBUILD's words, which pacman would take as an option.
+        if !self.local || dep.starts_with('-') {
+            return Ok(false);
+        }
+        let ask = Cmd::new("pacman").args(["-Sddp", "--print-format", "%n"]).arg(dep);
+        Ok(cx.runner.run(&ask)?.status == 0)
+    }
+}
+
+/// Where each repo of a host has its database, in `pacman.conf`'s order.
+fn databases(repos: &PacmanRepos, arch: &str) -> Result<Vec<String>> {
+    let dirs: Vec<(String, String)> = match (repos, arch) {
+        (PacmanRepos::Aurora { publication }, _) => {
+            let tag = publication.as_deref().context(
+                "fspec.lock pins no Aurora publication for a host that declares it, so which packages it has is not \
+                 known; run `fspec update`",
+            )?;
+            let others = fspec_core::aurora::REPOS.iter().filter(|(r, _)| *r != fspec_core::aurora::REPO);
+            let others = others.map(|(r, dir)| format!("{dir}/{r}.db"));
+            return Ok(std::iter::once(fspec_store::aurora::database_url(tag)).chain(others).collect());
+        }
+        (PacmanRepos::Arch, "x86_64") => arch_repos().into_iter().map(|(dir, r)| (dir, r.to_string())).collect(),
+        (PacmanRepos::Cachyos { march }, "x86_64") => cachyos_repos(arch, march.as_deref()),
+        _ => bail!("fspec knows no pacman repos for {arch} on this kind of host"),
+    };
+    Ok(dirs.into_iter().map(|(dir, repo)| format!("{dir}/{repo}.db")).collect())
+}
+
 /// One repo package: its version, file URL and hash when the source already knows it.
 struct Found {
     version: String,
@@ -96,7 +182,7 @@ pub fn resolve(
 ) -> Result<()> {
     let Some((fam, d)) = Family::of(source) else { bail!("{source} is not a distro source") };
     let names = if d.names.is_empty() { vec![name.to_string()] } else { d.names.clone() };
-    if (fam, repos) == (Family::Pacman, &PacmanRepos::Aurora) {
+    if fam == Family::Pacman && matches!(repos, PacmanRepos::Aurora { .. }) {
         return aurora_names(&names, cx);
     }
     // The lock holds one artifact per package, so a multi-name package installs by name.
@@ -109,7 +195,7 @@ pub fn resolve(
             match (fam, repos) {
                 (Family::Pacman, PacmanRepos::Arch) => arch_db(pkg, arch, cx)?,
                 (Family::Pacman, PacmanRepos::Cachyos { march }) => cachyos_db(pkg, arch, march.as_deref(), cx)?,
-                (Family::Pacman, PacmanRepos::Aurora) => None,
+                (Family::Pacman, PacmanRepos::Aurora { .. }) => None,
                 (Family::Xbps, _) => void_index(pkg, arch, cx)?,
                 (Family::Dnf | Family::Apt, _) => None,
             }
@@ -149,14 +235,25 @@ fn dnf_query(name: &str, cx: &Cx) -> Result<Found> {
 }
 
 fn pacman_query(name: &str, cx: &Cx) -> Result<Found> {
-    let o = cx.runner.check(&Cmd::new("pacman").args(["-Sddp", "--print-format", "%n|%v|%l"]).arg(name))?;
-    o.stdout
+    let pacman = cx.staged.get().map_or_else(|| Cmd::new("pacman"), |staged| staged.pacman());
+    let o = cx.runner.check(&pacman.args(["-Sddp", "--print-format", "%n|%v|%r|%l"]).arg(name))?;
+    let [_, version, repo, url] = o
+        .stdout
         .lines()
-        .filter_map(|l| l.trim().splitn(3, '|').collect::<Vec<_>>().try_into().ok())
-        .find_map(|[n, v, url]: [&str; 3]| {
-            (n == name).then(|| Found { version: v.into(), url: url.into(), hash: None })
-        })
-        .ok_or_else(|| anyhow!("`pacman -Sddp {name}` printed no package line"))
+        .filter_map(|l| <[&str; 4]>::try_from(l.trim().splitn(4, '|').collect::<Vec<_>>()).ok())
+        .find(|[n, ..]| *n == name)
+        .ok_or_else(|| anyhow!("`pacman -Sddp {name}` printed no package line"))?;
+    // pacman names its own copy of a file it has downloaded before, which no other machine has.
+    let url = match url.strip_prefix("file://").and_then(|path| path.rsplit('/').next()) {
+        Some(file) => {
+            let servers = cx.runner.check(&Cmd::new("pacman-conf").args(["--repo", repo, "Server"]))?.stdout;
+            let server = servers.lines().map(str::trim).find(|s| !s.is_empty());
+            let server = server.with_context(|| format!("pacman.conf gives [{repo}] no server"))?;
+            format!("{}/{file}", server.trim_end_matches('/'))
+        }
+        None => url.to_string(),
+    };
+    Ok(Found { version: version.into(), url, hash: None })
 }
 
 /// `'URI' filename size SHA256:hex`, the format of `apt-get download --print-uris`.
@@ -240,20 +337,23 @@ fn arch_db(name: &str, arch: &str, cx: &Cx) -> Result<Option<Found>> {
     }
 }
 
+/// A `cachyos()` host's repos, as directory and name, in `pacman.conf`'s order.
+fn cachyos_repos(arch: &str, march: Option<&str>) -> Vec<(String, String)> {
+    let dir = |r: &fspec_core::cachyos::Repo| match &r.dir {
+        Some(dir) => format!("{}/{dir}", fspec_core::cachyos::MIRROR),
+        None => format!("{ARCH_MIRROR}/{}/os/{arch}", r.name),
+    };
+    fspec_core::cachyos::repos(march).iter().map(|r| (dir(r), r.name.to_string())).collect()
+}
+
 /// The package in the first of a `cachyos()` host's repos that has it, in `pacman.conf`'s order:
 /// CachyOS's builds of a package win over Arch's.
 fn cachyos_db(name: &str, arch: &str, march: Option<&str>, cx: &Cx) -> Result<Option<Found>> {
     if arch != "x86_64" {
         return Ok(None);
     }
-    let all = fspec_core::cachyos::repos(march);
-    let repos: Vec<(String, &str)> = all
-        .iter()
-        .map(|r| match &r.dir {
-            Some(dir) => (format!("{}/{dir}", fspec_core::cachyos::MIRROR), r.name.as_str()),
-            None => (format!("{ARCH_MIRROR}/{}/os/{arch}", r.name), r.name.as_str()),
-        })
-        .collect();
+    let all = cachyos_repos(arch, march);
+    let repos: Vec<(String, &str)> = all.iter().map(|(dir, name)| (dir.clone(), name.as_str())).collect();
     match pacman_db(name, &repos, cx)? {
         Some(f) => Ok(Some(f)),
         None => {
@@ -269,14 +369,14 @@ fn cachyos_db(name: &str, arch: &str, march: Option<&str>, cx: &Cx) -> Result<Op
 fn aurora_names(names: &[String], cx: &Cx) -> Result<()> {
     let repos = fspec_core::aurora::REPOS;
     let index = cx.aurora.get_or_init(|| {
-        let mut known = BTreeSet::new();
+        let mut known = Offers::new();
         for (repo, dir) in repos {
-            known.extend(repo_names(&format!("{dir}/{repo}.db"), cx).map_err(|e| format!("{e:#}"))?);
+            read_offers(&format!("{dir}/{repo}.db"), cx, &mut known).map_err(|e| format!("{e:#}"))?;
         }
         Ok(known)
     });
     let known = index.as_ref().map_err(|e| anyhow!("reading Aurora's repos: {e}"))?;
-    match names.iter().find(|n| !known.contains(n.trim_start_matches('!'))) {
+    match names.iter().find(|n| !known.contains_key(n.trim_start_matches('!'))) {
         None => Ok(()),
         Some(n) => bail!(
             "{n} is in none of the repos of an Aurora host: {}. {}",
@@ -286,9 +386,8 @@ fn aurora_names(names: &[String], cx: &Cx) -> Result<()> {
     }
 }
 
-/// What to declare for a package pacman has no ARM build of. fspec builds nothing from the AUR: a
-/// PKGBUILD is a stranger's script, and makepkg installs what it built as root. An x86_64 package
-/// is no way out either, since its dependencies are in neither this system nor FEX's root image.
+/// What to declare for a package pacman has no ARM build of. An x86_64 package of Arch's is no way
+/// out, since its dependencies are in neither this system nor FEX's root image.
 fn elsewhere(name: &str, cx: &Cx) -> String {
     const X86: &str = "declare its own release with github(...) or url(...), an AppImage or a self-contained archive, \
                        whose x86_64 build runs under FEX";
@@ -298,10 +397,10 @@ fn elsewhere(name: &str, cx: &Cx) -> String {
             let text = String::from_utf8_lossy(&body);
             let arches: Vec<&str> = text.lines().filter_map(|l| l.trim().strip_prefix("arch = ")).collect();
             if arches.iter().any(|a| matches!(*a, "any" | "aarch64")) {
-                "The AUR builds it for ARM, which fspec does not do as root from an unreviewed PKGBUILD: declare \
-                     the upstream it packages with github(...), url(...) or git(...), or build it with makepkg \
-                     yourself and leave it out here"
-                    .into()
+                format!(
+                    "The AUR builds it for ARM: declare it with source = aur(\"{name}\"), which locks the commit you \
+                     reviewed (`fspec app review aur:{name}`)"
+                )
             } else {
                 format!("The AUR has it for {} only, against libraries FEX has no copy of: {X86}", arches.join(", "))
             }
@@ -315,26 +414,26 @@ fn elsewhere(name: &str, cx: &Cx) -> String {
     }
 }
 
-/// Every name pacman resolves from the sync database at `url`: packages, what they provide, and
-/// groups.
-fn repo_names(url: &str, cx: &Cx) -> Result<BTreeSet<String>> {
+fn read_offers(url: &str, cx: &Cx, offers: &mut Offers) -> Result<()> {
     let descs = tar_files(cx.fetch.get(url)?, |p| p.ends_with("/desc")).with_context(|| format!("reading {url}"))?;
-    let mut names = BTreeSet::new();
     for body in descs.values() {
         let text = String::from_utf8_lossy(body);
+        let version = pacman_desc(&text).remove("VERSION");
         let mut key = "";
         for line in text.lines().map(str::trim) {
             match line.strip_prefix('%').and_then(|l| l.strip_suffix('%')) {
                 Some(k) => key = k,
                 None if line.is_empty() => key = "",
-                None if matches!(key, "NAME" | "PROVIDES" | "GROUPS") => {
-                    names.insert(line.split(['=', '<', '>']).next().unwrap_or(line).to_string());
+                None if key == "NAME" => offers.entry(line.into()).or_default().push(version.clone()),
+                None if matches!(key, "PROVIDES" | "GROUPS") => {
+                    let offer = Dep::parse(line);
+                    offers.entry(offer.name.into()).or_default().push(offer.wants.map(|(_, v)| v.to_string()));
                 }
                 None => {}
             }
         }
     }
-    Ok(names)
+    Ok(())
 }
 
 /// The package in the first of `repos` (directory, repo name) whose sync database lists it: one

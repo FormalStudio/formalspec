@@ -203,6 +203,7 @@ Each returns a value for `pkg(source = ...)`.
 | `npm(name)` | `name` | | The npm registry |
 | `cargo(name)` | `name` | | A crate's prebuilt GitHub release assets. Never compiles |
 | `flatpak(id)` | `id` | `remote = "flathub"`, `repo = "<.flatpakrepo URL>"` | Flathub or another remote; `repo` adds the remote first. Linux |
+| `aur(name)` | `name` | | The AUR, on pacman hosts: built from a locked commit you have read. See [The AUR](../guides/packages.md#the-aur) |
 | `brew(name)` | `name` | `cask = False`, `tap = "owner/repo"` | Homebrew formulae and casks. macOS |
 | `url(url)` | `url` | | One file or archive at a fixed URL |
 | `git(url, rev = "main")` | `url`, `rev` | `deps = []`, `image = None`, `paths = []` | A source build at a commit. See [Building from source](../guides/source-builds.md) |
@@ -212,7 +213,8 @@ Each returns a value for `pkg(source = ...)`.
 `names` defaults to the package's own name. `zypper("nordvpn", repo = "nordvpn")` ties the
 package to a `repo(...)`, so it waits with that repository when the repository is unreachable,
 and installs from that repository with `zypper install --from`, replacing a copy the distro
-already installed.
+already installed, a newer one included. Until the repository is there, that copy stays. A build
+that `apply` installed from the repository stays when the repository goes back to an older one.
 
 ## file
 

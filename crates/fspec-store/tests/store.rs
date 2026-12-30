@@ -100,6 +100,8 @@ impl World {
             builders: &[],
             build_cache: Some(&self.build_cache),
             checkout: None,
+            upgrade: false,
+            undo_installs: false,
         }
     }
 

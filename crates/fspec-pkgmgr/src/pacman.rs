@@ -1,18 +1,107 @@
 //! What a `cachyos()` host needs from pacman beyond installs: fspec's `/etc/pacman.conf` with
 //! CachyOS's repos, and CachyOS's key trusted before the first package from them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use anyhow::{Context, Result, bail};
 use fspec_core::apply::Cx;
 use fspec_core::cachyos::{KEY, KEYSERVER, PACMAN_CONF, pacman_conf, repos};
-use fspec_core::journal::{Journal, Undo};
+use fspec_core::journal::{Journal, Moves, Undo, remove_any};
 use fspec_core::runner::Cmd;
 
 use crate::aurora;
 use crate::family::Family;
-use crate::pkgs::{install, live_versions, reinstall_cmds, syncs};
+use crate::pkgs::{install_new, present, reinstall_cmds, run_all, syncs};
+use crate::removal::{self, Stays};
+
+/// The package lists an upgrade is checked against, and then made from. pacman downloads as a user of
+/// its own, so everyone has to be able to read the path.
+const STAGED: &str = "/var/cache/fspec/pacman";
+
+/// Fetches the package lists as they are now, beside the ones pacman works from.
+pub(crate) fn stage(cx: &Cx) -> Result<()> {
+    let dir = cx.paths.system(STAGED);
+    remove_any(&dir)?;
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    cx.runner.check(&staged(cx).args(["-Sy", "--noconfirm"])).map(drop)
+}
+
+fn staged(cx: &Cx) -> Cmd {
+    Cmd::new("pacman").arg("--dbpath").arg(cx.paths.system(STAGED).display().to_string())
+}
+
+/// Fails unless the staged lists have each of `pins` at the version fspec.lock has. An upgrade to
+/// other ones would leave the lock behind, and the next apply would put an old file back.
+pub(crate) fn check_pins(cx: &Cx, pins: &BTreeMap<String, String>) -> Result<()> {
+    if pins.is_empty() {
+        return Ok(());
+    }
+    let ask = staged(cx).args(["-Sddp", "--print-format", "%n %v"]).args(pins.keys());
+    let out = cx.runner.run(&ask)?;
+    if out.status != 0 {
+        let why = out.stderr.trim();
+        bail!("pacman does not find every package that fspec.lock pins ({why}); nothing was upgraded");
+    }
+    // pacman answers a name no repo has any more with a package that provides it.
+    let found: BTreeMap<&str, &str> = out.stdout.lines().filter_map(|l| l.trim().split_once(' ')).collect();
+    let moved = |(name, pin): (&String, &String)| match found.get(name.as_str()) {
+        Some(version) if version == pin => None,
+        Some(version) => Some(format!("{name} is at {version} in the repos, fspec.lock pins {pin}")),
+        None => Some(format!("{name} is not in the repos any more, fspec.lock pins {pin}")),
+    };
+    let moved: Vec<String> = pins.iter().filter_map(moved).collect();
+    if !moved.is_empty() {
+        bail!("{}; nothing was upgraded", moved.join(", "));
+    }
+    Ok(())
+}
+
+/// Upgrades the whole system from the staged lists, or from new ones when there are none for the
+/// repos `pacman.conf` has by now.
+pub(crate) fn upgrade(cx: &Cx, journal: &mut Journal, reconfigured: bool) -> Result<()> {
+    let from = cx.paths.system(STAGED).join("sync");
+    if reconfigured || !from.is_dir() {
+        announce(cx, journal)?;
+    } else {
+        let conf = cx.runner.run(&Cmd::new("pacman-conf").arg("DBPath"))?.stdout;
+        let db = Some(conf.trim()).filter(|p| !p.is_empty()).unwrap_or("/var/lib/pacman/");
+        let to = cx.paths.system(db).join("sync");
+        fs::create_dir_all(&to).with_context(|| format!("creating {}", to.display()))?;
+        for entry in fs::read_dir(&from).with_context(|| format!("reading {}", from.display()))? {
+            let entry = entry?;
+            let dest = to.join(entry.file_name());
+            fs::copy(entry.path(), &dest).with_context(|| format!("writing {}", dest.display()))?;
+            // pacman asks a mirror for a list newer than this.
+            fs::File::options().write(true).open(&dest)?.set_modified(entry.metadata()?.modified()?)?;
+        }
+        plan(cx, journal)?;
+    }
+    cx.runner.check(&Family::upgrade())?;
+    journal.moved()?;
+    remove_any(&cx.paths.system(STAGED))
+}
+
+/// Refreshes the package lists and journals what an upgrade from them moves.
+pub(crate) fn announce(cx: &Cx, journal: &mut Journal) -> Result<()> {
+    cx.runner.check(&Cmd::new("pacman").arg("-Sy"))?;
+    plan(cx, journal)
+}
+
+fn plan(cx: &Cx, journal: &mut Journal) -> Result<()> {
+    let present = Cmd::new("pacman").arg("-Q");
+    let lines = |cmd: &Cmd| -> Result<BTreeSet<String>> {
+        Ok(cx.runner.check(cmd)?.stdout.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+    };
+    let had = lines(&present)?;
+    let ask = Cmd::new("pacman").args(["-Sup", "--noconfirm", "--print-format", "%n %v"]);
+    let to: Vec<String> = lines(&ask)?.into_iter().filter(|l| !had.contains(l)).collect();
+    let name = |line: &str| line.split(' ').next().unwrap_or_default().to_string();
+    let names: BTreeSet<String> = to.iter().map(|l| name(l)).collect();
+    let from = had.into_iter().filter(|l| names.contains(&name(l))).collect();
+    let finish = Cmd::new("pacman").arg("-Su");
+    journal.upgrading(Moves { present, finish, from, to, pending: Some(ask), done: false })
+}
 
 /// Whether `/etc/pacman.conf` is the one `cachyos(march = ...)` writes.
 pub(crate) fn conf_current(cx: &Cx, march: Option<&str>) -> bool {
@@ -30,6 +119,11 @@ fn trusted(cx: &Cx) -> Result<bool> {
         return Ok(false);
     }
     Ok(out.stdout.lines().filter(|l| l.starts_with("pub:")).all(|l| matches!(l.split(':').nth(1), Some("f" | "u"))))
+}
+
+/// Whether [`configure`] has nothing to do.
+pub(crate) fn configured(cx: &Cx, march: Option<&str>) -> Result<bool> {
+    Ok(conf_current(cx, march) && trusted(cx)?)
 }
 
 /// Writes fspec's `/etc/pacman.conf` and trusts CachyOS's key. Returns whether the package
@@ -73,10 +167,10 @@ pub(crate) fn replace(
     dropped: &[String],
     negated: &[String],
     adds: &[String],
+    stays: &Stays,
 ) -> Result<()> {
     let gone: Vec<String> = dropped.iter().chain(negated).cloned().collect();
-    let live = live_versions(cx, Family::Pacman, &gone)?;
-    let installed = aurora::removable(cx, gone.into_iter().filter(|n| live.contains_key(n)).collect())?;
+    let installed = aurora::removable(cx, present(cx, Family::Pacman, &gone)?)?;
     if !installed.is_empty() {
         let mut incoming = incoming(cx, adds)?;
         // An upgrade of one that goes is in the preview too.
@@ -105,9 +199,11 @@ pub(crate) fn replace(
         for capability in incoming.iter().flat_map(|p| &p.capabilities).filter(|c| had.contains(bare(c))) {
             remove = remove.args(["--assume-installed", capability]);
         }
-        cx.runner.check(&remove.args(installed))?;
+        let remove = remove.args(installed.iter().cloned());
+        let remove = removal::confirmed(cx, Family::Pacman, &installed, remove, stays)?.0;
+        run_all(cx, &[remove])?;
     }
-    if adds.is_empty() { Ok(()) } else { install(cx, Family::Pacman, adds, None) }
+    if adds.is_empty() { Ok(()) } else { install_new(cx, journal, Family::Pacman, adds) }
 }
 
 /// The packages installing `adds` would put in, dependencies and upgrades included, from the

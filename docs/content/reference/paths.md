@@ -28,7 +28,9 @@ declared in your spec or left alone.
 | `/usr/local/share/<dest>` | Links made by `pkg(share = ...)` (Linux) |
 | `/etc/<dest>` | Links made by `pkg(etc = ...)` (Linux) |
 | `/Applications/<App>.app` | Copies made by `pkg(apps = ...)` (macOS; a clone on APFS) |
-| `/var/cache/fspec/pkgs/` | Cached distro package files the lock pins |
+| `/var/cache/fspec/pkgs/` | Cached distro package files the lock pins, and the packages built from the AUR |
+| `/var/cache/fspec/pacman/` | The package lists an upgrade is checked against and made from, until it has run |
+| `/var/cache/fspec/aur/` | Where an AUR package builds, deleted when it is done |
 | `/var/cache/fspec/keys/` | Repository signing keys for `repo(...)` |
 
 The same `/opt/fspec` root is used on macOS.
@@ -37,13 +39,17 @@ The same `/opt/fspec` root is used on macOS.
 
 | Path | Scope |
 | --- | --- |
-| `/var/lib/fspec/state.json` | System: what FormalSpec owns machine-wide |
+| `/var/lib/fspec/state.json` | System: what FormalSpec owns machine-wide, and the last `fspec app` change of the system by any account (`app`). An apply of a spec without that commit is refused |
 | `~/.local/state/fspec/state.json` | User: what it owns in your home |
 | `<state dir>/generations/<n>.json` | A snapshot of state per generation, used by `rollback`, with the spec commit it was applied from (`rev`) |
 | `<state dir>/journal.json` | The undo journal of an apply in progress, or of one whose undo did not finish |
 | `<state dir>/apply.lock` | Held by the running apply, with its pid and start time; a second apply waits for it |
 | `~/.local/state/fspec/queue/<host>.lock` | The queue of `fspec apply`s of one host on this machine |
 | `~/.local/state/fspec/queue/<host>.json` | The last apply of the host that ran, for skipping applies it already covered |
+| `~/.local/state/fspec/apps.json` | The commit of the last `fspec app` change this account made or applied here, and the one an apply is bringing. An apply of a spec without it is refused |
+| `~/.local/state/fspec/apps.lock` | Held while an apply is checked against `apps.json` and runs |
+| `~/.local/state/fspec/apps/results/` | How the last 100 operations of `fspec app` ended |
+| `~/.cache/fspec/aur/reviews/` | The commits each `fspec app review` showed, for `--approve` |
 | `<state dir>/secrets/<sha256>.age` | Kept ciphertext of each applied secret, for `fspec secret install` |
 
 Deleting a state file makes FormalSpec forget what it owns. The next apply then treats every

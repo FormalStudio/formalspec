@@ -112,6 +112,8 @@ impl World {
             builders: &[],
             build_cache: None,
             checkout: None,
+            upgrade: false,
+            undo_installs: false,
         }
     }
 
@@ -483,13 +485,38 @@ fn an_apply_that_waited_takes_the_generation_after_the_one_before_it() {
 }
 
 #[test]
+fn the_system_remembers_the_last_app_change_through_the_applies_after_it() {
+    let w = World::new();
+    let backends: &[&dyn Backend] = &[&FakeFiles];
+    let apply = |scope, rev, app, text: &str| {
+        let (path, dir) = match scope {
+            Scope::System => ("/etc/a", w.paths.system_state_dir()),
+            Scope::User => ("~/a", w.paths.user_state_dir()),
+        };
+        let held = lock_scope(&dir, true).unwrap();
+        apply_held(&w.cx(scope), backends, &[file(path, text)], Origin { rev: Some(rev), app }, &held).unwrap();
+        w.state(scope).app
+    };
+    assert_eq!(apply(Scope::System, "aaa", false, "A"), None);
+    assert_eq!(apply(Scope::System, "bbb", true, "B").as_deref(), Some("bbb"));
+    assert_eq!(apply(Scope::System, "ccc", false, "C").as_deref(), Some("bbb"));
+    assert_eq!(apply(Scope::System, "ddd", true, "C").as_deref(), Some("ddd"), "also when nothing changes");
+    assert_eq!(apply(Scope::User, "eee", true, "E"), None, "an account keeps its own");
+    // A failed upgrade left its packages.
+    let dir = w.paths.system_state_dir();
+    fs::write(dir.join("upgraded"), "fff\n").unwrap();
+    assert_eq!(apply(Scope::System, "ggg", false, "C").as_deref(), Some("fff"));
+    assert!(!dir.join("upgraded").exists());
+}
+
+#[test]
 fn the_applied_commit_lands_in_the_state_and_its_generation_even_with_nothing_to_do() {
     let w = World::new();
     let backends: &[&dyn Backend] = &[&FakeFiles];
     let want = vec![file("/etc/a", "A")];
     let apply = |rev| {
         let held = lock_scope(&w.paths.system_state_dir(), true).unwrap();
-        apply_held(&w.cx(Scope::System), backends, &want, rev, &held).unwrap()
+        apply_held(&w.cx(Scope::System), backends, &want, Origin { rev, app: false }, &held).unwrap()
     };
     apply(Some("aaa"));
     let generation = State::load(&w.paths.system_state_dir().join("generations/1.json")).unwrap();
@@ -498,7 +525,7 @@ fn the_applied_commit_lands_in_the_state_and_its_generation_even_with_nothing_to
     assert!(apply(Some("bbb")).changes.is_empty());
     let state = w.state(Scope::System);
     assert_eq!((state.generation, state.rev.as_deref()), (1, Some("bbb")));
-    assert_eq!(State::rev_at(&w.paths.system_state_dir().join("state.json")).as_deref(), Some("bbb"));
+    assert_eq!(State::commits_at(&w.paths.system_state_dir().join("state.json")).unwrap().rev.as_deref(), Some("bbb"));
     let generation = State::load(&w.paths.system_state_dir().join("generations/1.json")).unwrap();
     assert_eq!(generation.rev.as_deref(), Some("aaa"));
 

@@ -1,5 +1,7 @@
 pub mod activity;
+pub mod alpm;
 pub mod apply;
+pub mod apps;
 pub mod attribute;
 pub mod aurora;
 pub mod cachyos;
@@ -12,6 +14,7 @@ pub mod flock;
 pub mod icons;
 pub mod journal;
 pub mod lock;
+pub mod marker;
 pub mod moss;
 pub mod par;
 pub mod patches;

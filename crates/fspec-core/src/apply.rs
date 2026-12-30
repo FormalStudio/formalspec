@@ -45,6 +45,11 @@ pub struct Cx<'a> {
     /// The spec's working tree when `spec_dir` is a snapshot of one commit (`apply --rev`).
     /// A `mode = "link"` file points into it, since a link is there to follow edits.
     pub checkout: Option<&'a Path>,
+    /// Upgrade the distribution's packages even when nothing in the spec or the lock changed.
+    pub upgrade: bool,
+    /// A failed apply also takes away the packages it added. For `fspec app`, whose declaration of
+    /// them goes with the failure: kept, they would be on the machine and in no spec.
+    pub undo_installs: bool,
 }
 
 impl Cx<'_> {
@@ -238,6 +243,12 @@ pub trait Backend: Sync {
         Ok(())
     }
 
+    /// Called on every backend before anything changes, with the `ops` of all of them and everything
+    /// the host has declared after it, for what a removal would take along.
+    fn check_removals(&self, _cx: &Cx, _ops: &[Op], _desired: &[Desired], _staging: &Path) -> Result<()> {
+        Ok(())
+    }
+
     /// Fetch, verify and render into `staging`. Must not change the live system.
     fn prepare(&self, _cx: &Cx, _ops: &[Op], _staging: &Path) -> Result<()> {
         Ok(())
@@ -266,6 +277,12 @@ pub trait Backend: Sync {
     /// Live paths no other resource may write on this host.
     fn guards(&self, _cx: &Cx) -> Vec<PathBuf> {
         vec![]
+    }
+
+    /// Called before anything changes with the entries of this backend that no op touches, for what
+    /// the change would move under them.
+    fn prepare_untouched(&self, _cx: &Cx, _entries: &[Entry]) -> Result<()> {
+        Ok(())
     }
 
     /// Make `ops` live. Journal an undo step before each live mutation. Called once with the
@@ -308,6 +325,10 @@ impl Runner for Routed<'_> {
 
     fn github_token(&self) -> Option<String> {
         self.cx.runner.github_token()
+    }
+
+    fn only_logs(&self) -> bool {
+        self.cx.runner.only_logs()
     }
 }
 
@@ -490,26 +511,42 @@ pub fn apply_scope(cx: &Cx, backends: &[&dyn Backend], desired: &[Desired]) -> R
     // Taken before recovery: a second apply would otherwise replay the first one's live journal
     // and share its staging directory.
     let held = lock_scope(&cx.state_dir(), true)?;
-    apply_held(cx, backends, desired, None, &held)
+    apply_held(cx, backends, desired, Origin::default(), &held)
+}
+
+/// What the resources of an apply come from.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Origin<'a> {
+    /// The spec commit.
+    pub rev: Option<&'a str>,
+    /// That commit is a new change of `fspec app`.
+    pub app: bool,
 }
 
 /// [`apply_scope`] under a [`lock_scope`] the caller already holds. The generation is the locked
 /// state's next one, whatever `cx` was built with: an apply that waited sees the generation the
-/// one before it wrote. `rev` is the spec commit `desired` comes from, recorded in the state once
-/// the apply succeeds.
+/// one before it wrote. What `origin` says is recorded in the state once the apply succeeds.
 pub fn apply_held(
     cx: &Cx,
     backends: &[&dyn Backend],
     desired: &[Desired],
-    rev: Option<&str>,
+    origin: Origin,
     _held: &Held,
 ) -> Result<Plan> {
-    let rev = rev.map(str::to_string);
+    let rev = origin.rev.map(str::to_string);
+    let change = rev.clone().filter(|_| origin.app && cx.scope == Scope::System);
     let dir = cx.state_dir();
     let state_path = dir.join("state.json");
     activity::phase(activity::Phase::Planning, Some(cx.scope));
     recover(cx, backends)?;
     let mut state = State::load(&state_path)?;
+    // From the file of a failed upgrade into the state, which is what outlives this apply.
+    if let Some(left) = Journal::upgraded(&dir, cx.runner)? {
+        state.app = (cx.scope == Scope::System).then_some(left);
+        state.save(&state_path)?;
+        Journal::forget_upgraded(&dir)?;
+    }
+    let app = change.clone().or_else(|| state.app.clone());
     let direct = &Cx { generation: state.generation + 1, ..*cx };
     let cx = &Cx { runner: &Routed { cx: direct, backends, undoing: false }, ..*direct };
     if cx.scope == Scope::User && attribute::refresh(cx, &mut state, desired)? {
@@ -533,8 +570,8 @@ pub fn apply_held(
     }
     if p.changes.is_empty() {
         confirm(direct, backends, false)?;
-        refreshed |= state.rev != rev;
-        state.rev = rev.clone();
+        refreshed |= state.rev != rev || state.app != app;
+        (state.rev, state.app) = (rev.clone(), app.clone());
     }
     if refreshed {
         state.save(&state_path)?;
@@ -579,15 +616,23 @@ pub fn apply_held(
     fs::create_dir_all(&staging).with_context(|| format!("creating {}", staging.display()))?;
     let total = by_backend.iter().map(|(_, ops)| ops.len() as u64).sum();
     activity::phase(activity::Phase::Preparing, Some(cx.scope));
+    let all: Vec<Op> = by_backend.iter().flat_map(|(_, ops)| ops.clone()).collect();
+    for b in backends {
+        b.check_removals(cx, &all, desired, &staging)?;
+    }
     let mut done = 0;
     for (b, ops) in &by_backend {
         report(*b, ops, done, total);
         b.prepare(cx, ops, &staging).with_context(|| format!("preparing {}", b.name()))?;
         done += ops.len() as u64;
     }
+    for (b, entries) in untouched(cx, backends, &state, &p) {
+        b.prepare_untouched(cx, &entries).with_context(|| format!("preparing {}", b.name()))?;
+    }
     activity::phase(activity::Phase::Committing, Some(cx.scope));
 
-    let mut journal = Journal::begin_on(&dir, cx.generation, cx.lock.aurora.get(&cx.facts.name).cloned())?;
+    let aurora = cx.lock.aurora.get(&cx.facts.name).cloned();
+    let mut journal = Journal::begin_on(&dir, cx.generation, aurora, change)?;
     let result = commit_all(cx, &by_backend, &staging, &mut journal).and_then(|records| {
         let refreshed = refresh_untouched(cx, backends, &state, &p, &mut journal)?;
         confirm(direct, backends, true)?;
@@ -598,7 +643,7 @@ pub fn apply_held(
         Err(e) => {
             let undone = journal.rollback(&Routed { cx: direct, backends, undoing: true });
             let rollback = after_rollback(direct, backends, undone);
-            remove_any(&staging)?;
+            tidy(remove_any(&staging));
             return match rollback {
                 Ok(()) => Err(e.context("apply failed and was rolled back")),
                 Err(r) => Err(e.context(format!("apply failed and rollback was incomplete: {r:#}"))),
@@ -606,7 +651,7 @@ pub fn apply_held(
         }
     };
 
-    let mut next = State { generation: cx.generation, rev, ..state.clone() };
+    let mut next = State { generation: cx.generation, rev, app, ..state.clone() };
     for op in &handed {
         next.entries.remove(&op.key);
     }
@@ -637,9 +682,17 @@ pub fn apply_held(
     // rolling back.
     next.save(&dir.join("generations").join(format!("{}.json", cx.generation)))?;
     next.save(&state_path)?;
-    journal.finish()?;
-    remove_any(&staging)?;
+    tidy(journal.finish());
+    tidy(remove_any(&staging));
     Ok(p)
+}
+
+/// Cleaning up says nothing about how the apply went. What stays goes with the next one: a journal of
+/// a generation that was saved is dropped, and a stale staging directory emptied.
+fn tidy(done: Result<()>) {
+    if let Err(e) = done {
+        eprintln!("fspec: cleaning up after the apply: {e:#}");
+    }
 }
 
 /// Undoes what an interrupted apply of this scope left. The caller holds [`lock_scope`]. An Aurora
@@ -743,6 +796,14 @@ fn report(b: &dyn Backend, ops: &[Op], done: u64, total: u64) {
     activity::progress(done, total, Unit::Resources, Some(item), keys);
 }
 
+fn untouched<'b>(cx: &Cx, backends: &[&'b dyn Backend], state: &State, p: &Plan) -> Vec<(&'b dyn Backend, Vec<Entry>)> {
+    let of = |b: &dyn Backend| -> Vec<Entry> {
+        let rest = state.entries.iter().filter(|(key, _)| !p.changes.iter().any(|c| &c.key == *key));
+        rest.filter(|(_, e)| b.handles(cx, &e.resource)).map(|(_, e)| e.clone()).collect()
+    };
+    backends.iter().map(|b| (*b, of(*b))).filter(|(_, entries)| !entries.is_empty()).collect()
+}
+
 fn refresh_untouched(
     cx: &Cx,
     backends: &[&dyn Backend],
@@ -751,22 +812,14 @@ fn refresh_untouched(
     journal: &mut Journal,
 ) -> Result<Records> {
     let mut records = Records::new();
-    for b in backends {
-        let entries: Vec<Entry> = state
-            .entries
-            .iter()
-            .filter(|(key, e)| !p.changes.iter().any(|c| &c.key == *key) && b.handles(cx, &e.resource))
-            .map(|(_, e)| e.clone())
-            .collect();
-        if !entries.is_empty() {
-            let got = b.refresh(cx, &entries, journal).with_context(|| format!("{}: refreshing", b.name()))?;
-            for (key, record) in &got {
-                if let Some(why) = pending_why(record) {
-                    eprintln!("fspec: {key} is not finished: {why}; the next apply tries it again");
-                }
+    for (b, entries) in untouched(cx, backends, state, p) {
+        let got = b.refresh(cx, &entries, journal).with_context(|| format!("{}: refreshing", b.name()))?;
+        for (key, record) in &got {
+            if let Some(why) = pending_why(record) {
+                eprintln!("fspec: {key} is not finished: {why}; the next apply tries it again");
             }
-            records.extend(got);
         }
+        records.extend(got);
     }
     Ok(records)
 }

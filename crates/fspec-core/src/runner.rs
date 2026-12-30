@@ -137,6 +137,11 @@ pub trait Runner: Sync {
         None
     }
 
+    /// Whether commands are only written down, so an empty answer says nothing about the machine.
+    fn only_logs(&self) -> bool {
+        false
+    }
+
     /// `check` through [`Runner::run_watched`].
     fn check_watched(&self, cmd: &Cmd, watch: &mut dyn FnMut(Option<&str>)) -> Result<Output> {
         checked(cmd, self.run_watched(cmd, watch)?, &[0])
@@ -339,6 +344,10 @@ pub struct LogRunner {
 }
 
 impl Runner for LogRunner {
+    fn only_logs(&self) -> bool {
+        true
+    }
+
     fn run(&self, cmd: &Cmd) -> Result<Output> {
         if let Some(dir) = self.log.parent() {
             std::fs::create_dir_all(dir)?;
@@ -380,6 +389,10 @@ impl RecordingRunner {
 }
 
 impl Runner for RecordingRunner {
+    fn only_logs(&self) -> bool {
+        true
+    }
+
     fn github_token(&self) -> Option<String> {
         self.github_token.clone()
     }

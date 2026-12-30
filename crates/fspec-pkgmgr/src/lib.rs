@@ -4,6 +4,7 @@
 //! Each one journals the inverse command before it changes anything.
 
 mod atoll;
+mod aur;
 mod aurora;
 mod brew;
 mod distro;
@@ -14,6 +15,7 @@ mod pacman;
 mod pkgs;
 mod previous;
 mod publication;
+mod removal;
 #[cfg(test)]
 mod tests;
 mod uki;
@@ -27,6 +29,7 @@ use fspec_core::runner::{Cmd, Output};
 use serde_json::{Map, Value};
 
 pub use atoll::AtollBackend;
+pub use aur::{AurBackend, invoker as aur_invoker};
 pub use aurora::lines as aurora_lines;
 pub use brew::BrewBackend;
 pub use distro::DistroBackend;
@@ -46,6 +49,11 @@ fn pkg(r: &Resource) -> Result<&Pkg> {
         Resource::Pkg(p) => Ok(p),
         other => bail!("{} is not a package", other.key()),
     }
+}
+
+/// What the record of a package from the AUR says fspec installed for it.
+pub fn aur_deps(record: &Map<String, Value>) -> Vec<String> {
+    aur::deps(record).into_keys().collect()
 }
 
 /// The lock entry for `p`. Fails when the lock was written for a different source, which

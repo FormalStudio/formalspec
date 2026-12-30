@@ -51,7 +51,7 @@ pub(crate) fn concerns(source: &Source) -> bool {
 /// `pkg` as its source has it for one platform, with the artifact taken out.
 fn one(pkg: &Pkg, platform: &str, cutoff: Option<i64>, cx: &Cx, out: &LockedPkg) -> Result<(LockedPkg, Artifact)> {
     let mut l = LockedPkg { artifacts: BTreeMap::new(), ..out.clone() };
-    by_source(pkg, &[platform.into()], cutoff, &PacmanRepos::Aurora, cx, &mut l)?;
+    by_source(pkg, &[platform.into()], cutoff, &PacmanRepos::AURORA, cx, &mut l)?;
     let artifact = l.artifacts.remove(platform).or_else(|| l.artifacts.remove("any"));
     Ok((l, artifact.context("the source gave no artifact")?))
 }
@@ -64,7 +64,7 @@ pub(crate) fn resolve(pkg: &Pkg, cutoff: Option<i64>, cx: &Cx, out: &mut LockedP
                 "fex = True is for github, url, aqua, cargo and flatpak packages, whose upstream has an x86_64 build"
             );
         }
-        by_source(pkg, &[ARM.into()], cutoff, &PacmanRepos::Aurora, cx, out)?;
+        by_source(pkg, &[ARM.into()], cutoff, &PacmanRepos::AURORA, cx, out)?;
         return match &pkg.source {
             Source::Npm { name } => npm(name, cx, out),
             _ => Ok(()),

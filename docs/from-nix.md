@@ -58,6 +58,7 @@ the store-wide build graph and hand-written hashes.
 | agenix | `secret(...)` |
 | `boot.kernelPackages`, `boot.kernelParams`, NVIDIA module | `image(...)` with `kernel_args`, or `tumbleweed(kernel_args = [...])` |
 | `services.flatpak` | `pkg(..., source = flatpak())` |
+| a derivation written because a program is only in the AUR | `pkg(..., source = aur("..."))` on a pacman distro |
 | `nixos-rebuild switch --target-host` | `fspec apply --host` |
 | reinstalling a NixOS host onto btrfs from a USB stick | `fspec disk migrate --stage <iso> --nixos-system <path>`, which boots the ISO once from the disk and moves the root into `@nixos` unattended |
 | `nix.buildMachines`, `max-jobs = 0` | `host(builders = [builder("<host>", routes = [...])])` |

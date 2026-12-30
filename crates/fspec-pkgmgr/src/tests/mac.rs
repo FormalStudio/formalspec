@@ -356,7 +356,7 @@ impl Mac {
                 ok(self.installed.lock().unwrap().iter().map(|(n, v)| format!("{n} {v}\n")).collect())
             }
             ("pacman-conf", ["DBPath"]) => ok(format!("{}\n", self.db_path)),
-            ("pacman", ["-Sp", "-u", "-d", _, _, _, _, names @ ..] | ["-Rp", _, _, _, names @ ..]) => {
+            ("pacman", ["-Sp", "-u", "-d", _, _, _, _, names @ ..] | ["-Rp", "-dd", _, _, names @ ..]) => {
                 let provides = |n: &str| match n {
                     "jack2" | "pipewire-jack" => "jack libjack.so=0-64",
                     _ => "",
@@ -384,9 +384,11 @@ impl Mac {
                 let found: Vec<_> = names.iter().filter_map(|n| provider(n)).collect();
                 let status = i32::from(found.len() < names.len());
                 let stdout = found.iter().map(|(n, v)| format!("{n} {v}\n")).collect();
-                Ok(Output { status, stdout, ..Output::default() })
+                let missing = names.iter().filter(|n| provider(n).is_none());
+                let stderr = missing.map(|n| format!("error: package '{n}' was not found\n")).collect();
+                Ok(Output { status, stdout, stderr })
             }
-            ("pacman", ["-R", _, rest @ ..]) => {
+            ("pacman", ["-R", _, rest @ ..] | ["-Rp", "--print-format", "%n", _, rest @ ..]) => {
                 let assumed =
                     rest.iter().take(rest.iter().rposition(|a| *a == "--assume-installed").map_or(0, |i| i + 2));
                 let assumed: Vec<&str> = assumed.map(|a| a.split('=').next().unwrap()).collect();
@@ -395,9 +397,12 @@ impl Mac {
                 let needs = [("jack2-dbus", "jack2"), ("ffmpeg", "jack")];
                 for (by, what) in needs.iter().filter(|(by, _)| installed.contains_key(*by)) {
                     if names.contains(&"jack2") && !assumed.contains(what) {
-                        let stderr = format!(":: removing jack2 breaks dependency '{what}' required by {by}");
-                        return Ok(Output { status: 1, stderr, ..Output::default() });
+                        let stdout = format!(":: removing jack2 breaks dependency '{what}' required by {by}\n");
+                        return Ok(Output { status: 1, stdout, ..Output::default() });
                     }
+                }
+                if args[0] == "-Rp" {
+                    return ok(names.iter().map(|n| format!("{n}\n")).collect());
                 }
                 names.iter().for_each(|n| drop(installed.remove(*n)));
                 ok(String::new())
@@ -1414,7 +1419,7 @@ fn a_removal_ahead_of_an_install_is_checked_like_any_transaction() {
         let runner = Routed { cx: &direct, backends: &ALL, undoing: false };
         let adds: Vec<String> = adds.iter().map(ToString::to_string).collect();
         let cx = Cx { runner: &runner, ..mac.cx() };
-        let done = crate::pacman::replace(&cx, &mut journal, &[], &["jack2".to_string()], &adds);
+        let done = crate::pacman::replace(&cx, &mut journal, &[], &["jack2".to_string()], &adds, &Default::default());
         (done, fs::read_to_string(dir.join("journal.json")).unwrap().matches("jack2").count())
     };
     let changes = |mac: &Mac| {
@@ -1515,13 +1520,13 @@ fn what_needs_a_replaced_package_has_to_find_it_in_the_replacement() {
     assert!(mac.version("jack2").is_some() && mac.version("pipewire-jack").is_none());
 
     // jack2-dbus needs jack2 itself, and htop provides no jack.
-    for (by, what, want) in [("jack2-dbus", "jack2", want), ("ffmpeg", "jack", ["htop", "!jack2"])] {
+    for (by, want) in [("jack2-dbus", want), ("ffmpeg", ["htop", "!jack2"])] {
         let mac = kept();
         mac.has("jack2", "1");
         mac.has(by, "1");
         mac.take();
         let err = mac.error(&want);
-        assert!(err.contains(&format!("breaks dependency '{what}' required by {by}")), "{err}");
+        assert!(err.contains(&format!("{by} needs jack2; ")), "{err}");
         assert!(mac.version("jack2").is_some() && mac.version(want[0]).is_none());
         // Nothing went, so the rollback has nothing to put back or upgrade.
         assert!(!mac.take().iter().any(|(l, _)| l.starts_with(UPGRADE)));

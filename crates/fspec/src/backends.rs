@@ -6,8 +6,8 @@ use fspec_os::{
     SettingBackend, SystemdBackend, UsersBackend,
 };
 use fspec_pkgmgr::{
-    AptBackend, AtollBackend, BrewBackend, DistroBackend, DnfBackend, FlatpakBackend, MossBackend, PacmanBackend,
-    XbpsBackend, ZypperBackend,
+    AptBackend, AtollBackend, AurBackend, BrewBackend, DistroBackend, DnfBackend, FlatpakBackend, MossBackend,
+    PacmanBackend, XbpsBackend, ZypperBackend,
 };
 use fspec_store::StoreBackend;
 
@@ -22,6 +22,7 @@ pub fn all() -> Vec<&'static dyn Backend> {
         &AtollBackend,
         &DnfBackend,
         &PacmanBackend,
+        &AurBackend { builder: fspec_pkgmgr::aur_invoker },
         &AptBackend,
         &XbpsBackend,
         &MossBackend,

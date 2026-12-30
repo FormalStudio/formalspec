@@ -32,7 +32,7 @@ bins = ["ripgrep-15.2.0-aarch64-apple-darwin/rg"]
 | `name` | The package name from the spec |
 | `source` | The source, such as `aqua:ripgrep`, `github:sharkdp/fd`, `git:https://...`. A spec whose source no longer matches needs `fspec update` |
 | `version` | The upstream version |
-| `rev` | For `git(...)`: the exact commit |
+| `rev` | For `git(...)` and `aur(...)`: the exact commit |
 | `patches` | For patched packages: a hash over the patch file names and contents, in order |
 | `parts` | For `pkg(parts = ...)`: an artifact per path |
 | `<platform>` | One artifact per platform a host declares, or `any` for platform-independent ones (npm tarballs, Flatpak commits, a Mac app from an appcast or a URL) |
@@ -49,6 +49,7 @@ Each artifact has some of these keys:
 | `build` | The build key of a CI-built package: eight hex digits over its commit, patches and recipe. A host installs `oci` only when it matches its own |
 | `commit` | A Flatpak commit or another exact id |
 | `bins` | Executables inside the artifact, relative to its root. `<command>=<path>` names a command differently |
+| `aur` | For `aur(...)`: every build the package takes, in order (below) |
 | `requirements` | For `pypi(...)`: the hashed requirement lines uv compiled |
 | `elf` | On Aurora Silicon: what the package's programs were built for, read from the file: `aarch64`, `x86_64`, or `none` for scripts and data |
 | `elf_of` | On Aurora Silicon: which `bins`, `links` and `build` that was read for, eight hex digits |
@@ -72,6 +73,46 @@ packages always lock by name: AerynOS pins whole-system states, and Tumbleweed p
 
 Homebrew installs only the current version, so a `brew` entry records the version and drift
 reports a mismatch, but an older version cannot be reinstalled.
+
+### AUR packages
+
+```toml
+[[pkg]]
+name = "yay-bin"
+source = "aur:yay-bin"
+version = "13.1.1-1"
+rev = "2bd1c4211dc3d130721ebdd939e1f69ca921a045"
+
+[[pkg.x86_64-linux.aur]]
+base = "yay-bin"
+names = ["yay-bin"]
+version = "13.1.1-1"
+rev = "2bd1c4211dc3d130721ebdd939e1f69ca921a045"
+hash = "sha256-MCG43/f9PELvKaEzrp094EUOfrYxI7GA8If/qguGBq8="
+needs = ["git", "pacman"]
+```
+
+One `aur` table per package base, the AUR packages it needs first and its own last. CachyOS hosts
+have theirs under `cachyos` instead of the platform, since their repositories hold packages Arch's do not.
+
+| Key | Meaning |
+| --- | --- |
+| `base` | The AUR's package base, which is its git repository |
+| `names` | The packages of that base to install |
+| `version` | The version its `.SRCINFO` gives. A `-git` package can build a newer one |
+| `rev` | The commit |
+| `hash` | A hash over every file of the commit, checked before anything is built |
+| `needs` | What the build and the packages need from the distribution's repositories, with the version the PKGBUILD asks for (`cmake>=4`) |
+
+A new `rev` here means that someone read those files and agreed to run them. In review, read them too.
+An apply builds a package again when any of its tables changed, one of a package it needs included.
+
+### Flatpaks from another remote
+
+The `source` of a Flatpak that is not from Flathub starts with its remote:
+`flatpak:fedora:org.gnome.Maps`. A lock written before the remote was part of it still applies, at the
+commit it has, and gets the new key the next time FormalSpec writes it. When the spec has the app from
+two remotes, that entry could be either's: run `fspec update <name>` to lock both.
 
 ## System layer
 
@@ -133,11 +174,12 @@ pacman = "gcc"
 
 | Command | Updates |
 | --- | --- |
-| `fspec update` | Every package, every `gh:` load, every Tumbleweed snapshot, and a first `[aurora.<host>]` pin |
+| `fspec update` | Every package except `aur(...)` ones the lock already has, every `gh:` load, every Tumbleweed snapshot, and a first `[aurora.<host>]` pin |
 | `fspec update <pkg>...` | Only those packages. Loads stay at their commit |
 | `fspec update --cache` | Only the `oci` digests and `build` keys of CI-built packages |
 | `fspec update --images` | Only the `[system.<host>]` image digests |
 | `fspec update --snapshots` | Only the `[zypper.<host>]` and `[aurora.<host>]` pins |
+| `fspec app upgrade` | This host's `[zypper.<host>]` or `[aurora.<host>]` pin and the `pacman` packages it locks by file, and applies them with the distro's full upgrade |
 
 Resolvers read GitHub's API with `GITHUB_TOKEN`, or with what `gh auth token` prints. Without a
 token GitHub allows 60 requests an hour; a refusal for that reason is reported as the rate limit,

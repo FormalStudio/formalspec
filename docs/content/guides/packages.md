@@ -135,6 +135,53 @@ the adds, and a solver run cannot see it, so the install reports any conflict th
 zypper removes a dropped name with `--clean-deps`, which takes the packages only it pulled in,
 such as the distro Rust toolchain behind `rust-src`.
 
+Most package managers remove everything that needs the package they remove. `apply` asks them first,
+and stops before anything changes when a package you still declare would go along:
+
+```console
+$ fspec apply
+Error: jq needs libjq1; jq stays declared, so nothing was removed
+```
+
+Declare `libjq1` again, or take `jq` out first. On zypper, a name dropped from the base list that
+another name on it needs stays installed instead, and `apply` says so. A package you never declared does go
+along, and `apply` names it. pacman and xbps refuse that as well. When the package manager cannot say what
+would go along, nothing is removed either, and the error has its own words.
+
+### The AUR
+
+```starlark
+pkg("yay-bin", source = aur("yay-bin")),
+```
+
+On Arch, CachyOS and Aurora Silicon, `aur(name)` builds a package of the
+[AUR](https://aur.archlinux.org) with `makepkg` and installs it with pacman. A PKGBUILD is a script
+anyone can upload, so you read it before it runs:
+
+```console
+$ fspec update yay-bin
+==> yay-bin 13.1.1-1 (https://aur.archlinux.org/pkgbase/yay-bin, commit 2bd1c421...)
+--> PKGBUILD
+...
+This runs as you while it builds, and as root where a .install file says so. Build it? [y/N]
+```
+
+Your yes is the commit in `fspec.lock`, with a hash of its files and those of every AUR package it
+needs. `fspec apply` builds that commit on every machine without asking again, and refuses files that
+differ. An update shows what changed since the commit you have. A plain `fspec update` leaves AUR
+packages alone; name one to move it. `release_age` does not apply to them.
+
+- **The build runs as you**, never as root, so start the apply from your own account and let fspec
+  ask for root. A root shell or a root timer can install a package that was built before, but not
+  build one.
+- **What it needs** comes from the distro's repositories, then from the AUR. What only the build needed is
+  removed after it, except `base-devel`. Removing the package removes what was installed for it and
+  nothing else needs. What two packages need stays until the last of them is gone.
+- **A change in what it needs from the AUR** is an update of the package too: you read it, and that part
+  is built again.
+- **A dependency several AUR packages provide** stops the update with their names. Declare the one you
+  want as a package of its own first.
+
 ### Flatpak
 
 ```starlark

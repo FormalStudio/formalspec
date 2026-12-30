@@ -52,6 +52,8 @@ fn apply(host: &str) -> Run {
             builders: &[],
             build_cache: None,
             checkout: None,
+            upgrade: false,
+            undo_installs: false,
         };
         apply_scope(&cx, &backends, &desired).unwrap();
 

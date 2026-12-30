@@ -66,7 +66,7 @@ pub fn early(
 fn applied_here(runner: &dyn Runner, paths: &Paths, checkout: &Path, commit: &str) -> bool {
     [paths.system_state_dir(), paths.user_state_dir()]
         .iter()
-        .filter_map(|dir| State::rev_at(&dir.join("state.json")))
+        .filter_map(|dir| State::commits_at(&dir.join("state.json")).ok()?.rev)
         .any(|rev| {
             let cmd = fspec_remote::cmd::git_contains(checkout, &rev, commit).env("GIT_NO_LAZY_FETCH", "1");
             runner.run(&cmd).is_ok_and(|o| o.status == 0)

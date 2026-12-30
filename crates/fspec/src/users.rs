@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use fspec_core::facts::Os;
 use fspec_core::lock::{Lock, SHIPPED_LOADS};
-use fspec_core::runner::{Cmd, Runner};
-use fspec_core::{Facts, Host, Resource, Scope};
+use fspec_core::marker::Marker;
+use fspec_core::runner::{Cmd, LiveRunner, Runner};
+use fspec_core::{Facts, Host, Paths, Resource, Scope};
 
 /// A user to run fspec as.
 #[derive(Debug, PartialEq, Eq)]
@@ -87,7 +88,7 @@ pub fn marker(runner: &dyn Runner, exe: &Path, pass: &Pass) -> Result<Option<Str
         .and_then(|v| v.get("commit")?.as_str().map(str::to_string)))
 }
 
-/// `path`'s text when it is a regular file of at most 4 KiB, through one open that neither follows a
+/// What the `apps.json` at `path` tells (see [`Marker::there`]), when it is a regular file of at most 4 KiB, through one open that neither follows a
 /// symlink nor waits on a fifo, so whatever the account puts there cannot hold up the apply.
 pub fn read_marker(path: &Path) -> Result<String> {
     use std::io::Read;
@@ -103,7 +104,10 @@ pub fn read_marker(path: &Path) -> Result<String> {
     }
     let mut text = String::new();
     f.by_ref().take(4096).read_to_string(&mut text)?;
-    Ok(text)
+    let home = path.ancestors().nth(4).with_context(|| format!("{} is in no home directory", path.display()))?;
+    let paths = Paths::new("/".into(), home.into());
+    let commit = serde_json::from_str::<Marker>(&text)?.there(&paths, &LiveRunner)?;
+    Ok(serde_json::json!({ "commit": commit }).to_string())
 }
 
 /// A copy of the spec only one pass's account can read, in a 0700 directory under `/tmp` that
@@ -294,7 +298,9 @@ mod tests {
     #[test]
     fn a_marker_is_read_only_from_a_small_regular_file_without_waiting() {
         let dir = tempfile::tempdir().unwrap();
-        let at = |n: &str| dir.path().join(n);
+        let state = dir.path().join(".local/state/fspec");
+        std::fs::create_dir_all(&state).unwrap();
+        let at = |n: &str| state.join(n);
         std::fs::write(at("ok"), r#"{"commit":"abc"}"#).unwrap();
         assert_eq!(read_marker(&at("ok")).unwrap(), r#"{"commit":"abc"}"#);
         std::fs::write(at("big"), "x".repeat(5000)).unwrap();
