@@ -117,3 +117,12 @@ fn a_mac_on_aurora_names_what_runs_under_fex_and_adds_what_that_needs() {
         assert!(out.contains(why) && !ok && err.contains(why), "{out}{err}");
     }
 }
+
+#[test]
+fn facts_say_what_fspec_app_offers_a_store() {
+    let root = tempfile::tempdir().unwrap();
+    let out = fspec(root.path(), &["facts", "--json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let facts: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(facts["app"], 1, "{facts}");
+}

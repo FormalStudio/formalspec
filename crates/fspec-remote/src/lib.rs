@@ -22,6 +22,11 @@ pub use cmd::{Target, target};
 /// older fspec fails on them, or worse, ignores an unknown lock key.
 pub const ENGINE: u32 = 30;
 
+/// What `fspec app` offers an app store, which has no other way to tell an fspec that is too old for
+/// it from one that fails. Bump it with what a store has to rely on. 1 is `--approve-built`. It is
+/// not part of [`ENGINE`], which would have every remote upgraded for something no spec uses.
+pub const APP: u32 = 1;
+
 /// Shipped beside a spec applied to a host with user passes, or one with a list of `fspec app`: the
 /// `fspec app` commits in its history, one per line, which the remote has no git history to find.
 /// Its passes for other users check their `apps.json` against it, and refuse without it.
@@ -39,6 +44,9 @@ pub struct Probe {
     /// The remote fspec's [`ENGINE`]; one from before the field prints none, read as 0.
     #[serde(default)]
     pub engine: u32,
+    /// The fspec's [`APP`]; one from before the field prints none, read as 0.
+    #[serde(default)]
+    pub app: u32,
     /// The spec commit of the last `fspec app` change the machine has
     /// (`~/.local/state/fspec/apps.json`). A spec shipped to it must contain that commit, or the
     /// apply would undo an install made there.
@@ -76,6 +84,7 @@ impl Probe {
             distro,
             hardware: fspec_core::aurora::probe(Path::new("/")),
             engine: ENGINE,
+            app: APP,
             apps,
             applied,
         })

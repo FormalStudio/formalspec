@@ -1038,7 +1038,9 @@ from another machine's checkout knows which commit it runs even when the
 commits since touched only other hosts; each `generations/<n>.json` keeps the
 `rev` it was made from, and `rollback` records the restored generation's.
 `fspec facts --json` reports both scopes' as `applied` (`{"system": "<commit>",
-"user": "<commit>"}`), readable without root.
+"user": "<commit>"}`), readable without root. Its `app` is for an app store
+and says what `fspec app` offers one ([shell-install.md](shell-install.md#whether-this-fspec-is-new-enough));
+an apply never reads it.
 
 ## Removal and cleanup
 

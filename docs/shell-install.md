@@ -413,6 +413,17 @@ Everything here answers in JSON on stdout with `--json`, prints errors on stderr
 nothing unless it says so. Fields may be added to any of these objects; none is taken away or
 changes meaning.
 
+### Whether this fspec is new enough
+
+`fspec facts --json` prints `app`, one number for what `fspec app` offers a store. It is raised with
+what a store has to rely on, and one number has all of the lower ones. An fspec from before the field
+prints none, which is 0. It needs no spec and no root, so a store asks for it first and reads neither
+`--help` nor an error to find out.
+
+| `app` | Since then |
+| --- | --- |
+| `1` | `--approve-built` on `install` and `update`, `built` in `review` |
+
 ### Where an install goes
 
 ```

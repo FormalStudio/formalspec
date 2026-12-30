@@ -820,3 +820,9 @@ fn an_aurora_host_is_checked_against_the_macs_hardware() {
     fspec_remote::verify(&mac, &probe("archarm", None, ENGINE - 1)).unwrap();
     assert!(err(&host("mac", "aarch64-linux", "arch"), probe("archarm", aurora, ENGINE)).contains("arch but the"));
 }
+
+#[test]
+fn an_fspec_from_before_the_app_number_reads_as_0() {
+    let probe: fspec_remote::Probe = serde_json::from_str(&probe_json("x86_64-linux", "arch")).unwrap();
+    assert_eq!(probe.app, 0);
+}
