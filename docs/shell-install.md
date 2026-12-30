@@ -142,7 +142,7 @@ the spec`. The search row reads it as installed by `spec`.
 directory, then `$FSPEC_SPEC`, as plan and apply pick it). The shell's environment carries
 `FSPEC_SPEC`. The checkout's branch needs an upstream (`origin/main`), which installs are pushed
 to. A host applied only over ssh has no checkout of its own: the spec declares a clone for it and
-points `FSPEC_SPEC` there: Kyan's spec clones FormalSnake/dotfiles to `~/.config/formalspec` with a
+points `FSPEC_SPEC` there: Kyan's spec clones itself to `~/.config/formalspec` with a
 user oneshot and sets `FSPEC_SPEC` in `environment.d`.
 
 Before each change fspec brings that checkout to the upstream tip it fetched (`git merge

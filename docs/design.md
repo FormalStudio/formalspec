@@ -3375,8 +3375,7 @@ Tumbleweed under FormalSpec replaces NixOS on the g815 and the e1504g, and
 FormalSpec over Homebrew replaces nix-darwin on the macbook. The design session
 decides when it is ready, and every item below is required.
 
-The spec is the `main` branch of
-[FormalSnake/dotfiles](https://github.com/FormalSnake/dotfiles), ported from the
+The spec is the `main` branch of FormalSnake/spec, a private repo, ported from the
 nix config now kept on its `nix` branch. Its
 `GAPS.md` lists everything not ported and why.
 

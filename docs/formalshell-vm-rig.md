@@ -2,7 +2,7 @@
 
 Replaces FormalShell's `nix/testvm.nix` and `dev/vm.sh`. Four openSUSE Tumbleweed guests on the
 g815, one per slot, declared in the owner's spec as hosts `fstestvm0` to `fstestvm3`
-(`hosts/fstestvm/host.star` and its `rootfs/` in FormalSnake/dotfiles) and kept current by
+(`hosts/fstestvm/host.star` and its `rootfs/` in his private spec) and kept current by
 `fspec apply` like any host. Each one has a display nobody looks at directly: it boots the real
 hosts' chain on it (Limine, the FormalOS splash, the FormalShell greeter, a desktop), and fspec
 records it as PNG frames and types into it. See [VM hosts](content/guides/vm-hosts.md) for how
