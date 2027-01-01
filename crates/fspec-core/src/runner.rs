@@ -106,6 +106,8 @@ pub struct Output {
     pub stderr: String,
 }
 
+pub type Confirm<'a> = dyn FnMut(&str, &str) -> Result<()> + 'a;
+
 pub trait Runner: Sync {
     fn run(&self, cmd: &Cmd) -> Result<Output>;
 
@@ -134,6 +136,16 @@ pub trait Runner: Sync {
     /// Like `run_watched`, with a terminal for stdout when available. Stdin stays closed.
     fn run_terminal(&self, cmd: &Cmd, watch: &mut dyn FnMut(Option<&str>)) -> Result<Output> {
         self.run_watched(cmd, watch)
+    }
+
+    /// Before answering a terminal question, hand over the output so far and the prompt.
+    fn check_confirmed(
+        &self,
+        cmd: &Cmd,
+        _watch: &mut dyn FnMut(Option<&str>),
+        _confirm: &mut Confirm<'_>,
+    ) -> Result<()> {
+        bail!("cannot answer terminal prompts for `{cmd}`")
     }
 
     /// The GitHub token a git command against github.com carries ([`crate::fetch::git`]). None
@@ -233,7 +245,16 @@ impl Runner for LiveRunner {
     }
 
     fn run_watched(&self, cmd: &Cmd, watch: &mut dyn FnMut(Option<&str>)) -> Result<Output> {
-        self.stream(cmd, watch, None)
+        self.stream(cmd, watch, None, None)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_confirmed(&self, cmd: &Cmd, watch: &mut dyn FnMut(Option<&str>), confirm: &mut Confirm<'_>) -> Result<()> {
+        if cmd.interactive || cmd.stdin.is_some() || cmd.stdin_file.is_some() {
+            bail!("cannot confirm `{cmd}` with separate input");
+        }
+        let out = self.stream(cmd, watch, Some(terminal()?), Some(confirm))?;
+        checked(cmd, out, &[0]).map(drop)
     }
 
     #[cfg(target_os = "linux")]
@@ -241,7 +262,7 @@ impl Runner for LiveRunner {
         use crate::activity::output::strip_ansi;
 
         let mut plain = |line: Option<&str>| watch(line.map(strip_ansi).as_deref());
-        let mut out = self.stream(cmd, &mut plain, terminal().ok())?;
+        let mut out = self.stream(cmd, &mut plain, terminal().ok(), None)?;
         out.stdout = strip_ansi(&out.stdout);
         out.stderr = strip_ansi(&out.stderr);
         Ok(out)
@@ -279,6 +300,7 @@ impl LiveRunner {
         cmd: &Cmd,
         watch: &mut dyn FnMut(Option<&str>),
         terminal: Option<(std::fs::File, std::fs::File)>,
+        mut confirm: Option<&mut Confirm<'_>>,
     ) -> Result<Output> {
         if cmd.interactive || cmd.stdin.is_some() || cmd.stdin_file.is_some() {
             let out = self.run(cmd)?;
@@ -287,13 +309,19 @@ impl LiveRunner {
             }
             return Ok(out);
         }
+        let mut stdin = Stdio::null();
+        let mut replies = None;
+        if let (Some((reader, writer)), Some(_)) = (&terminal, &confirm) {
+            stdin = Stdio::from(writer.try_clone()?);
+            replies = Some(reader.try_clone()?);
+        }
         let (reader, stdout) = match terminal {
             Some((reader, writer)) => (Some(reader), Stdio::from(writer)),
             None => (None, Stdio::piped()),
         };
         let mut child = cmd
             .command()
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(stdout)
             .stderr(Stdio::piped())
             .spawn()
@@ -323,7 +351,23 @@ impl LiveRunner {
         let mut streams = [Lines::default(), Lines::default()];
         loop {
             match rx.recv_timeout(Duration::from_secs(1)) {
-                Ok((i, chunk)) => streams[i].push(&chunk, watch),
+                Ok((i, chunk)) => {
+                    let stream = &mut streams[i];
+                    stream.push(&chunk, watch);
+                    // The question has no newline until the terminal echoes our answer.
+                    if i == 0
+                        && let (Some(confirm), Some(writer)) = (&mut confirm, &mut replies)
+                        && stream.pending.ends_with(b"]: ")
+                    {
+                        let prompt = String::from_utf8_lossy(&stream.pending);
+                        let answer = confirm(&String::from_utf8_lossy(&stream.kept), &prompt);
+                        if let Err(e) = answer.and_then(|()| writer.write_all(b"y\n").map_err(Into::into)) {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(e);
+                        }
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) => watch(None),
                 Err(RecvTimeoutError::Disconnected) => break,
             }
@@ -500,6 +544,24 @@ mod tests {
         assert_eq!(out.stderr, "oops");
         for want in ["bar 1", "bar 2", "done", "next", "oops"] {
             assert!(seen.iter().any(|l| l == want), "{want} in {seen:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn confirmation_waits_for_the_plan_and_can_stop_the_command() {
+        let cmd = Cmd::new("sh")
+            .args(["-c", r#"printf 'plan\nProceed? [Y/n]: '; read -r answer; test "$answer" = y && echo deployed"#]);
+        for allow in [true, false] {
+            let mut seen = Vec::new();
+            let result =
+                LiveRunner.check_confirmed(&cmd, &mut |line| seen.extend(line.map(str::to_string)), &mut |out, q| {
+                    assert_eq!((out, q), ("plan\n", "Proceed? [Y/n]: "));
+                    anyhow::ensure!(allow, "journal failed");
+                    Ok(())
+                });
+            assert_eq!(seen.iter().any(|line| line == "deployed"), allow);
+            assert_eq!(result.err().map(|e| e.to_string()), (!allow).then(|| "journal failed".into()));
         }
     }
 

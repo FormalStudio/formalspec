@@ -57,20 +57,46 @@ fn advancing_share(last: &mut Option<u64>, line: &str) -> Option<u64> {
     Some(pct)
 }
 
-pub(super) fn flatpak(cx: &Cx, mut cmd: Cmd) -> Result<()> {
-    // --noninteractive selects a different transaction which never prints progress. -y
-    // answers the questions and the runner leaves stdin closed.
-    cmd.args.retain(|a| a != "--noninteractive");
-    let cmd = cmd.env("LC_ALL", "C.UTF-8").env("LANGUAGE", "C");
-    let mut last = None;
-    show(Phase::Preparing, None);
-    let result = cx.runner.check_watched(&cmd, &mut |line| {
-        if let Some(pct) = line.and_then(|l| advancing_share(&mut last, l)) {
-            show(Phase::Preparing, Some(pct));
+#[derive(Clone, Copy)]
+pub(super) struct Flatpak {
+    pass: u64,
+    total: u64,
+}
+
+impl Flatpak {
+    pub fn steps(count: usize) -> impl Iterator<Item = Self> {
+        (0..count as u64).map(move |pass| Self { pass, total: count as u64 })
+    }
+
+    pub fn split(self) -> [Self; 2] {
+        [0, 1].map(|i| Self { pass: 2 * self.pass + i, total: 2 * self.total })
+    }
+
+    fn share(self, pct: u64) -> u64 {
+        (100 * self.pass + pct) / self.total
+    }
+
+    pub fn run(self, cx: &Cx, mut cmd: Cmd, confirm: &mut fspec_core::runner::Confirm<'_>) -> Result<()> {
+        cmd.args.retain(|a| a != "--noninteractive" && a != "-y");
+        let cmd = cmd.env("LC_ALL", "C.UTF-8").env("LANGUAGE", "C").env("FLATPAK_FANCY_OUTPUT", "0");
+        let mut last = None;
+        if self.pass == 0 {
+            show(Phase::Preparing, None);
         }
-    });
-    show(Phase::Committing, None);
-    result.map(drop)
+        cx.runner.check_confirmed(
+            &cmd,
+            &mut |line| {
+                if let Some(pct) = line.and_then(|l| advancing_share(&mut last, l)) {
+                    show(Phase::Preparing, Some(self.share(pct)));
+                }
+            },
+            confirm,
+        )
+    }
+
+    pub fn finish() {
+        show(Phase::Committing, None);
+    }
 }
 
 #[derive(Default)]
@@ -213,6 +239,15 @@ mod tests {
     fn a_single_file_has_no_total_bar() {
         let line = " dolphin 2.2 MiB 797 KiB/s 00:05 [---C] 32%";
         assert_eq!(Pacman::default().line(line), Some((Phase::Preparing, Some(32))));
+    }
+
+    #[test]
+    fn a_flatpak_pin_continues_the_share_after_the_driver_and_app() {
+        let mut steps = Flatpak::steps(2);
+        let driver = steps.next().unwrap();
+        let [app, pin] = steps.next().unwrap().split();
+        assert_eq!([driver, app, pin].map(|s| s.share(0)), [0, 50, 75]);
+        assert_eq!([driver, app, pin].map(|s| s.share(100)), [50, 75, 100]);
     }
 
     #[test]

@@ -323,6 +323,15 @@ impl Runner for Routed<'_> {
         ruled.unwrap_or_else(|| self.cx.runner.run_watched(cmd, watch))
     }
 
+    fn check_confirmed(
+        &self,
+        cmd: &Cmd,
+        watch: &mut dyn FnMut(Option<&str>),
+        confirm: &mut crate::runner::Confirm<'_>,
+    ) -> Result<()> {
+        self.cx.runner.check_confirmed(cmd, watch, confirm)
+    }
+
     fn github_token(&self) -> Option<String> {
         self.cx.runner.github_token()
     }

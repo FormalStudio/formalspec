@@ -138,7 +138,10 @@ package. These operations send `progress: null` until there is a measurement. Cl
 number on each such line. A download can return to `preparing` within a transaction. Only
 `cancellable` says whether it is still safe to stop. A percentage belongs to the current step,
 so 100 can be followed by another step. Pacman stays in `preparing` across mirror retries. Its
-checks send `committing` with no percentage before package changes start. Read `state` and `outcome` for the result.
+checks send `committing` with no percentage before package changes start. Flatpak stays in
+`preparing` through the last download. Its percentage counts refs within each transaction.
+A new pinned app reserves the second half for a change of commit, which fspec skips when
+the installed commit already matches. Read `state` and `outcome` for the result.
 
 `step` is read off the build's own output lines, so a one-resource build of fifteen minutes is
 not a frozen `0/1`:

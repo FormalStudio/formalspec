@@ -2832,86 +2832,164 @@ fn an_upgrade_that_takes_a_pinned_package_out_fails() {
     }
 }
 
-/// Flatpak with one runtime another app already uses, whose installs bring theirs along. The first
-/// change as root sets up the remote the distribution ships.
 #[derive(Default)]
 struct Flatpaks {
+    downloads: std::sync::Mutex<Vec<String>>,
     refs: std::sync::Mutex<Vec<String>>,
+    pin: std::sync::Mutex<String>,
     cancel_before_app: bool,
     remotes: std::sync::Mutex<Vec<String>>,
 }
 
+impl Flatpaks {
+    fn plan(&self, cmd: &fspec_core::runner::Cmd) -> Vec<String> {
+        let id = cmd.args.last().unwrap();
+        let runtime = if cmd.args.iter().any(|a| a == "--commit=aaa") { "Pinned" } else { "Runtime" };
+        let refs = self.refs.lock().unwrap();
+        let mut plan = vec![format!("{id}.{runtime}.Locale"), format!("{id}.{runtime}")];
+        plan.retain(|name| !refs.contains(name));
+        plan.push(id.clone());
+        plan
+    }
+}
+
 impl fspec_core::runner::Runner for Flatpaks {
+    fn check_confirmed(
+        &self,
+        cmd: &fspec_core::runner::Cmd,
+        watch: &mut dyn FnMut(Option<&str>),
+        confirm: &mut fspec_core::runner::Confirm<'_>,
+    ) -> anyhow::Result<()> {
+        assert!(!cmd.args.iter().any(|a| a == "-y" || a == "--noninteractive"));
+        confirm("", "Do you want to install it? [Y/n]: ")?;
+        let mut table = String::new();
+        for (i, id) in self.plan(cmd).iter().enumerate() {
+            let op = if self.refs.lock().unwrap().contains(id) { "u" } else { "i" };
+            table.push_str(&format!(" {}.\t   \t{id}\tstable\t{op}\tnest\t< 1 MB\n", i + 1));
+        }
+        confirm(&table, "Proceed with these changes to the system installation? [Y/n]: ")?;
+        watch(Some("Installing 1/3… 30%"));
+        self.check(cmd)?;
+        watch(Some("Installing 3/3… 100%"));
+        Ok(())
+    }
+
     fn run(&self, cmd: &fspec_core::runner::Cmd) -> anyhow::Result<Output> {
         let args: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
-        let (mut refs, mut remotes) = (self.refs.lock().unwrap(), self.remotes.lock().unwrap());
-        let lines = |all: &[String]| all.iter().map(|l| format!("{l}\n")).collect::<String>();
+        let mut remotes = self.remotes.lock().unwrap();
         let (mut stdout, mut status) = (String::new(), 0);
         if matches!(args[0], "remote-add" | "install") && !remotes.contains(&"flathub".into()) {
             remotes.push("flathub".into());
         }
         match args.as_slice() {
-            ["info", _, id] => status = i32::from(!refs.iter().any(|r| r == id)),
-            ["remotes", ..] => stdout = lines(&remotes),
+            ["info", _, id] => status = i32::from(!self.refs.lock().unwrap().iter().any(|r| r == id)),
+            ["info", _, "--show-commit", _] => stdout = self.pin.lock().unwrap().clone(),
+            ["remotes", ..] => stdout = remotes.join("\n"),
             ["list", .., columns] => {
-                let more = |r: &String| match *columns {
-                    "--columns=ref,runtime" if r == "org.Bird.Song" => "\torg.Bird.Runtime",
-                    "--columns=ref,runtime" if r == "org.Bird" => {
-                        if refs.iter().any(|r| r == "org.Bird.Pinned") {
-                            "\torg.Bird.Pinned"
-                        } else {
-                            "\torg.Bird.Runtime"
+                let refs = self.refs.lock().unwrap();
+                for r in refs.iter() {
+                    let more = match *columns {
+                        "--columns=ref,runtime" if r == "org.Bird" && *self.pin.lock().unwrap() == "aaa" => {
+                            "\torg.Bird.Pinned/x86_64/stable"
                         }
-                    }
-                    "--columns=ref,origin" if r.starts_with("org.Bird") => "\tnest",
-                    "--columns=ref" => "",
-                    _ => "\t",
-                };
-                stdout = refs.iter().map(|r| format!("{r}{}\n", more(r))).collect();
+                        "--columns=ref,runtime" if r == "org.Bird.Song" || r == "org.Bird" => {
+                            "\torg.Bird.Runtime/x86_64/stable"
+                        }
+                        "--columns=ref,origin" if r.starts_with("org.Bird") => "\tnest",
+                        _ => "",
+                    };
+                    stdout.push_str(&format!("{r}/x86_64/stable{more}\n"));
+                }
             }
             ["remote-add", .., name, _] => remotes.push(name.to_string()),
             ["remote-delete", _, name] => {
+                let refs = self.refs.lock().unwrap();
                 assert!(!refs.iter().any(|r| r.starts_with("org.Bird")), "flatpak keeps a remote in use: {refs:?}");
                 remotes.retain(|r| r != name);
             }
             ["install" | "update", ..] => {
-                let id = args.iter().rev().find(|a| !a.starts_with('-')).unwrap();
-                let mut plan = Vec::new();
-                // --no-pull ignores extensions that are only in the local repository.
                 if !args.contains(&"--no-pull") {
-                    plan.push(format!("runtime/{id}.Locale"));
+                    self.downloads.lock().unwrap().push(cmd.to_string());
                 }
-                let runtime = if args[0] == "update" { "Pinned" } else { "Runtime" };
-                plan.extend([format!("runtime/{id}.{runtime}"), format!("app/{id}")]);
-                if args.contains(&"--noninteractive") {
-                    for r in &plan {
-                        if !refs.iter().any(|name| name == r.split_once('/').unwrap().1) {
-                            stdout.push_str(&format!("Installing {r}\n"));
-                        } else if r.starts_with("app/") {
-                            stdout.push_str(&format!("Updating {r}\n"));
-                        }
+                let plan = self.plan(cmd);
+                let mut refs = self.refs.lock().unwrap();
+                for name in plan {
+                    if self.cancel_before_app && name == *cmd.args.last().unwrap() {
+                        status = 1;
+                        break;
                     }
-                } else {
-                    stdout = "Installing 1/3… 30%\nInstalling 3/3… 100%\n".into();
+                    if !refs.contains(&name) {
+                        refs.push(name);
+                    }
                 }
-                if !args.contains(&"--no-deploy") {
-                    for r in plan {
-                        if self.cancel_before_app && r.starts_with("app/") {
-                            status = 1;
-                            break;
-                        }
-                        let name = r.split_once('/').unwrap().1.to_string();
-                        if !refs.contains(&name) {
-                            refs.push(name);
-                        }
-                    }
+                if status == 0 {
+                    let pin = args.iter().find_map(|a| a.strip_prefix("--commit=")).unwrap_or("bbb");
+                    *self.pin.lock().unwrap() = pin.to_string();
                 }
             }
-            ["uninstall", _, _, _, gone @ ..] => refs.retain(|r| !gone.contains(&r.as_str())),
+            ["uninstall", _, _, _, gone @ ..] => {
+                self.refs.lock().unwrap().retain(|r| !gone.contains(&format!("{r}/x86_64/stable").as_str()));
+            }
             _ => {}
         }
         Ok(Output { stdout, status, ..Output::default() })
     }
+}
+
+#[test]
+fn flatpak_journals_full_native_and_foreign_refs_and_refuses_incomplete_tables() {
+    use crate::flatpak::planned;
+
+    let driver = " 1.\t   \torg.freedesktop.Platform.GL.nvidia-620-85-02\t1.4\ti\tflathub\t< 391.2 MB";
+    let app = " 2.\t   \tcom.spotify.Client\tstable\tu\tflathub\t< 160.6 MB";
+    let table = format!("Looking for updates…\n{driver}\n{app}\n");
+    assert_eq!(
+        planned(&table, "x86_64").unwrap(),
+        ["org.freedesktop.Platform.GL.nvidia-620-85-02/x86_64/1.4", "com.spotify.Client/x86_64/stable"]
+    );
+    let foreign = " 1.\t   \tcom.github.huluti.Curtail.Locale\tx86_64\tstable\ti\tflathub\t< 163.2 kB";
+    assert_eq!(planned(foreign, "aarch64").unwrap(), ["com.github.huluti.Curtail.Locale/x86_64/stable"]);
+    assert!(planned(app, "x86_64").is_err());
+    assert!(planned(&table.replace("620-85-02", "…"), "x86_64").is_err());
+    assert!(planned(&table.replace("stable\t", ""), "x86_64").is_err());
+    assert!(planned("", "x86_64").is_err());
+}
+
+#[test]
+fn flatpak_downloads_extra_data_at_most_twice() {
+    let w = World::linux();
+    let flatpaks = Flatpaks::default();
+    let cx = Cx { runner: &flatpaks, undo_installs: true, ..w.cx(Scope::System) };
+    let want = [pkg("bird", json!({"kind": "flatpak", "id": "org.Bird"}), "self_managed")];
+    apply_scope(&cx, &[&FlatpakBackend], &want).unwrap();
+    let downloads = flatpaks.downloads.lock().unwrap();
+    assert!(downloads.len() <= 2, "{downloads:?}");
+}
+
+#[test]
+fn a_failed_flatpak_update_restores_the_old_pin_and_removes_only_the_new_runtime_and_extensions() {
+    let mut w = World::linux();
+    let flatpaks = Flatpaks::default();
+    let bird = flatpak("bird", "org.Bird");
+    let lock = |pin| locked("bird", "flatpak:org.Bird", None, &[("any", commit(pin))]);
+    w.lock.upsert(lock("bbb"));
+    let cx = Cx { runner: &flatpaks, undo_installs: true, ..w.cx(Scope::System) };
+    apply_scope(&cx, &[&FlatpakBackend], std::slice::from_ref(&bird)).unwrap();
+    flatpaks.downloads.lock().unwrap().clear();
+    assert_eq!(*flatpaks.pin.lock().unwrap(), "bbb");
+    let before = flatpaks.refs.lock().unwrap().clone();
+
+    w.lock.upsert(lock("aaa"));
+    let cx = Cx { runner: &flatpaks, undo_installs: true, ..w.cx(Scope::System) };
+    let want = [bird, pkg("broken", json!({"kind": "npm", "name": "broken"}), "pinned")];
+    let err = apply_scope(&cx, &[&FlatpakBackend, &aur::Broken], &want).unwrap_err();
+    assert!(format!("{err:#}").contains("the disk is full"), "{err:#}");
+    assert_eq!(*flatpaks.pin.lock().unwrap(), "bbb");
+    assert_eq!(*flatpaks.refs.lock().unwrap(), before);
+    let transactions = flatpaks.downloads.lock().unwrap();
+    assert_eq!(transactions.len(), 2);
+    assert!(transactions[0].contains("--commit=aaa"));
+    assert!(transactions[1].contains("--commit=bbb"));
 }
 
 #[test]
@@ -2921,7 +2999,7 @@ fn an_app_install_deploys_flatpak_extensions_without_a_pin() {
     let cx = Cx { runner: &flatpaks, undo_installs: true, ..w.cx(Scope::System) };
     let want = [pkg("bird", json!({"kind": "flatpak", "id": "org.Bird"}), "self_managed")];
     apply_scope(&cx, &[&FlatpakBackend], &want).unwrap();
-    assert_eq!(*flatpaks.refs.lock().unwrap(), ["org.Bird.Locale", "org.Bird.Runtime", "org.Bird"]);
+    assert_eq!(*flatpaks.refs.lock().unwrap(), ["org.Bird.Runtime.Locale", "org.Bird.Runtime", "org.Bird"]);
 }
 
 #[test]

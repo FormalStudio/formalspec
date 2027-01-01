@@ -10,6 +10,7 @@ use fspec_core::runner::Cmd;
 use fspec_core::state::Entry;
 use serde_json::Map;
 
+use crate::progress::Flatpak;
 use crate::{locked, pkg, query, text};
 
 /// Flatpak apps installed system-wide and pinned to the locked commit.
@@ -102,45 +103,70 @@ fn live_commit(cx: &Cx, id: &str) -> Result<Option<String>> {
     query(cx, &Cmd::new("flatpak").args(["info", "--system", "--show-commit"]).arg(id))
 }
 
-/// The refs flatpak names while it downloads them, as `flatpak list` prints them.
-fn downloaded(stdout: &str) -> Vec<String> {
-    let refs = stdout.lines().filter_map(|l| {
-        let line = l.trim();
-        line.strip_prefix("Installing ").or_else(|| line.strip_prefix("Updating "))
-    });
-    let refs = refs.filter_map(|r| r.split_whitespace().next());
-    refs.map(|r| r.strip_prefix("app/").or_else(|| r.strip_prefix("runtime/")).unwrap_or(r).to_string()).collect()
+// Flatpak omits the architecture column when all the refs are native.
+pub(super) fn planned(output: &str, native: &str) -> Result<Vec<String>> {
+    let mut refs = vec![];
+    for line in output.lines() {
+        let fields: Vec<_> = line.trim_start().split('\t').collect();
+        let Some(n) = fields[0].strip_suffix('.').and_then(|n| n.parse::<usize>().ok()) else { continue };
+        let (id, arch, branch) = match fields.as_slice() {
+            [_, _, id, branch, "i" | "u", _, _] => (*id, native, *branch),
+            [_, _, id, arch, branch, "i" | "u", _, _] => (*id, *arch, *branch),
+            _ => bail!("cannot read flatpak change: {line}"),
+        };
+        if n != refs.len() + 1 || [id, arch, branch].iter().any(|s| s.is_empty() || s.contains(['…', '/'])) {
+            bail!("incomplete flatpak change: {line}");
+        }
+        refs.push(format!("{id}/{arch}/{branch}"));
+    }
+    if refs.is_empty() {
+        bail!("flatpak does not say what it would install");
+    }
+    Ok(refs)
 }
 
-/// A pin can bring a different runtime and extensions, so it needs its own plan.
-fn deploy(cx: &Cx, journal: &mut Journal, id: &str, cmd: Cmd, previous: Option<String>) -> Result<()> {
-    let run = |journal: &mut Journal| {
-        if let Some(prev) = previous {
-            journal.record(Undo::Run { cmd: pin_cmd(id, &prev) })?;
+fn deploy(
+    cx: &Cx,
+    journal: &mut Journal,
+    progress: Flatpak,
+    id: &str,
+    cmd: Cmd,
+    previous: Option<String>,
+) -> Result<()> {
+    let record = |journal: &mut Journal| -> Result<()> {
+        if let Some(prev) = &previous {
+            journal.record(Undo::Run { cmd: pin_cmd(id, prev) })?;
         }
-        cx.runner.check(&cmd).map(drop)
+        Ok(())
     };
     if !cx.undo_installs {
-        return run(journal);
+        record(journal)?;
+        return cx.runner.check(&cmd).map(drop);
     }
-    let download = cmd.clone().arg("--no-deploy");
-    crate::progress::flatpak(cx, download.clone())?;
-    // Only --noninteractive names full refs. With --no-pull Flatpak skips extensions
-    // that are cached but not deployed, both in this plan and in the install.
-    let plan = cx.runner.check(&download.env("LC_ALL", "C.UTF-8").env("LANGUAGE", "C"))?;
-    let planned = downloaded(&plan.stdout);
-    if planned.is_empty() && live_commit(cx, id)?.is_none() {
-        bail!("flatpak does not say what {id} brings along, so nothing was installed");
+    let mut adding = None;
+    let result = progress.run(cx, cmd, &mut |output, prompt| {
+        if prompt == "Do you want to install it? [Y/n]: " && adding.is_none() {
+            return Ok(());
+        }
+        if !prompt.starts_with("Proceed with these changes") || adding.is_some() {
+            bail!("unexpected flatpak question: {prompt}");
+        }
+        // Confirm this very transaction only after its undo is on disk. A separate
+        // --no-deploy would fetch extra data twice and could resolve different refs.
+        let list = |columns: &str| Cmd::new("flatpak").args(["list", "--system", "--all", columns]);
+        let adds = Adds {
+            cmd: Cmd::new("flatpak").args(["uninstall", "-y", "--noninteractive", "--system"]),
+            present: list("--columns=ref"),
+            users: Some(list("--columns=ref,runtime")),
+        };
+        adding = Some(journal.adds(cx.runner, adds, planned(output, &cx.facts.arch)?)?);
+        record(journal)
+    });
+    if let Some(adding) = adding {
+        adding.unannounced(cx.runner);
+    } else if result.is_ok() && live_commit(cx, id)?.is_none() {
+        bail!("flatpak did not install {id}");
     }
-    let list = |columns: &str| Cmd::new("flatpak").args(["list", "--system", "--all", columns]);
-    let adds = Adds {
-        cmd: Cmd::new("flatpak").args(["uninstall", "-y", "--noninteractive", "--system"]),
-        present: list("--columns=ref"),
-        users: Some(list("--columns=ref,runtime")),
-    };
-    let adding = journal.adds(cx.runner, adds, planned)?;
-    let result = run(journal);
-    adding.unannounced(cx.runner);
     result
 }
 
@@ -160,18 +186,17 @@ fn add_remote(cx: &Cx, journal: &mut Journal, remote: &str, repo: &str) -> Resul
 }
 
 /// A failed apply keeps what it installed (see `pkgs::run_new`), unless [`Cx::undo_installs`].
-fn install(cx: &Cx, journal: &mut Journal, w: &Want) -> Result<Option<String>> {
+fn install(cx: &Cx, journal: &mut Journal, progress: Flatpak, w: &Want) -> Result<Option<String>> {
     if let Some(repo) = &w.app.repo {
         add_remote(cx, journal, &w.app.remote, repo)?;
     }
-    deploy(cx, journal, &w.app.id, install_cmd(&w.app), None)?;
-    match &w.pin {
-        Some(c) => {
-            deploy(cx, journal, &w.app.id, pin_cmd(&w.app.id, c), None)?;
-            Ok(Some(c.clone()))
-        }
-        None => live_commit(cx, &w.app.id),
+    let [app, pin] = if w.pin.is_some() { progress.split() } else { [progress; 2] };
+    deploy(cx, journal, app, &w.app.id, install_cmd(&w.app), None)?;
+    let Some(c) = &w.pin else { return live_commit(cx, &w.app.id) };
+    if !cx.undo_installs || live_commit(cx, &w.app.id)?.as_ref() != Some(c) {
+        deploy(cx, journal, pin, &w.app.id, pin_cmd(&w.app.id, c), None)?;
     }
+    Ok(Some(c.clone()))
 }
 
 /// Undo order is reverse of record order: install first, then pin back to the old commit.
@@ -184,13 +209,19 @@ fn uninstall(cx: &Cx, journal: &mut Journal, a: &App, recorded: Option<String>) 
     Ok(())
 }
 
-fn adjust(cx: &Cx, journal: &mut Journal, w: &Want, recorded: Option<String>) -> Result<Option<String>> {
+fn adjust(
+    cx: &Cx,
+    journal: &mut Journal,
+    progress: Flatpak,
+    w: &Want,
+    recorded: Option<String>,
+) -> Result<Option<String>> {
     let live = live_commit(cx, &w.app.id)?;
     let Some(c) = &w.pin else { return Ok(live.or(recorded)) };
     if live.as_ref() == Some(c) {
         return Ok(Some(c.clone()));
     }
-    deploy(cx, journal, &w.app.id, pin_cmd(&w.app.id, c), live.or(recorded))?;
+    deploy(cx, journal, progress, &w.app.id, pin_cmd(&w.app.id, c), live.or(recorded))?;
     Ok(Some(c.clone()))
 }
 
@@ -240,15 +271,16 @@ impl Backend for FlatpakBackend {
     fn commit(&self, cx: &Cx, ops: &[Op], _staging: &Path, journal: &mut Journal) -> Result<Records> {
         let chrooted = in_chroot();
         let driver = if chrooted { vec![] } else { missing_driver_gl(cx)? };
+        let mut steps = Flatpak::steps(driver.len() + ops.len());
         // A driver newer than Flathub's extensions fails here and stays drift until they ship.
-        for id in driver {
+        for (id, progress) in driver.into_iter().zip(&mut steps) {
             let gl = App { id, remote: "flathub".into(), repo: None };
-            if let Err(e) = deploy(cx, journal, &gl.id, install_cmd(&gl), None) {
+            if let Err(e) = deploy(cx, journal, progress, &gl.id, install_cmd(&gl), None) {
                 eprintln!("fspec: {} for the NVIDIA driver: {e:#}", gl.id);
             }
         }
         let mut records = Records::new();
-        for op in ops {
+        for (op, progress) in ops.iter().zip(steps) {
             let had = match &op.current {
                 Some(e) => Some((installed(e)?, text(&e.record, "commit"))),
                 None => None,
@@ -265,11 +297,13 @@ impl Backend for FlatpakBackend {
             }
             let w = want(cx, pkg(&d.resource)?)?;
             let commit = match had {
-                None => install(cx, journal, &w)?,
-                Some((a, commit)) if a.id == w.app.id && a.remote == w.app.remote => adjust(cx, journal, &w, commit)?,
+                None => install(cx, journal, progress, &w)?,
+                Some((a, commit)) if a.id == w.app.id && a.remote == w.app.remote => {
+                    adjust(cx, journal, progress, &w, commit)?
+                }
                 Some((a, commit)) => {
                     uninstall(cx, journal, &a, commit)?;
-                    install(cx, journal, &w)?
+                    install(cx, journal, progress, &w)?
                 }
             };
             let mut rec = Map::new();
@@ -278,6 +312,9 @@ impl Backend for FlatpakBackend {
                 rec.insert("commit".into(), c.into());
             }
             records.insert(op.key.clone(), rec);
+        }
+        if cx.undo_installs && !chrooted {
+            Flatpak::finish();
         }
         Ok(records)
     }

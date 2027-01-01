@@ -18,16 +18,31 @@ struct Cut<'a> {
     after: bool,
 }
 
-impl Runner for Cut<'_> {
-    fn run(&self, cmd: &Cmd) -> anyhow::Result<Output> {
+impl Cut<'_> {
+    fn command<T>(&self, cmd: &Cmd, run: impl FnOnce() -> T) -> T {
         // In one step: some commands run side by side.
         if self.left.try_update(SeqCst, SeqCst, |left| left.checked_sub(1)).is_err() {
             if self.after {
-                let _ = self.machine.run(cmd);
+                run();
             }
             panic!("cut off at `{cmd}`");
         }
-        self.machine.run(cmd)
+        run()
+    }
+}
+
+impl Runner for Cut<'_> {
+    fn run(&self, cmd: &Cmd) -> anyhow::Result<Output> {
+        self.command(cmd, || self.machine.run(cmd))
+    }
+
+    fn check_confirmed(
+        &self,
+        cmd: &Cmd,
+        watch: &mut dyn FnMut(Option<&str>),
+        confirm: &mut fspec_core::runner::Confirm<'_>,
+    ) -> anyhow::Result<()> {
+        self.command(cmd, || self.machine.check_confirmed(cmd, watch, confirm))
     }
 }
 

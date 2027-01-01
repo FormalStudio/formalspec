@@ -3124,10 +3124,12 @@ It counts bytes for a locked file of known length. Pacman writes its bars only t
 so the runner gives it one for stdout alone and strips terminal escapes from both streams.
 Pacman reports the total across concurrent downloads. Its checks have no percentage since
 each starts over at zero. Package changes count towards one install percentage.
-Flatpak downloads with `-y --no-deploy` for progress, then names the full refs with
-`--noninteractive --no-deploy` for the journal. Both the plan and the deployment use normal
-dependency resolution. A local-only transaction skips extensions that are cached but have
-never been deployed. A pin gets its own plan in case it adds refs.
+For Flatpak the runner gives stdin and stdout a private terminal. At the confirmation
+prompt fspec reads the transaction table, fills in the native architecture when Flatpak
+omits that column and syncs the undo journal before answering yes. The same transaction
+downloads and deploys the refs. A separate download would fetch vendor files twice.
+If the installed commit differs from the lock, the update gets its own confirmation
+because it can pull in a different runtime. Both transactions share one percentage.
 
 The terminal that started the operation shows the same thing as a status bar: one line on the
 last row with the title, the phase, a bar for the progress, the current item and the time so far,
@@ -3199,7 +3201,7 @@ A plain apply that fails keeps the packages it installed, since the next one fin
 apply installs thousands. A change of `fspec app` is one package, and leaving it would put software on
 the machine the spec does not have, so its apply runs with `--undo-installs`: before each install the package manager
 is asked what it would add (`pacman -Sp`, `zypper --dry-run`, `apt-get -s`, `dnf --assumeno`,
-`xbps-install -n`, `flatpak install --no-deploy`), and the journal gets a step that removes those names
+`xbps-install -n`, Flatpak's confirmation table), and the journal gets a step that removes those names
 (`Undo::RunPresent`), with a command that refuses to take along what needs them. Homebrew answers from its
 own dependency lists, formulae and casks apart since both can have one name. moss goes back to its own
 earlier state where nothing came after it. atoll answers nothing ahead, so it gets `Undo::Unsure`. A package of the AUR that is replaced gets the
