@@ -2838,6 +2838,7 @@ struct Flatpaks {
     refs: std::sync::Mutex<Vec<String>>,
     pin: std::sync::Mutex<String>,
     cancel_before_app: bool,
+    authenticator: bool,
     remotes: std::sync::Mutex<Vec<String>>,
 }
 
@@ -2863,6 +2864,11 @@ impl fspec_core::runner::Runner for Flatpaks {
         assert!(!cmd.args.iter().any(|a| a == "-y" || a == "--noninteractive"));
         confirm("", "Do you want to install it? [Y/n]: ")?;
         let mut table = String::new();
+        if self.authenticator {
+            table.push_str(" 1.\t   \torg.Login\tstable\ti\tnest\t< 1 MB\n");
+            confirm(&table, "Proceed with these changes to the system installation? [Y/n]: ")?;
+            self.refs.lock().unwrap().push("org.Login".into());
+        }
         for (i, id) in self.plan(cmd).iter().enumerate() {
             let op = if self.refs.lock().unwrap().contains(id) { "u" } else { "i" };
             table.push_str(&format!(" {}.\t   \t{id}\tstable\t{op}\tnest\t< 1 MB\n", i + 1));
@@ -2953,6 +2959,43 @@ fn flatpak_journals_full_native_and_foreign_refs_and_refuses_incomplete_tables()
     assert!(planned(&table.replace("620-85-02", "…"), "x86_64").is_err());
     assert!(planned(&table.replace("stable\t", ""), "x86_64").is_err());
     assert!(planned("", "x86_64").is_err());
+
+    let renamed = " 1.\t   \torg.New\tstable\ti\tflathub\t< 1 MB\n 2.\t   \torg.Old\tstable\tr\t\t\n";
+    assert_eq!(planned(renamed, "x86_64").unwrap(), ["org.New/x86_64/stable"]);
+    assert_eq!(planned(" 1.\t   \torg.Old\tx86_64\tstable\tr", "aarch64").unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn flatpak_questions_get_the_answers_of_its_yes_option() {
+    use crate::flatpak::answer;
+
+    for yes in [
+        "Do you want to install it? [Y/n]: ",
+        "Should the remote be kept for future installations? [Y/n]: ",
+        "Replace? [Y/n]: ",
+        "Proceed with these changes to the system installation? [Y/n]: ",
+    ] {
+        assert_eq!(answer(yes).unwrap(), Some("y"), "{yes}");
+    }
+    assert_eq!(answer("Which do you want to install (0 to abort)? [0-2]: ").unwrap(), Some("1"));
+    assert_eq!(answer("    [1] file access [1]: ").unwrap(), None);
+    for person in ["Which do you want to use (0 to abort)? [0-2]: ", "User: ", "Password: "] {
+        assert!(answer(person).is_err(), "{person}");
+    }
+}
+
+#[test]
+fn flatpak_journals_the_plan_of_an_authenticator_and_of_the_app_after_it() {
+    let w = World::linux();
+    let flatpaks = Flatpaks { authenticator: true, ..Default::default() };
+    let cx = Cx { runner: &flatpaks, undo_installs: true, ..w.cx(Scope::System) };
+    let want = [
+        pkg("bird", json!({"kind": "flatpak", "id": "org.Bird"}), "self_managed"),
+        pkg("broken", json!({"kind": "npm", "name": "broken"}), "pinned"),
+    ];
+    let err = apply_scope(&cx, &[&FlatpakBackend, &aur::Broken], &want).unwrap_err();
+    assert!(format!("{err:#}").contains("the disk is full"), "{err:#}");
+    assert!(flatpaks.refs.lock().unwrap().is_empty());
 }
 
 #[test]

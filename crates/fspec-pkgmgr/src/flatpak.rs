@@ -77,6 +77,10 @@ fn pin_cmd(id: &str, commit: &str) -> Cmd {
     Cmd::new("flatpak").args(["update", "-y", "--noninteractive", "--system"]).arg(format!("--commit={commit}")).arg(id)
 }
 
+fn remote_commit_cmd(a: &App) -> Cmd {
+    Cmd::new("flatpak").args(["remote-info", "--system", "--show-commit"]).arg(&a.remote).arg(&a.id)
+}
+
 fn uninstall_cmd(id: &str) -> Cmd {
     Cmd::new("flatpak").args(["uninstall", "-y", "--noninteractive", "--system"]).arg(id)
 }
@@ -103,26 +107,45 @@ fn live_commit(cx: &Cx, id: &str) -> Result<Option<String>> {
     query(cx, &Cmd::new("flatpak").args(["info", "--system", "--show-commit"]).arg(id))
 }
 
-// Flatpak omits the architecture column when all the refs are native.
+/// The refs a transaction adds or updates, from the table flatpak asks to confirm. It has no
+/// architecture column when all the refs are native.
 pub(super) fn planned(output: &str, native: &str) -> Result<Vec<String>> {
-    let mut refs = vec![];
+    let (mut refs, mut rows) = (vec![], 0);
     for line in output.lines() {
         let fields: Vec<_> = line.trim_start().split('\t').collect();
         let Some(n) = fields[0].strip_suffix('.').and_then(|n| n.parse::<usize>().ok()) else { continue };
+        rows += 1;
         let (id, arch, branch) = match fields.as_slice() {
             [_, _, id, branch, "i" | "u", _, _] => (*id, native, *branch),
             [_, _, id, arch, branch, "i" | "u", _, _] => (*id, *arch, *branch),
+            // The old name of an app that was renamed.
+            [_, _, _, _, "r", ..] | [_, _, _, _, _, "r", ..] if n == rows => continue,
             _ => bail!("cannot read flatpak change: {line}"),
         };
-        if n != refs.len() + 1 || [id, arch, branch].iter().any(|s| s.is_empty() || s.contains(['…', '/'])) {
+        if n != rows || [id, arch, branch].iter().any(|s| s.is_empty() || s.contains(['…', '/'])) {
             bail!("incomplete flatpak change: {line}");
         }
         refs.push(format!("{id}/{arch}/{branch}"));
     }
-    if refs.is_empty() {
+    if rows == 0 {
         bail!("flatpak does not say what it would install");
     }
     Ok(refs)
+}
+
+/// What `-y` answers. Flatpak prints no progress with `--noninteractive`, and with `-y` it does not
+/// wait for the plan to be journaled.
+pub(super) fn answer(prompt: &str) -> Result<Option<&'static str>> {
+    if prompt.starts_with("Which do you want to install ") && prompt.ends_with("]: ") {
+        return Ok(Some("1"));
+    }
+    if prompt.ends_with("[Y/n]: ") || prompt.ends_with("[y/n]: ") {
+        return Ok(Some("y"));
+    }
+    if prompt.ends_with("]: ") && prompt.starts_with("Which ") || matches!(prompt, "User: " | "Password: ") {
+        bail!("flatpak asks what only a person can answer: {prompt}");
+    }
+    Ok(None)
 }
 
 fn deploy(
@@ -143,14 +166,15 @@ fn deploy(
         record(journal)?;
         return cx.runner.check(&cmd).map(drop);
     }
-    let mut adding = None;
+    let (mut adding, mut read) = (vec![], 0);
     let result = progress.run(cx, cmd, &mut |output, prompt| {
-        if prompt == "Do you want to install it? [Y/n]: " && adding.is_none() {
-            return Ok(());
+        let answer = answer(prompt)?;
+        if answer.is_none() || !prompt.starts_with("Proceed with these changes") {
+            return Ok(answer);
         }
-        if !prompt.starts_with("Proceed with these changes") || adding.is_some() {
-            bail!("unexpected flatpak question: {prompt}");
-        }
+        // A remote's authenticator comes in a transaction of its own, ahead of the app's.
+        let plan = planned(output.get(read..).unwrap_or(output), &cx.facts.arch)?;
+        read = output.len();
         // Confirm this very transaction only after its undo is on disk. A separate
         // --no-deploy would fetch extra data twice and could resolve different refs.
         let list = |columns: &str| Cmd::new("flatpak").args(["list", "--system", "--all", columns]);
@@ -159,13 +183,15 @@ fn deploy(
             present: list("--columns=ref"),
             users: Some(list("--columns=ref,runtime")),
         };
-        adding = Some(journal.adds(cx.runner, adds, planned(output, &cx.facts.arch)?)?);
-        record(journal)
+        adding.push(journal.adds(cx.runner, adds, plan)?);
+        record(journal)?;
+        Ok(answer)
     });
-    if let Some(adding) = adding {
-        adding.unannounced(cx.runner);
-    } else if result.is_ok() && live_commit(cx, id)?.is_none() {
+    if adding.is_empty() && result.is_ok() && live_commit(cx, id)?.is_none() {
         bail!("flatpak did not install {id}");
+    }
+    for adding in adding {
+        adding.unannounced(cx.runner);
     }
     result
 }
@@ -190,7 +216,12 @@ fn install(cx: &Cx, journal: &mut Journal, progress: Flatpak, w: &Want) -> Resul
     if let Some(repo) = &w.app.repo {
         add_remote(cx, journal, &w.app.remote, repo)?;
     }
-    let [app, pin] = if w.pin.is_some() { progress.split() } else { [progress; 2] };
+    // The pin takes a second download only when the remote has moved on.
+    let newest = match &w.pin {
+        Some(_) if cx.undo_installs => query(cx, &remote_commit_cmd(&w.app))?,
+        _ => None,
+    };
+    let [app, pin] = if w.pin.is_some() && newest != w.pin { progress.split() } else { [progress; 2] };
     deploy(cx, journal, app, &w.app.id, install_cmd(&w.app), None)?;
     let Some(c) = &w.pin else { return live_commit(cx, &w.app.id) };
     if !cx.undo_installs || live_commit(cx, &w.app.id)?.as_ref() != Some(c) {

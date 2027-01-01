@@ -106,7 +106,8 @@ pub struct Output {
     pub stderr: String,
 }
 
-pub type Confirm<'a> = dyn FnMut(&str, &str) -> Result<()> + 'a;
+/// Takes the output so far and the line left open, and returns what to type if that is a question.
+pub type Confirm<'a> = dyn FnMut(&str, &str) -> Result<Option<&'static str>> + 'a;
 
 pub trait Runner: Sync {
     fn run(&self, cmd: &Cmd) -> Result<Output>;
@@ -357,11 +358,15 @@ impl LiveRunner {
                     // The question has no newline until the terminal echoes our answer.
                     if i == 0
                         && let (Some(confirm), Some(writer)) = (&mut confirm, &mut replies)
-                        && stream.pending.ends_with(b"]: ")
+                        && stream.pending.ends_with(b": ")
                     {
                         let prompt = String::from_utf8_lossy(&stream.pending);
                         let answer = confirm(&String::from_utf8_lossy(&stream.kept), &prompt);
-                        if let Err(e) = answer.and_then(|()| writer.write_all(b"y\n").map_err(Into::into)) {
+                        let typed = answer.and_then(|a| match a {
+                            Some(a) => writeln!(writer, "{a}").map_err(Into::into),
+                            None => Ok(()),
+                        });
+                        if let Err(e) = typed {
                             let _ = child.kill();
                             let _ = child.wait();
                             return Err(e);
@@ -558,11 +563,27 @@ mod tests {
                 LiveRunner.check_confirmed(&cmd, &mut |line| seen.extend(line.map(str::to_string)), &mut |out, q| {
                     assert_eq!((out, q), ("plan\n", "Proceed? [Y/n]: "));
                     anyhow::ensure!(allow, "journal failed");
-                    Ok(())
+                    Ok(Some("y"))
                 });
             assert_eq!(seen.iter().any(|line| line == "deployed"), allow);
             assert_eq!(result.err().map(|e| e.to_string()), (!allow).then(|| "journal failed".into()));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_line_cut_after_a_colon_is_not_answered() {
+        let cmd = Cmd::new("sh").args([
+            "-c",
+            r#"printf 'file access [1]: '; sleep 0.3; printf 'home\nWhich [0-2]: '; read -r answer; echo "got $answer""#,
+        ]);
+        let mut seen = Vec::new();
+        LiveRunner
+            .check_confirmed(&cmd, &mut |line| seen.extend(line.map(str::to_string)), &mut |_, q| {
+                Ok(q.starts_with("Which").then_some("1"))
+            })
+            .unwrap();
+        assert_eq!(seen, ["file access [1]: home", "Which [0-2]: 1", "got 1"]);
     }
 
     #[cfg(target_os = "linux")]
