@@ -137,7 +137,8 @@ For an app install, update, uninstall or undo, a resource count says little abou
 package. These operations send `progress: null` until there is a measurement. Clear the last
 number on each such line. A download can return to `preparing` within a transaction. Only
 `cancellable` says whether it is still safe to stop. A percentage belongs to the current step,
-so 100 can be followed by another step. Read `state` and `outcome` for the result.
+so 100 can be followed by another step. Pacman stays in `preparing` across mirror retries. Its
+checks send `committing` with no percentage before package changes start. Read `state` and `outcome` for the result.
 
 `step` is read off the build's own output lines, so a one-resource build of fifteen minutes is
 not a frozen `0/1`:

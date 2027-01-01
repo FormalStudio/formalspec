@@ -3121,10 +3121,13 @@ protocol is [activity.md](activity.md).
 
 During an app install fspec reports the share of the current download or package transaction.
 It counts bytes for a locked file of known length. Pacman writes its bars only to a terminal,
-so the runner gives it one for stdout alone and reads the total across concurrent downloads.
-Flatpak reports progress with `-y` and names the exact refs for rollback with `--noninteractive`.
-The first pass downloads without deploying. The journal and the install use those local refs
-with `--no-pull`. An unmeasured step clears the share.
+so the runner gives it one for stdout alone and strips terminal escapes from both streams.
+Pacman reports the total across concurrent downloads. Its checks have no percentage since
+each starts over at zero. Package changes count towards one install percentage.
+Flatpak downloads with `-y --no-deploy` for progress, then names the full refs with
+`--noninteractive --no-deploy` for the journal. Both the plan and the deployment use normal
+dependency resolution. A local-only transaction skips extensions that are cached but have
+never been deployed. A pin gets its own plan in case it adds refs.
 
 The terminal that started the operation shows the same thing as a status bar: one line on the
 last row with the title, the phase, a bar for the progress, the current item and the time so far,

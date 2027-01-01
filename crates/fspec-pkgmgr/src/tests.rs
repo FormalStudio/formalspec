@@ -2837,6 +2837,7 @@ fn an_upgrade_that_takes_a_pinned_package_out_fails() {
 #[derive(Default)]
 struct Flatpaks {
     refs: std::sync::Mutex<Vec<String>>,
+    cancel_before_app: bool,
     remotes: std::sync::Mutex<Vec<String>>,
 }
 
@@ -2854,7 +2855,14 @@ impl fspec_core::runner::Runner for Flatpaks {
             ["remotes", ..] => stdout = lines(&remotes),
             ["list", .., columns] => {
                 let more = |r: &String| match *columns {
-                    "--columns=ref,runtime" if r.starts_with("org.Bird") => "\torg.Bird.Runtime",
+                    "--columns=ref,runtime" if r == "org.Bird.Song" => "\torg.Bird.Runtime",
+                    "--columns=ref,runtime" if r == "org.Bird" => {
+                        if refs.iter().any(|r| r == "org.Bird.Pinned") {
+                            "\torg.Bird.Pinned"
+                        } else {
+                            "\torg.Bird.Runtime"
+                        }
+                    }
                     "--columns=ref,origin" if r.starts_with("org.Bird") => "\tnest",
                     "--columns=ref" => "",
                     _ => "\t",
@@ -2866,18 +2874,65 @@ impl fspec_core::runner::Runner for Flatpaks {
                 assert!(!refs.iter().any(|r| r.starts_with("org.Bird")), "flatpak keeps a remote in use: {refs:?}");
                 remotes.retain(|r| r != name);
             }
-            ["install", "-y", "--system", _, _, "--no-deploy"] => {
-                stdout = "Installing 1/2… 30%\nInstalling 2/2… 100%\n".into();
+            ["install" | "update", ..] => {
+                let id = args.iter().rev().find(|a| !a.starts_with('-')).unwrap();
+                let mut plan = Vec::new();
+                // --no-pull ignores extensions that are only in the local repository.
+                if !args.contains(&"--no-pull") {
+                    plan.push(format!("runtime/{id}.Locale"));
+                }
+                let runtime = if args[0] == "update" { "Pinned" } else { "Runtime" };
+                plan.extend([format!("runtime/{id}.{runtime}"), format!("app/{id}")]);
+                if args.contains(&"--noninteractive") {
+                    for r in &plan {
+                        if !refs.iter().any(|name| name == r.split_once('/').unwrap().1) {
+                            stdout.push_str(&format!("Installing {r}\n"));
+                        } else if r.starts_with("app/") {
+                            stdout.push_str(&format!("Updating {r}\n"));
+                        }
+                    }
+                } else {
+                    stdout = "Installing 1/3… 30%\nInstalling 3/3… 100%\n".into();
+                }
+                if !args.contains(&"--no-deploy") {
+                    for r in plan {
+                        if self.cancel_before_app && r.starts_with("app/") {
+                            status = 1;
+                            break;
+                        }
+                        let name = r.split_once('/').unwrap().1.to_string();
+                        if !refs.contains(&name) {
+                            refs.push(name);
+                        }
+                    }
+                }
             }
-            ["install", "--no-pull", "-y", "--noninteractive", "--system", _, id, "--no-deploy"] => {
-                stdout = format!("Installing runtime/{id}.Runtime\nInstalling app/{id}\n");
-            }
-            ["install", .., id] => refs.extend([format!("{id}.Runtime"), id.to_string()]),
             ["uninstall", _, _, _, gone @ ..] => refs.retain(|r| !gone.contains(&r.as_str())),
             _ => {}
         }
         Ok(Output { stdout, status, ..Output::default() })
     }
+}
+
+#[test]
+fn an_app_install_deploys_flatpak_extensions_without_a_pin() {
+    let w = World::linux();
+    let flatpaks = Flatpaks::default();
+    let cx = Cx { runner: &flatpaks, undo_installs: true, ..w.cx(Scope::System) };
+    let want = [pkg("bird", json!({"kind": "flatpak", "id": "org.Bird"}), "self_managed")];
+    apply_scope(&cx, &[&FlatpakBackend], &want).unwrap();
+    assert_eq!(*flatpaks.refs.lock().unwrap(), ["org.Bird.Locale", "org.Bird.Runtime", "org.Bird"]);
+}
+
+#[test]
+fn cancelling_before_flatpak_deploys_the_app_undoes_the_partial_install() {
+    let w = World::linux();
+    let flatpaks = Flatpaks { cancel_before_app: true, ..Default::default() };
+    let cx = Cx { runner: &flatpaks, undo_installs: true, ..w.cx(Scope::System) };
+    let want = [pkg("bird", json!({"kind": "flatpak", "id": "org.Bird"}), "self_managed")];
+    let err = apply_scope(&cx, &[&FlatpakBackend], &want).unwrap_err();
+    assert!(format!("{err:#}").contains("exited 1"), "{err:#}");
+    assert!(flatpaks.refs.lock().unwrap().is_empty());
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use anyhow::Result;
 use fspec_core::Cx;
-use fspec_core::activity::{self, Phase, Progress, Unit, output::strip_ansi};
+use fspec_core::activity::{self, Phase, Progress, Unit};
 use fspec_core::runner::{Cmd, Output};
 
 fn show(phase: Phase, percent: Option<u64>) {
@@ -47,6 +47,16 @@ pub fn flatpak_percent(line: &str) -> Option<u64> {
     if count.is_empty() { Some(pct) } else { fraction(count, pct) }
 }
 
+fn advancing_share(last: &mut Option<u64>, line: &str) -> Option<u64> {
+    let pct = flatpak_percent(line)?;
+    // OSTree revises the size as it discovers objects.
+    if last.is_some_and(|previous| pct <= previous) {
+        return None;
+    }
+    *last = Some(pct);
+    Some(pct)
+}
+
 pub(super) fn flatpak(cx: &Cx, mut cmd: Cmd) -> Result<()> {
     // --noninteractive selects a different transaction which never prints progress. -y
     // answers the questions and the runner leaves stdin closed.
@@ -55,15 +65,8 @@ pub(super) fn flatpak(cx: &Cx, mut cmd: Cmd) -> Result<()> {
     let mut last = None;
     show(Phase::Preparing, None);
     let result = cx.runner.check_watched(&cmd, &mut |line| {
-        let Some(line) = line else { return };
-        let pct = flatpak_percent(line);
-        // OSTree revises the size as it discovers objects.
-        if pct.is_some() && pct < last {
-            return;
-        }
-        if pct != last && !line.trim().is_empty() {
-            show(Phase::Preparing, pct);
-            last = pct;
+        if let Some(pct) = line.and_then(|l| advancing_share(&mut last, l)) {
+            show(Phase::Preparing, Some(pct));
         }
     });
     show(Phase::Committing, None);
@@ -72,31 +75,40 @@ pub(super) fn flatpak(cx: &Cx, mut cmd: Cmd) -> Result<()> {
 
 #[derive(Default)]
 struct Pacman {
+    downloading: bool,
     total_bar: bool,
 }
 
 impl Pacman {
     fn line(&mut self, line: &str) -> Option<(Phase, Option<u64>)> {
-        let text = strip_ansi(line);
-        let text = text.trim();
+        let text = line.trim();
         if text.is_empty() {
             return None;
         }
         if text.starts_with(":: Retrieving packages") {
+            self.downloading = true;
             self.total_bar = false;
             return Some((Phase::Preparing, None));
         }
         let Some((label, pct)) =
             text.rsplit_once(']').and_then(|(bar, pct)| Some((bar.split_once('[')?.0, percent(pct.trim())?)))
         else {
-            return Some((Phase::Committing, None));
+            if text.starts_with("checking keyring")
+                || text.starts_with("checking package integrity")
+                || text.starts_with("loading package files")
+                || text.starts_with(":: Processing package changes")
+            {
+                self.downloading = false;
+            }
+            return (!self.downloading).then_some((Phase::Committing, None));
         };
         if let Some((count, action)) = label.strip_prefix('(').and_then(|s| s.split_once(')')) {
+            self.downloading = false;
             let action = action.split_whitespace().next()?;
             let done = match action {
                 "installing" | "upgrading" | "downgrading" | "reinstalling" | "removing" => fraction(count, pct),
-                // Checks already cover the whole transaction, some weighted by bytes.
-                _ => Some(pct),
+                // Keyring, integrity, loading and conflict checks each restart at zero.
+                _ => None,
             };
             return Some((Phase::Committing, done));
         }
@@ -107,13 +119,14 @@ impl Pacman {
         } else if self.total_bar || !label.contains("/s") {
             return None;
         }
+        self.downloading = true;
         Some((Phase::Preparing, Some(pct)))
     }
 }
 
 pub(super) fn pacman(cx: &Cx, cmd: &Cmd) -> Result<Output> {
     let mut bars = Pacman::default();
-    let cmd = cmd.clone().env("LC_ALL", "C");
+    let cmd = cmd.clone().env("LC_ALL", "C.UTF-8").env("LANGUAGE", "C");
     let result = cx.runner.run_terminal(&cmd, &mut |line| {
         if let Some((phase, pct)) = line.and_then(|l| bars.line(l)) {
             show(phase, pct);
@@ -141,24 +154,73 @@ mod tests {
         let mut bars = Pacman::default();
         let lines = [
             ":: Retrieving packages...",
-            "\x1b[1E Total (1/2) 210.8 KiB 81.0 KiB/s 01:25 [Co  o  o  o  o  o  o  o  o  o  o  o  o  ]   2%",
-            "\x1b[1F dolphin-26.12.0-1.1-x86_64_v3 76.2 KiB 65.3 KiB/s 01:45 [co  o  o  o  o  o  o  o  o  o  o  o  o  ]   1%",
-            "\x1b[1E Total (1/2) 2.3 MiB 797 KiB/s 00:05 [-------------c  o  o  o  o  o  o  o  o  ]  33%",
-            "\x1b[1E Total (1/2) 3.8 MiB 2.06 MiB/s 00:01 [----------------------c  o  o  o  o  o  ]  55%",
-            "\x1b[1E Total (2/2) 6.9 MiB 592 KiB/s 00:12 [----------------------------------------] 100%",
+            " Total (1/2) 210.8 KiB 81.0 KiB/s 01:25 [Co  o  o  o  o  o  o  o  o  o  o  o  o  ]   2%",
+            " dolphin-26.12.0-1.1-x86_64_v3 76.2 KiB 65.3 KiB/s 01:45 [co  o  o  o  o  o  o  o  o  o  o  o  o  ]   1%",
+            " Total (1/2) 2.3 MiB 797 KiB/s 00:05 [-------------c  o  o  o  o  o  o  o  o  ]  33%",
+            " Total (1/2) 3.8 MiB 2.06 MiB/s 00:01 [----------------------c  o  o  o  o  o  ]  55%",
+            " Total (2/2) 6.9 MiB 592 KiB/s 00:12 [----------------------------------------] 100%",
         ];
         let seen: Vec<_> = lines.into_iter().filter_map(|line| bars.line(line)).collect();
         assert_eq!(seen, [None, Some(2), Some(33), Some(55), Some(100)].map(|p| (Phase::Preparing, p)));
-        assert_eq!(bars.line("(1/2) checking package integrity [###-] 97%"), Some((Phase::Committing, Some(97))));
+        assert_eq!(bars.line("(1/2) checking package integrity [###-] 97%"), Some((Phase::Committing, None)));
         assert_eq!(bars.line("(2/2) installing dolphin [#---] 24%"), Some((Phase::Committing, Some(62))));
         assert_eq!(bars.line(":: Running post-transaction hooks..."), Some((Phase::Committing, None)));
         assert_eq!(bars.line("(1/2) Updating icon theme caches..."), Some((Phase::Committing, None)));
     }
 
     #[test]
+    fn pacman_stays_in_the_download_across_file_names_and_a_failed_mirror() {
+        let mut bars = Pacman::default();
+        assert_eq!(bars.line(":: Retrieving packages..."), Some((Phase::Preparing, None)));
+        assert_eq!(bars.line(" nodejs-26.15.1-1-x86_64"), None);
+        assert_eq!(bars.line("error: failed retrieving file 'nodejs' from mirror : 404"), None);
+        let total = " Total ( 0/15) 8.6 MiB 2.19 MiB/s 00:19 [######----] 16%";
+        assert_eq!(bars.line(total), Some((Phase::Preparing, Some(16))));
+        assert_eq!(bars.line(" cmake-4.5.2-1-x86_64"), None);
+        assert_eq!(bars.line("checking keyring..."), Some((Phase::Committing, None)));
+    }
+
+    #[test]
+    fn only_package_changes_count_towards_pacmans_install_share() {
+        // pacman 7.1, gdb cmake nodejs. Repeated redraws and padding omitted.
+        let lines = [
+            "( 0/15) checking keys in keyring [----------------------------------------]   0%",
+            "(12/15) checking keys in keyring [################################--------]  80%",
+            "(15/15) checking keys in keyring [########################################] 100%",
+            "( 0/15) checking package integrity [----------------------------------------]   0%",
+            "(13/15) checking package integrity [#########################---------------]  64%",
+            "(15/15) checking package integrity [########################################] 100%",
+            "( 0/15) loading package files [----------------------------------------]   0%",
+            "(14/15) loading package files [##########################--------------]  66%",
+            "(15/15) loading package files [########################################] 100%",
+            "( 0/15) checking for file conflicts [----------------------------------------]   0%",
+            "(15/15) checking for file conflicts [########################################] 100%",
+            ":: Processing package changes...",
+            "( 1/15) installing boost-libs [----------------------------------------]   0%",
+            "( 1/15) installing boost-libs [########################################] 100%",
+            "Optional dependencies for boost-libs",
+            "( 4/15) installing gdb [########################################] 100%",
+            "(10/15) installing cmake [########################################] 100%",
+            "(15/15) installing nodejs [########################################] 100%",
+            ":: Running post-transaction hooks...",
+        ];
+        let mut bars = Pacman::default();
+        let shares: Vec<_> = lines.into_iter().filter_map(|line| bars.line(line)?.1).collect();
+        assert_eq!(shares, [0, 6, 26, 66, 100]);
+    }
+
+    #[test]
     fn a_single_file_has_no_total_bar() {
-        let line = " dolphin 2.2 MiB 797 KiB/s 00:05 [---\x1b[1;33mC\x1b[m] 32%";
+        let line = " dolphin 2.2 MiB 797 KiB/s 00:05 [---C] 32%";
         assert_eq!(Pacman::default().line(line), Some((Phase::Preparing, Some(32))));
+    }
+
+    #[test]
+    fn a_flatpak_message_between_redraws_does_not_reset_the_share() {
+        let lines = ["Installing… 42%", "Installing…", "Installing… 30%", "Installing… 44%"];
+        let mut last = None;
+        let seen: Vec<_> = lines.into_iter().filter_map(|line| advancing_share(&mut last, line)).collect();
+        assert_eq!(seen, [42, 44]);
     }
 
     #[test]

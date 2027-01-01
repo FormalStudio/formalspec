@@ -168,6 +168,7 @@ fn checked(cmd: &Cmd, out: Output, ok: &[i32]) -> Result<Output> {
             }
             e => e.to_string(),
         };
+        let why = crate::activity::output::strip_ansi(&why);
         bail!("`{cmd}` exited {}: {why}", out.status);
     }
     Ok(out)
@@ -235,26 +236,41 @@ impl Runner for LiveRunner {
         self.stream(cmd, watch, None)
     }
 
+    #[cfg(target_os = "linux")]
     fn run_terminal(&self, cmd: &Cmd, watch: &mut dyn FnMut(Option<&str>)) -> Result<Output> {
-        self.stream(cmd, watch, terminal().ok())
+        use crate::activity::output::strip_ansi;
+
+        let mut plain = |line: Option<&str>| watch(line.map(strip_ansi).as_deref());
+        let mut out = self.stream(cmd, &mut plain, terminal().ok())?;
+        out.stdout = strip_ansi(&out.stdout);
+        out.stderr = strip_ansi(&out.stderr);
+        Ok(out)
     }
 }
 
+#[cfg(target_os = "linux")]
 fn terminal() -> std::io::Result<(std::fs::File, std::fs::File)> {
     use std::fs::File;
-    use std::os::fd::FromRawFd;
+    use std::io::Error;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::OpenOptionsExt;
 
-    let (mut master, mut slave) = (-1, -1);
-    let mut size = libc::winsize { ws_row: 24, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0 };
-    // SAFETY: openpty fills both descriptors on success. Each then belongs to one File.
-    let (reader, writer) = unsafe {
-        if libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &raw mut size) != 0 {
-            return Err(std::io::Error::last_os_error());
+    // openpty leaves both ends inheritable while another thread can spawn a child.
+    let reader = File::options().read(true).write(true).custom_flags(libc::O_NOCTTY).open("/dev/ptmx")?;
+    let fd = reader.as_raw_fd();
+    let size = libc::winsize { ws_row: 24, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0 };
+    // SAFETY: reader owns the master throughout. TIOCGPTPEER returns a new descriptor.
+    let writer = unsafe {
+        if libc::grantpt(fd) != 0 || libc::unlockpt(fd) != 0 || libc::ioctl(fd, libc::TIOCSWINSZ, &size) < 0 {
+            return Err(Error::last_os_error());
         }
-        (File::from_raw_fd(master), File::from_raw_fd(slave))
+        let slave = libc::ioctl(fd, libc::TIOCGPTPEER, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+        if slave < 0 {
+            return Err(Error::last_os_error());
+        }
+        File::from_raw_fd(slave)
     };
-    // openpty leaves both descriptors inheritable. The clones have close-on-exec.
-    Ok((reader.try_clone()?, writer.try_clone()?))
+    Ok((reader, writer))
 }
 
 impl LiveRunner {
@@ -487,6 +503,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn only_the_watched_output_has_a_terminal() {
         let cmd = Cmd::new("sh").args(["-c", r#"test -t 1 && ! test -t 0 && ! test -t 2 && printf 'bar\rdone\n'"#]);
@@ -494,6 +511,31 @@ mod tests {
         let out = LiveRunner.run_terminal(&cmd, &mut |l| seen.extend(l.map(str::to_string))).unwrap();
         assert_eq!(seen, ["bar", "done"]);
         assert_eq!(out.stdout, "done\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminal_output_and_errors_are_plain_text_even_on_failure() {
+        let cmd = Cmd::new("sh").args([
+            "-c",
+            r#"printf '\033[32mstart\033[0m\n'
+               yes 'some output' | head -n 12000
+               printf '\033[1;31merror: \033[0mtarget not found\n' >&2
+               exit 3"#,
+        ]);
+        let mut lines = 0;
+        let out = LiveRunner
+            .run_terminal(&cmd, &mut |line| {
+                if let Some(line) = line {
+                    assert!(!line.contains('\x1b'), "{line:?}");
+                    lines += 1;
+                }
+            })
+            .unwrap();
+        assert_eq!(lines, 12002);
+        assert_eq!(out.status, 3);
+        assert_eq!(out.stdout, format!("start\n{}", "some output\n".repeat(12000)));
+        assert_eq!(out.stderr, "error: target not found\n");
     }
 
     #[test]

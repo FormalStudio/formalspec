@@ -342,10 +342,24 @@ impl Journal {
     pub fn adds(&mut self, runner: &dyn Runner, adds: Adds, planned: Vec<String>) -> Result<Adding> {
         let Adds { cmd, present, users } = adds;
         let before = lines(runner, &present)?;
-        let names: BTreeSet<String> = planned.into_iter().filter(|n| !before.contains(n)).collect();
+        let names: BTreeSet<String> = planned.iter().filter(|n| !before.contains(*n)).cloned().collect();
         if !names.is_empty() {
-            let (cmd, present, names) = (cmd.clone(), present.clone(), names.iter().cloned().collect());
-            self.record(Undo::RunPresent { cmd, present, names, users })?;
+            // A pin can switch an app to a different runtime. Undo them together or the
+            // app itself will keep that runtime alive when the pin is undone first.
+            if let Some(Undo::RunPresent { cmd: remove, present: query, names: prior, users: check }) =
+                self.steps.last_mut()
+                && users.is_some()
+                && *remove == cmd
+                && *query == present
+                && *check == users
+                && planned.iter().any(|name| prior.contains(name))
+            {
+                prior.extend(names.iter().cloned());
+                self.persist()?;
+            } else {
+                let (cmd, present, names) = (cmd.clone(), present.clone(), names.iter().cloned().collect());
+                self.record(Undo::RunPresent { cmd, present, names, users })?;
+            }
         }
         Ok(Adding { cmd, present, before, names })
     }
@@ -1035,6 +1049,23 @@ mod tests {
         fs::remove_dir_all(dir.path().join("state")).unwrap();
         j.adding(&machine, adds(), planned(), || machine.install(&["app"])).unwrap_err();
         assert!(machine.names().is_empty());
+    }
+
+    #[test]
+    fn recovery_removes_the_dependency_a_pin_added_along_with_its_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut machine = Packages::with(&[]);
+        let mut j = Journal::begin(dir.path(), 1).unwrap();
+        let with_users = || Adds { users: Some(Cmd::new("users")), ..adds() };
+        for runtime in ["first", "pinned"] {
+            let plan = vec!["app".into(), runtime.into()];
+            j.adding(&machine, with_users(), plan, || machine.install(&["app", runtime])).unwrap();
+        }
+        drop(j);
+        machine.add("theirs");
+        machine.users = "app\tpinned\ntheirs\tfirst\n".into();
+        assert!(Journal::recover(dir.path(), &machine).unwrap());
+        assert_eq!(machine.names(), ["first", "theirs"]);
     }
 
     #[test]
