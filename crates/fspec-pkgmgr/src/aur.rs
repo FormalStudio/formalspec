@@ -390,7 +390,7 @@ impl AurBackend {
         }
         let files = staged(staging, build);
         let tree = work.join("package");
-        let copy = Cmd::new("cp").args(["-R", "--no-dereference"]);
+        let copy = Cmd::new("cp").args(["-R", "-P"]);
         cx.runner.check(&copy.args([&files, &tree].map(|p| p.display().to_string())))?;
         cx.runner.check(&Cmd::new("chmod").arg("700").arg(work.join("home/.gnupg").display().to_string()))?;
         cx.runner.check(&Cmd::new("chown").args(["-R", &format!("{user}:")]).arg(work.display().to_string()))?;
