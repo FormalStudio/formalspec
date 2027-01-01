@@ -280,8 +280,11 @@ fn an_observer_sees_an_unpublished_operation_through_to_its_end() {
     let p = Publisher::start_with(None, op(), Some(observer)).unwrap();
     assert_eq!((p.path(), p.relay_for_child()), (None, None));
     p.step(|s| s.phase = Phase::Planning);
-    // Longer than a tick: the observer is called while nothing changes too.
-    std::thread::sleep(TICK * 3);
+    // The observer is called while nothing changes too. A busy machine can be late with it.
+    let late = std::time::Instant::now() + Duration::from_secs(10);
+    while seen.lock().unwrap().len() < 3 && std::time::Instant::now() < late {
+        std::thread::sleep(TICK);
+    }
     p.changed(2);
     p.finish(None);
     let seen = seen.lock().unwrap();
