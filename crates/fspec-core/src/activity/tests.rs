@@ -54,6 +54,40 @@ fn a_client_joining_mid_operation_reads_where_it_is() {
 }
 
 #[test]
+fn the_store_sees_only_measured_progress_for_an_install() {
+    let (_tmp, dir) = stream_dir();
+    let op = Operation::new(Kind::Install, "pacman:dolphin", "Installing Dolphin", Some("desk"));
+    let p = Publisher::start(&dir, op).unwrap();
+    let snapshot = || {
+        let line = client(p.path().unwrap()).next().unwrap();
+        let data = serde_json::to_value(line).unwrap();
+        assert_eq!(data["v"], 1);
+        data["op"].clone()
+    };
+    p.step(|s| {
+        s.phase = Phase::Resolving;
+        s.progress = Some(Progress { done: 0, total: 1, unit: Unit::Packages });
+    });
+    assert!(snapshot()["progress"].is_null());
+    p.step(|s| {
+        s.phase = Phase::Committing;
+        s.scope = Some(Scope::System);
+        s.item = Some("pacman: trove".into());
+        s.progress = Some(Progress { done: 1, total: 2, unit: Unit::Resources });
+    });
+    let op = snapshot();
+    assert_eq!(op["item"], "pacman: trove");
+    assert!(op["progress"].is_null());
+    p.step(|s| s.progress = Some(Progress { done: 33, total: 100, unit: Unit::Percent }));
+    let op = snapshot();
+    let share = &op["progress"];
+    assert_eq!(share["done"].as_f64().unwrap() / share["total"].as_f64().unwrap(), 0.33);
+    p.step(|s| s.progress = None);
+    assert!(snapshot()["progress"].is_null());
+    p.finish(None);
+}
+
+#[test]
 fn every_line_is_flat_versioned_json() {
     let line = String::from_utf8(encode(Message::Snapshot { op: op() })).unwrap();
     assert!(line.ends_with('\n') && line.matches('\n').count() == 1, "{line:?}");

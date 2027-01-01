@@ -347,6 +347,13 @@ impl Shared {
         }
         let before = g.op.step.clone();
         f(&mut g.op.step);
+        // A system relay knows the batch, only its parent knows the operation. An app's
+        // batch can include unrelated changes, and resolving its one lock entry gives 0/1.
+        let app = matches!(g.op.kind, Kind::Install | Kind::Uninstall | Kind::Undo)
+            || (g.op.kind == Kind::Update && g.op.host.is_some());
+        if app && g.op.step.progress.is_some_and(|p| matches!(p.unit, Unit::Packages | Unit::Resources)) {
+            g.op.step.progress = None;
+        }
         g.op.step.keys.truncate(MAX_KEYS);
         if g.op.step != before {
             g.op.updated = now_ms();

@@ -13,6 +13,11 @@ use sha2::Digest;
 pub trait Fetch: Sync {
     fn get(&self, url: &str) -> Result<Vec<u8>>;
 
+    /// As `get`, reporting bytes read when the source streams the body.
+    fn get_watched(&self, url: &str, _progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<Vec<u8>> {
+        self.get(url)
+    }
+
     /// A GET with extra request headers that also returns the response headers (registry
     /// manifests carry their digest there). Implementations without headers fall back to
     /// [`Fetch::get`].
@@ -194,23 +199,34 @@ impl LiveFetch {
     /// app's disk image) come this way.
     pub fn download(&self, url: &str, dest: &Path, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<String> {
         let resp = self.call(url, &[])?;
-        let total = resp.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok());
-        let mut reader = resp.into_body().into_reader();
         let mut file = std::fs::File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
         let mut sha = sha2::Sha256::new();
+        Self::stream(resp, url, progress, |chunk| {
+            sha.update(chunk);
+            file.write_all(chunk).with_context(|| format!("writing {}", dest.display()))
+        })?;
+        Ok(sha.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    fn stream(
+        resp: ureq::http::Response<ureq::Body>,
+        url: &str,
+        progress: &mut dyn FnMut(u64, Option<u64>),
+        mut write: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let total = resp.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok());
+        let mut reader = resp.into_body().into_reader();
         let mut buf = vec![0u8; 1 << 16];
         let mut done = 0u64;
         loop {
             let n = reader.read(&mut buf).with_context(|| format!("reading {url}"))?;
             if n == 0 {
-                break;
+                return Ok(());
             }
-            sha.update(&buf[..n]);
-            file.write_all(&buf[..n]).with_context(|| format!("writing {}", dest.display()))?;
+            write(&buf[..n])?;
             done += n as u64;
             progress(done, total);
         }
-        Ok(sha.finalize().iter().map(|b| format!("{b:02x}")).collect())
     }
 }
 
@@ -265,6 +281,18 @@ impl Default for LiveFetch {
 impl Fetch for LiveFetch {
     fn get(&self, url: &str) -> Result<Vec<u8>> {
         Ok(self.request(url, &[])?.body)
+    }
+
+    fn get_watched(&self, url: &str, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<Vec<u8>> {
+        if url.starts_with("file://") {
+            return self.get(url);
+        }
+        let mut body = Vec::new();
+        Self::stream(self.call(url, &[])?, url, progress, |chunk| {
+            body.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        Ok(body)
     }
 
     fn request(&self, url: &str, headers: &[(&str, &str)]) -> Result<Response> {

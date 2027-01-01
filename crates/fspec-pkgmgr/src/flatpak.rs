@@ -76,6 +76,11 @@ fn pin_cmd(id: &str, commit: &str) -> Cmd {
     Cmd::new("flatpak").args(["update", "-y", "--noninteractive", "--system"]).arg(format!("--commit={commit}")).arg(id)
 }
 
+fn pin(cx: &Cx, id: &str, commit: &str) -> Result<()> {
+    let cmd = pin_cmd(id, commit);
+    if cx.undo_installs { crate::progress::flatpak(cx, cmd) } else { cx.runner.check(&cmd).map(drop) }
+}
+
 fn uninstall_cmd(id: &str) -> Cmd {
     Cmd::new("flatpak").args(["uninstall", "-y", "--noninteractive", "--system"]).arg(id)
 }
@@ -112,7 +117,7 @@ fn downloaded(stdout: &str) -> Vec<String> {
 /// Installs `a`. When a failed apply has to take that away again ([`Cx::undo_installs`]), it is
 /// downloaded first: only then does flatpak say which runtimes and extensions it brings.
 fn install_app(cx: &Cx, journal: &mut Journal, a: &App) -> Result<()> {
-    let install = install_cmd(a);
+    let mut install = install_cmd(a);
     if !cx.undo_installs {
         return cx.runner.check(&install).map(drop);
     }
@@ -122,6 +127,10 @@ fn install_app(cx: &Cx, journal: &mut Journal, a: &App) -> Result<()> {
         present: list("--columns=ref"),
         users: Some(list("--columns=ref,runtime")),
     };
+    // Only the quiet transaction names the full refs for the undo journal. Read them
+    // from the local cache after the transaction that reports the download.
+    crate::progress::flatpak(cx, install.clone().arg("--no-deploy"))?;
+    install.args.insert(1, "--no-pull".into());
     let planned = downloaded(&cx.runner.check(&install.clone().arg("--no-deploy").env("LC_ALL", "C"))?.stdout);
     if planned.is_empty() && live_commit(cx, &a.id)?.is_none() {
         bail!("flatpak does not say what {} brings along, so nothing was installed", a.id);
@@ -152,7 +161,7 @@ fn install(cx: &Cx, journal: &mut Journal, w: &Want) -> Result<Option<String>> {
     install_app(cx, journal, &w.app)?;
     match &w.pin {
         Some(c) => {
-            cx.runner.check(&pin_cmd(&w.app.id, c))?;
+            pin(cx, &w.app.id, c)?;
             Ok(Some(c.clone()))
         }
         None => live_commit(cx, &w.app.id),
@@ -178,7 +187,7 @@ fn adjust(cx: &Cx, journal: &mut Journal, w: &Want, recorded: Option<String>) ->
     if let Some(prev) = live.or(recorded) {
         journal.record(Undo::Run { cmd: pin_cmd(&w.app.id, &prev) })?;
     }
-    cx.runner.check(&pin_cmd(&w.app.id, c))?;
+    pin(cx, &w.app.id, c)?;
     Ok(Some(c.clone()))
 }
 

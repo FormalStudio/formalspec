@@ -2866,7 +2866,10 @@ impl fspec_core::runner::Runner for Flatpaks {
                 assert!(!refs.iter().any(|r| r.starts_with("org.Bird")), "flatpak keeps a remote in use: {refs:?}");
                 remotes.retain(|r| r != name);
             }
-            ["install", .., id, "--no-deploy"] => {
+            ["install", "-y", "--system", _, _, "--no-deploy"] => {
+                stdout = "Installing 1/2… 30%\nInstalling 2/2… 100%\n".into();
+            }
+            ["install", "--no-pull", "-y", "--noninteractive", "--system", _, id, "--no-deploy"] => {
                 stdout = format!("Installing runtime/{id}.Runtime\nInstalling app/{id}\n");
             }
             ["install", .., id] => refs.extend([format!("{id}.Runtime"), id.to_string()]),

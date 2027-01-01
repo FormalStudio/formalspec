@@ -130,10 +130,14 @@ for a reader that was not connected when it ended. No socket sends that type.
 
 `progress.unit` is `resources` (apply and rollback: one per resource the plan changes, counted in
 each of `preparing` and `committing`), `packages` (update and run: one per package declaration),
-`percent` (a run of a Flathub app while flatpak downloads it, out of 100) or `units` (cargo's
-compilation units, in `step.progress` only).
-Progress starts again at 0 in each phase and each scope. `done` counts finished work, so `item`
-is the work in progress past `done`.
+`percent` (a download or a package manager's own progress, out of 100) or `units` (cargo's
+compilation units, in `step.progress` only). Counts start over in each phase and scope.
+
+For an app install, update, uninstall or undo, a resource count says little about the current
+package. These operations send `progress: null` until there is a measurement. Clear the last
+number on each such line. A download can return to `preparing` within a transaction. Only
+`cancellable` says whether it is still safe to stop. A percentage belongs to the current step,
+so 100 can be followed by another step. Read `state` and `outcome` for the result.
 
 `step` is read off the build's own output lines, so a one-resource build of fifteen minutes is
 not a frozen `0/1`:

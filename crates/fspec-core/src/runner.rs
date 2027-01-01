@@ -131,6 +131,11 @@ pub trait Runner: Sync {
         Ok(out)
     }
 
+    /// Like `run_watched`, with a terminal for stdout when available. Stdin stays closed.
+    fn run_terminal(&self, cmd: &Cmd, watch: &mut dyn FnMut(Option<&str>)) -> Result<Output> {
+        self.run_watched(cmd, watch)
+    }
+
     /// The GitHub token a git command against github.com carries ([`crate::fetch::git`]). None
     /// unless the runner reaches the real machine.
     fn github_token(&self) -> Option<String> {
@@ -227,6 +232,38 @@ impl Runner for LiveRunner {
     }
 
     fn run_watched(&self, cmd: &Cmd, watch: &mut dyn FnMut(Option<&str>)) -> Result<Output> {
+        self.stream(cmd, watch, None)
+    }
+
+    fn run_terminal(&self, cmd: &Cmd, watch: &mut dyn FnMut(Option<&str>)) -> Result<Output> {
+        self.stream(cmd, watch, terminal().ok())
+    }
+}
+
+fn terminal() -> std::io::Result<(std::fs::File, std::fs::File)> {
+    use std::fs::File;
+    use std::os::fd::FromRawFd;
+
+    let (mut master, mut slave) = (-1, -1);
+    let mut size = libc::winsize { ws_row: 24, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0 };
+    // SAFETY: openpty fills both descriptors on success. Each then belongs to one File.
+    let (reader, writer) = unsafe {
+        if libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &raw mut size) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        (File::from_raw_fd(master), File::from_raw_fd(slave))
+    };
+    // openpty leaves both descriptors inheritable. The clones have close-on-exec.
+    Ok((reader.try_clone()?, writer.try_clone()?))
+}
+
+impl LiveRunner {
+    fn stream(
+        &self,
+        cmd: &Cmd,
+        watch: &mut dyn FnMut(Option<&str>),
+        terminal: Option<(std::fs::File, std::fs::File)>,
+    ) -> Result<Output> {
         if cmd.interactive || cmd.stdin.is_some() || cmd.stdin_file.is_some() {
             let out = self.run(cmd)?;
             for line in out.stdout.split(['\n', '\r']).chain(out.stderr.split(['\n', '\r'])) {
@@ -234,16 +271,23 @@ impl Runner for LiveRunner {
             }
             return Ok(out);
         }
+        let (reader, stdout) = match terminal {
+            Some((reader, writer)) => (Some(reader), Stdio::from(writer)),
+            None => (None, Stdio::piped()),
+        };
         let mut child = cmd
             .command()
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
+            .stdout(stdout)
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("running `{cmd}`"))?;
         let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<u8>)>();
-        let pipes: [Box<dyn Read + Send>; 2] =
-            [Box::new(child.stdout.take().context("stdout")?), Box::new(child.stderr.take().context("stderr")?)];
+        let stdout: Box<dyn Read + Send> = match reader {
+            Some(reader) => Box::new(reader),
+            None => Box::new(child.stdout.take().context("stdout")?),
+        };
+        let pipes: [Box<dyn Read + Send>; 2] = [stdout, Box::new(child.stderr.take().context("stderr")?)];
         let readers: Vec<_> = pipes
             .into_iter()
             .enumerate()
@@ -441,6 +485,15 @@ mod tests {
         for want in ["bar 1", "bar 2", "done", "next", "oops"] {
             assert!(seen.iter().any(|l| l == want), "{want} in {seen:?}");
         }
+    }
+
+    #[test]
+    fn only_the_watched_output_has_a_terminal() {
+        let cmd = Cmd::new("sh").args(["-c", r#"test -t 1 && ! test -t 0 && ! test -t 2 && printf 'bar\rdone\n'"#]);
+        let mut seen = Vec::new();
+        let out = LiveRunner.run_terminal(&cmd, &mut |l| seen.extend(l.map(str::to_string))).unwrap();
+        assert_eq!(seen, ["bar", "done"]);
+        assert_eq!(out.stdout, "done\n");
     }
 
     #[test]

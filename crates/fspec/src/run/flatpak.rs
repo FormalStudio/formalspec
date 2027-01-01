@@ -14,6 +14,7 @@ use std::time::SystemTime;
 use anyhow::{Context, Result, bail};
 use fspec_core::Paths;
 use fspec_core::activity::{self, Kind, Operation, Phase, Unit};
+use fspec_pkgmgr::flatpak_percent as percent;
 
 const FLATHUB: &str = "https://dl.flathub.org/repo/flathub.flatpakrepo";
 
@@ -131,23 +132,6 @@ fn download(root: &Path, verb: &[&str], name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The whole download's share done off one of flatpak's progress lines,
-/// `Installing 2/3… ████     43%  1.2 MB/s`, or `Installing… ██ 43%` when there is one ref.
-fn percent(line: &str) -> Option<u64> {
-    let rest = line.strip_prefix("Installing").or_else(|| line.strip_prefix("Updating"))?;
-    let (k, n): (u64, u64) = match rest.strip_prefix(' ') {
-        Some(counted) => {
-            let (k, rest) = counted.split_once('/')?;
-            let n: String = rest.chars().take_while(char::is_ascii_digit).collect();
-            (k.parse().ok()?, n.parse().ok()?)
-        }
-        None if rest.starts_with('…') || rest.starts_with("...") => (1, 1),
-        None => return None,
-    };
-    let pct = line.split_whitespace().rev().find_map(|w| w.strip_suffix('%')?.parse::<u64>().ok()).unwrap_or(0);
-    (k >= 1 && n >= k).then(|| ((k - 1) * 100 + pct.min(100)) / n)
-}
-
 /// Uninstall the apps not run since `cutoff`, then the runtimes nothing installed there needs; the
 /// whole installation goes once no app is left. Also forgets the bare names not used since.
 pub fn gc(home: &Path, cutoff: SystemTime) -> Result<Vec<PathBuf>> {
@@ -222,10 +206,10 @@ mod tests {
     fn progress_lines_give_the_whole_downloads_share() {
         assert_eq!(percent("Installing 1/2… ▊                      4%"), Some(2));
         assert_eq!(percent("Installing 2/2… ████████     50%  1.2 MB/s"), Some(75));
-        assert_eq!(percent("Installing 2/2…"), Some(50));
+        assert_eq!(percent("Installing 2/2…"), None);
         assert_eq!(percent("Updating 1/1… ████ 100%  2 MB/s"), Some(100));
         assert_eq!(percent("Installing… ███     30%  4.1 MB/s"), Some(30));
-        assert_eq!(percent("Updating…"), Some(0));
+        assert_eq!(percent("Updating…"), None);
         assert_eq!(percent("Installation complete."), None);
         assert_eq!(percent("Installation complete."), None);
         assert_eq!(percent("Looking for matches…"), None);

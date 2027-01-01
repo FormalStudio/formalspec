@@ -78,7 +78,7 @@ fn fraction(s: &str) -> Option<(u64, u64)> {
 }
 
 /// The line without its CSI escapes (cargo's erase-line before the next status line).
-fn strip_ansi(line: &str) -> String {
+pub fn strip_ansi(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars();
     while let Some(c) = chars.next() {

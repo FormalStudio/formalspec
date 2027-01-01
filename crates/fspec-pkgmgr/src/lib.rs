@@ -14,6 +14,7 @@ mod managers;
 mod pacman;
 mod pkgs;
 mod previous;
+mod progress;
 mod publication;
 mod removal;
 #[cfg(test)]
@@ -36,6 +37,7 @@ pub use distro::DistroBackend;
 pub use flatpak::FlatpakBackend;
 pub use fspec_gate::{Item as UnseenItem, Unseen};
 pub use managers::{AptBackend, DnfBackend, MossBackend, PacmanBackend, XbpsBackend, ZypperBackend};
+pub use progress::flatpak_percent;
 
 /// Between two steps of a change that has to survive a stop at any point: tests stop here.
 #[cfg(not(test))]

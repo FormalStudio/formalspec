@@ -41,17 +41,21 @@ pub(crate) fn run(cx: &Cx, cmd: &Cmd, undoing: bool) -> Option<Result<Output>> {
     if !mutates(cmd) {
         return None;
     }
+    let watch = !undoing && cx.undo_installs;
+    let run = || if watch { crate::progress::pacman(cx, cmd) } else { cx.runner.run(cmd) };
     if here(cx) {
-        return Some(mutate(cx, cmd, undoing));
+        return Some(mutate(cx, cmd, undoing, run));
     }
-    let undeclared = aurora::probe(&cx.paths.root)?;
-    Some(Err(anyhow!("`{cmd}` did not run: declare arch(hardware = \"{undeclared}\") for this Mac")))
+    if let Some(undeclared) = aurora::probe(&cx.paths.root) {
+        return Some(Err(anyhow!("`{cmd}` did not run: declare arch(hardware = \"{undeclared}\") for this Mac")));
+    }
+    watch.then(run)
 }
 
-fn mutate(cx: &Cx, cmd: &Cmd, undoing: bool) -> Result<Output> {
+fn mutate(cx: &Cx, cmd: &Cmd, undoing: bool, run: impl FnOnce() -> Result<Output>) -> Result<Output> {
     ready(cx, undoing).with_context(|| format!("`{cmd}` did not run"))?;
     touch(cx)?;
-    let ran = cx.runner.run(cmd);
+    let ran = run();
     let Err(boot) = check_boot(cx) else { return ran };
     Err(match ran {
         Ok(out) if out.status == 0 => boot,

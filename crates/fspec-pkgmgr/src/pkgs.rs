@@ -814,7 +814,7 @@ fn cache(cx: &Cx, what: &str, c: &Cached) -> Result<()> {
     if fs::read(&dest).is_ok_and(|b| sri(&b) == c.hash) {
         return Ok(());
     }
-    let bytes = cx.fetch.get(&c.url)?;
+    let bytes = if cx.undo_installs { crate::progress::package(cx, &c.url)? } else { cx.fetch.get(&c.url)? };
     let got = sri(&bytes);
     if got != c.hash {
         bail!("{what}: downloaded {} hashes to {got}, the lock says {}", c.url, c.hash);

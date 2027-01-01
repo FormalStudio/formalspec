@@ -3119,6 +3119,13 @@ nothing. The system scope's `sudo fspec` child relays its steps to its parent's 
 it can still be stopped and how it ended. The
 protocol is [activity.md](activity.md).
 
+During an app install fspec reports the share of the current download or package transaction.
+It counts bytes for a locked file of known length. Pacman writes its bars only to a terminal,
+so the runner gives it one for stdout alone and reads the total across concurrent downloads.
+Flatpak reports progress with `-y` and names the exact refs for rollback with `--noninteractive`.
+The first pass downloads without deploying. The journal and the install use those local refs
+with `--no-pull`. An unmeasured step clears the share.
+
 The terminal that started the operation shows the same thing as a status bar: one line on the
 last row with the title, the phase, a bar for the progress, the current item and the time so far,
 and one line once it ends (`✓ Applying g815 · 12 changes · 4.2s`). The bar is drawn outside the
